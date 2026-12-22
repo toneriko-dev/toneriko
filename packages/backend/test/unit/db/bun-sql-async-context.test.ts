@@ -10,8 +10,8 @@ import { loadConfig } from '@/config.js';
 import { createBunSqlClient, createBunSqlDatabase } from '@/db/bun-sql.js';
 import { memoizeInRequest, runInRequestScope } from '@/misc/request-scope.js';
 
-// 接続 1 本のプールで並行に transaction を開くと、後続は接続の空き待ちを挟む。Bun.sql はその後の callback を
-// 接続を返した側の非同期文脈で呼ぶため、呼び出し元の AsyncLocalStorage が callback 内で保たれるかを検査する。
+// 接続 1 本のプールで並行に transaction を開くと、後続は接続の空き待ちを挟む。その後に呼ばれる callback でも、
+// 接続を返した側ではなく呼び出し元の AsyncLocalStorage が見えることを検査する。
 describe('Bun.sql transaction callbacks keep the caller async context', () => {
 	const config = loadConfig();
 	const client = createBunSqlClient(config, 1);
