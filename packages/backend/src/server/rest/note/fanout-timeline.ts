@@ -6,6 +6,7 @@
 import type * as Redis from 'ioredis';
 import { listChannelsByIdsFromDatabase } from '@/core/channel/channel-store.js';
 import { isFanoutTimelineSortReady, sortFanoutTimelineLists } from '@/core/note/fanout-timeline-push.js';
+import { isUgcVisibleToVisitor } from '@/core/note/visitor-visibility.js';
 import { listNotesByIdsFromDatabase } from '@/core/note/note-store.js';
 import { listUsersByIdsFromDatabase } from '@/core/user/user-store.js';
 import {
@@ -109,6 +110,8 @@ export type FanoutTimelineReadOptions = {
 	limit: number;
 	allowPartial: boolean;
 	me?: { id: MiUser['id'] } | undefined | null;
+	/** 未ログインの閲覧者ではなく連合先へ返す一覧 (outbox) なら true。ugcVisibilityForVisitor で絞らない。 */
+	ignoreVisitorVisibility?: boolean;
 	/**
 	 * fanoutViewerRelationKinds を満たす取得済みのコンテキストなら再利用する。不足していれば取り直す。
 	 */
@@ -446,6 +449,11 @@ async function collectFanoutTimelineNotes(
 
 				return parentFilter(note);
 			};
+		}
+
+		if (ps.me == null && !ps.ignoreVisitorVisibility) {
+			const parentFilter = filter;
+			filter = (note) => isUgcVisibleToVisitor(deps.meta, note.userHost) && parentFilter(note);
 		}
 
 		{

@@ -239,6 +239,7 @@ describe('閲覧できないノートの内容を渡さない', () => {
 					sinceId: null,
 					untilId: null,
 					me,
+					ugcVisibilityForVisitor: 'all',
 					blockedHosts: [],
 				})
 			).map((note) => note.id);

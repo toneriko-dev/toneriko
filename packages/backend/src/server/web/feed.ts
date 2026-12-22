@@ -8,6 +8,7 @@ import type { Context, Next } from 'hono';
 import type { Feed } from 'feed';
 import type { Config } from '@/config.js';
 import { fetchUserByUsernameAndHostFromDatabase } from '@/core/user/user-store.js';
+import { isUgcVisibleToVisitor } from '@/core/note/visitor-visibility.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import * as Acct from '@/misc/acct.js';
 import type { MiMeta } from '@/models/entities.js';
@@ -29,6 +30,10 @@ async function resolveFeed(deps: FeedDependencies, acct: string) {
 	const user = await fetchUserByUsernameAndHostFromDatabase(deps.db, username, host ?? null);
 
 	if (user == null || user.isSuspended || user.requireSigninToViewContents) {
+		return null;
+	}
+
+	if (!isUgcVisibleToVisitor(deps.meta, user.host)) {
 		return null;
 	}
 

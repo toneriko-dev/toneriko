@@ -495,7 +495,7 @@ export async function handleApiFederationFollowers(
 		viewer: (await userIsModerator(deps, me ?? null)) ? 'all' : (me ?? null),
 	});
 
-	return await packFollowings(deps, followings);
+	return await packFollowings(deps, followings, me);
 }
 
 export async function handleApiFederationFollowing(
@@ -512,5 +512,5 @@ export async function handleApiFederationFollowing(
 		viewer: (await userIsModerator(deps, me ?? null)) ? 'all' : (me ?? null),
 	});
 
-	return await packFollowings(deps, followings);
+	return await packFollowings(deps, followings, me);
 }

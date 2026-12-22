@@ -10,6 +10,7 @@ import { fetchChannelByIdFromDatabase } from '@/core/channel/channel-store.js';
 import { fetchClipByIdFromDatabase } from '@/core/clip/clip-store.js';
 import { fetchFlashByIdFromDatabase } from '@/core/flash/flash-store.js';
 import { fetchGalleryPostByIdFromDatabase } from '@/core/gallery/gallery-post-store.js';
+import { isUgcVisibleToVisitor } from '@/core/note/visitor-visibility.js';
 import { fetchNoteByIdFromDatabase } from '@/core/note/note-store.js';
 import { fetchPageByNameAndUserIdFromDatabase } from '@/core/page/page-store.js';
 import {
@@ -89,12 +90,6 @@ function entityPageHeaders(profile: MiUserProfile, cacheControl = 'public, max-a
 	};
 }
 
-function isUgcVisibleToVisitor(deps: Pick<ClientPagesDependencies, 'meta'>, userHost: string | null): boolean {
-	return (
-		deps.meta.ugcVisibilityForVisitor === 'all' || (deps.meta.ugcVisibilityForVisitor === 'local' && userHost == null)
-	);
-}
-
 export function createClientPagesApp(deps: ClientPagesDependencies): Hono {
 	const app = new Hono();
 
@@ -120,7 +115,7 @@ export function createClientPagesApp(deps: ClientPagesDependencies): Hono {
 			noteUser != null &&
 			!noteUser.requireSigninToViewContents &&
 			['public', 'home'].includes(note.visibility) &&
-			isUgcVisibleToVisitor(deps, note.userHost)
+			isUgcVisibleToVisitor(deps.meta, note.userHost)
 		) {
 			const packedNote = await packNote(deps, note, null, { detail: true });
 			const profile = await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, note.userId);
@@ -210,7 +205,7 @@ export function createClientPagesApp(deps: ClientPagesDependencies): Hono {
 		const user = await fetchUserByIdFromDatabase(deps.db, c.req.param('user'));
 
 		// 埋め込みのユーザータイムラインは、停止されておらずインスタンス設定で匿名閲覧が許可されたローカルユーザーのみ対象にする。
-		if (user == null || user.host != null || user.isSuspended || !isUgcVisibleToVisitor(deps, user.host)) {
+		if (user == null || user.host != null || user.isSuspended || !isUgcVisibleToVisitor(deps.meta, user.host)) {
 			await next();
 			return;
 		}
@@ -240,7 +235,7 @@ export function createClientPagesApp(deps: ClientPagesDependencies): Hono {
 			noteUser.isSuspended ||
 			noteUser.requireSigninToViewContents ||
 			!['public', 'home'].includes(note.visibility) ||
-			!isUgcVisibleToVisitor(deps, note.userHost)
+			!isUgcVisibleToVisitor(deps.meta, note.userHost)
 		) {
 			await next();
 			return;
@@ -377,7 +372,7 @@ export function createClientPagesApp(deps: ClientPagesDependencies): Hono {
 			return;
 		}
 
-		if (user != null && !user.isSuspended && isUgcVisibleToVisitor(deps, user.host)) {
+		if (user != null && !user.isSuspended && isUgcVisibleToVisitor(deps.meta, user.host)) {
 			const profile = await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, user.id);
 			const packedUser = (await packUserDetailedNotMe(deps, user, null)) as unknown as Packed<'UserDetailed'>;
 

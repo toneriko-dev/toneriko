@@ -1128,10 +1128,13 @@ export async function handleApiFollowingRequestsSent(
 export async function packFollowings(
 	deps: UserPackingDependencies,
 	followings: MiFollowing[],
+	viewer: { id: MiUser['id'] } | null | undefined,
 ): Promise<FollowingListItem[]> {
 	const packedFollowees = await packUserDetailedNotMeMany(
 		deps,
 		followings.map((f) => f.followee ?? f.followeeId),
+		null,
+		{ ignoreVisitorVisibility: viewer != null },
 	);
 
 	// 一覧のクエリの後で相手の削除が確定した行は返さない (フォローの行も同じ削除で消えている)。
@@ -1166,7 +1169,7 @@ export async function handleApiFollowingList(
 		notification: params.notification,
 	});
 
-	return await packFollowings(deps, followings);
+	return await packFollowings(deps, followings, me);
 }
 
 export type FollowerListItem = {
@@ -1177,10 +1180,16 @@ export type FollowerListItem = {
 	follower: UserDetailedNotMeApiResponse;
 };
 
-async function packFollowers(deps: UserPackingDependencies, followings: MiFollowing[]): Promise<FollowerListItem[]> {
+async function packFollowers(
+	deps: UserPackingDependencies,
+	followings: MiFollowing[],
+	viewer: { id: MiUser['id'] } | null | undefined,
+): Promise<FollowerListItem[]> {
 	const packedFollowers = await packUserDetailedNotMeMany(
 		deps,
 		followings.map((f) => f.follower ?? f.followerId),
+		null,
+		{ ignoreVisitorVisibility: viewer != null },
 	);
 
 	// 一覧のクエリの後で相手の削除が確定した行は返さない (フォローの行も同じ削除で消えている)。
@@ -1328,7 +1337,7 @@ export async function handleApiUsersFollowers(
 		untilId: pagination.untilId,
 	});
 
-	return await packFollowers(deps, followings);
+	return await packFollowers(deps, followings, me);
 }
 
 export async function handleApiUsersFollowing(
@@ -1394,7 +1403,7 @@ export async function handleApiUsersFollowing(
 		});
 	}
 
-	return await packFollowings(deps, followings);
+	return await packFollowings(deps, followings, me);
 }
 
 const birthdayMonthDaySchema = z

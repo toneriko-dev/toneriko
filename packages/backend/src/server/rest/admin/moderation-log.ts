@@ -48,6 +48,8 @@ async function packModerationLogs(
 	const users = await packUserDetailedNotMeMany(
 		deps,
 		logs.map((log) => log.user ?? log.userId),
+		null,
+		{ ignoreVisitorVisibility: true },
 	);
 
 	// 一覧のクエリの後で実行者の削除が確定したログは返さない (ログも同じ削除の cascade で消えている)。

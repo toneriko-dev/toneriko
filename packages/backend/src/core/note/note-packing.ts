@@ -38,6 +38,7 @@ import type { MiPollVote } from '@/models/PollVote.js';
 import type { MiUser } from '@/models/User.js';
 import { packDriveFileManyByIds } from '../drive/drive-file-packing.js';
 import type { DriveFileDependencies } from '../drive/drive-file-packing.js';
+import { isAllUgcHiddenFromVisitor, isUgcVisibleToVisitor } from './visitor-visibility.js';
 import { packUserLite, packUserLiteMany } from '../user/user-packing.js';
 import type { UserPackingDependencies } from '../user/user-packing.js';
 
@@ -274,9 +275,14 @@ async function shouldHideNote(
 	meId: MiUser['id'] | null,
 	followeeIds?: Set<MiUser['id']>,
 	followeeIdCoverage?: Set<MiUser['id']>,
+	ignoreVisitorVisibility = false,
 ): Promise<boolean> {
 	if (meId === packedNote.userId) {
 		return false;
+	}
+
+	if (meId == null && !ignoreVisitorVisibility && isAllUgcHiddenFromVisitor(deps.meta)) {
+		return true;
 	}
 
 	const user = packedNote.user as { requireSigninToViewContents?: boolean; makeNotesHiddenBefore?: number | null };
@@ -374,6 +380,8 @@ export async function filterNoteForStreamingHiding(
 	note: Packed<'Note'>,
 	meId: MiUser['id'] | null,
 ): Promise<Packed<'Note'> | null> {
+	if (meId == null && !isUgcVisibleToVisitor(deps.meta, note.user.host)) return null;
+
 	const notes = collectEmbeddedNotes(note);
 	const shouldHide = await Promise.all(notes.map((n) => shouldHideNote(deps, n, meId)));
 	if (!shouldHide.some(Boolean)) return note;
@@ -502,6 +510,8 @@ export async function packNote(
 		detail?: boolean;
 		skipHide?: boolean;
 		withReactionAndUserPairCache?: boolean;
+		/** ログイン中の閲覧者へ、閲覧者固有の情報を含めずに (me を null にして) 返すときに true にする。 */
+		ignoreVisitorVisibility?: boolean;
 		hint?: PackNoteBatchHint;
 	},
 ): Promise<Packed<'Note'>> {
@@ -509,6 +519,7 @@ export async function packNote(
 		detail: true,
 		skipHide: false,
 		withReactionAndUserPairCache: false,
+		ignoreVisitorVisibility: false,
 		...options,
 	};
 
@@ -555,6 +566,7 @@ export async function packNote(
 							detail: false,
 							skipHide: opts.skipHide,
 							withReactionAndUserPairCache: opts.withReactionAndUserPairCache,
+							ignoreVisitorVisibility: opts.ignoreVisitorVisibility,
 							hint: opts.hint,
 						}),
 					),
@@ -570,6 +582,7 @@ export async function packNote(
 							detail: true,
 							skipHide: opts.skipHide,
 							withReactionAndUserPairCache: opts.withReactionAndUserPairCache,
+							ignoreVisitorVisibility: opts.ignoreVisitorVisibility,
 							hint: opts.hint,
 						}),
 					),
@@ -657,7 +670,14 @@ export async function packNote(
 
 	if (
 		!opts.skipHide &&
-		(await shouldHideNote(deps, packed, meId, opts.hint?.followeeIds, opts.hint?.followeeIdCoverage))
+		(await shouldHideNote(
+			deps,
+			packed,
+			meId,
+			opts.hint?.followeeIds,
+			opts.hint?.followeeIdCoverage,
+			opts.ignoreVisitorVisibility,
+		))
 	) {
 		hideNote(packed);
 	}

@@ -45,6 +45,7 @@ import type { Params } from '../validation.js';
 import { resolveApiDateIdBounds } from '../date-id-pagination.js';
 import { PER_USER_NOTES_RANKING_WINDOW, readFeaturedRanking } from '@/core/featured/featured-ranking.js';
 import { collectFilteredInOrder } from '@/misc/collect-filtered-in-order.js';
+import { isAllUgcHiddenFromVisitor } from '@/core/note/visitor-visibility.js';
 import type { NoteDependencies, PackNoteBatchHint } from '@/core/note/note-packing.js';
 import {
 	buildPackNoteStaticHint,
@@ -67,6 +68,9 @@ export async function isNoteContentVisibleForMe(
 ): Promise<boolean> {
 	if (meId === note.userId) {
 		return true;
+	}
+	if (meId == null && isAllUgcHiddenFromVisitor(deps.meta)) {
+		return false;
 	}
 	const author = await fetchUserByIdOrFailFromDatabase(deps.db, note.userId);
 	const createdAt = parseId(note.id).date;
@@ -92,6 +96,7 @@ export async function packNoteMany(
 	options?: {
 		detail?: boolean;
 		skipHide?: boolean;
+		ignoreVisitorVisibility?: boolean;
 		followeeIds?: Set<MiUser['id']>;
 	},
 ): Promise<Packed<'Note'>[]> {
@@ -233,7 +238,13 @@ export async function handleApiUsersFeaturedNotes(
 	const userIdsWhoMeMuting = me ? new Set(await listMuteeIdsByMuterIdFromDatabase(deps.db, me.id)) : new Set<string>();
 
 	const notes = await collectFilteredInOrder(noteIds, params.limit, async (ids) =>
-		(await listFeaturedNotesByIdsFromDatabase(deps.db, ids, deps.meta.blockedHosts)).filter(
+		(
+			await listFeaturedNotesByIdsFromDatabase(deps.db, ids, {
+				me: me ?? null,
+				ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
+				blockedHosts: deps.meta.blockedHosts,
+			})
+		).filter(
 			(note) =>
 				!(me && (isUserRelated(note, userIdsWhoBlockingMe, false) || isUserRelated(note, userIdsWhoMeMuting, true))),
 		),
@@ -437,6 +448,7 @@ export async function handleApiUsersNotes(
 			withRenotes: params.withRenotes,
 			withReplies: params.withReplies,
 			me: me ?? null,
+			ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 			blockedHosts: deps.meta.blockedHosts,
 			mutingChannelIds: viewerRelation?.mutedChannelIds ?? [],
 		});
