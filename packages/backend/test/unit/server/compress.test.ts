@@ -53,12 +53,22 @@ describe('jsonResponse の圧縮', () => {
 		expect(deflate.headers.get('Content-Encoding')).toBe('deflate');
 	});
 
-	test('小さい応答と HEAD は圧縮しない', async () => {
-		const app = createApp();
-		const small = await app.request('/small', { headers: { 'Accept-Encoding': 'gzip' } });
+	test('小さい応答は圧縮しない', async () => {
+		const small = await createApp().request('/small', { headers: { 'Accept-Encoding': 'gzip' } });
 		expect(small.headers.get('Content-Encoding')).toBeNull();
-		const head = await app.request('/json', { method: 'HEAD', headers: { 'Accept-Encoding': 'gzip' } });
-		expect(head.headers.get('Content-Encoding')).toBeNull();
+	});
+
+	test('HEAD は GET と同じ圧縮のヘッダーを返し、圧縮前の長さと本文を付けない', async () => {
+		const app = createApp();
+		const headers = { 'Accept-Encoding': 'gzip' };
+		const get = await app.request('/json', { headers });
+		const head = await app.request('/json', { method: 'HEAD', headers });
+		expect(head.status).toBe(get.status);
+		for (const name of ['Content-Type', 'Content-Encoding', 'Cache-Control', 'Vary']) {
+			expect(head.headers.get(name), name).toBe(get.headers.get(name));
+		}
+		expect(head.headers.get('Content-Length')).toBeNull();
+		expect((await head.arrayBuffer()).byteLength).toBe(0);
 	});
 
 	test('1MiB を超える応答はストリームで圧縮する (長さを付けない)', async () => {
