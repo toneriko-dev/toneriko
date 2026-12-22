@@ -5,6 +5,7 @@
 
 import type { Params } from '../validation.js';
 import { z } from 'zod';
+import { MAX_PAGE_BLOCKS } from '@/const.js';
 import { omitUndefined } from '@/misc/clone.js';
 import {
 	fetchDriveFileByIdAndUserIdFromDatabase,
@@ -18,6 +19,7 @@ import {
 	listPageLikesByUserIdFromDatabase,
 	pageLikeExistsInDatabase,
 } from '@/core/page/page-like-store.js';
+import { checkPageContent, scanPageContent } from '@/core/page/page-content.js';
 import {
 	createPageInDatabase,
 	deletePageFromDatabase,
@@ -37,7 +39,7 @@ import { parseId } from '@/misc/id/parse-id.js';
 import type { Packed } from '@/misc/json-schema.js';
 import { misskeyId, paginationParams } from '@/misc/zod-params.js';
 import { pageNameSchema } from '@/models/Page.js';
-import type { MiPageContentBlock, MiPage } from '@/models/Page.js';
+import type { MiPage } from '@/models/Page.js';
 import type { PageLikeRow } from '@/db/schema/page-like.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
 import { ApiError } from '../error.js';
@@ -73,22 +75,6 @@ function collectReferencedNotes(content: MiPage['content']): string[] {
 	return [...referencingNotes];
 }
 
-function collectAttachedFileIds(content: MiPage['content']): string[] {
-	const attachedFiles: string[] = [];
-	const collectFiles = (items: MiPageContentBlock[]): void => {
-		for (const item of items) {
-			if (item.type === 'image' && item.fileId) {
-				attachedFiles.push(item.fileId);
-			}
-			if (item.children) {
-				collectFiles(item.children);
-			}
-		}
-	};
-	collectFiles(content);
-	return attachedFiles;
-}
-
 export async function packPage(
 	deps: PageDependencies,
 	src: MiPage['id'] | MiPage,
@@ -103,30 +89,20 @@ export async function packPage(
 	const meId = me ? me.id : null;
 	const pageEntity = typeof src === 'object' ? src : await fetchPageByIdOrFailFromDatabase(deps.db, src);
 
-	const attachedFiles = collectAttachedFileIds(pageEntity.content);
+	const { attachedFileIds: attachedFiles, legacyInputs, truncated } = scanPageContent(pageEntity.content);
 
-	let migrated = false;
-	const migrate = (items: MiPageContentBlock[]): void => {
-		for (const item of items) {
-			if (item.type === 'input') {
-				if (item.inputType === 'text') {
-					item.type = 'textInput';
+	// 途中で打ち切った本文を変換すると、応答と保存されている本文がずれるので、そのまま返す。
+	if (legacyInputs.length > 0 && !truncated) {
+		for (const block of legacyInputs) {
+			if (block.inputType === 'text') {
+				block.type = 'textInput';
+			} else {
+				block.type = 'numberInput';
+				if (block.default) {
+					block.default = Number.parseInt(String(block.default), 10);
 				}
-				if (item.inputType === 'number') {
-					item.type = 'numberInput';
-					if (item.default) {
-						item.default = Number.parseInt(String(item.default), 10);
-					}
-				}
-				migrated = true;
-			}
-			if (item.children) {
-				migrate(item.children);
 			}
 		}
-	};
-	migrate(pageEntity.content);
-	if (migrated) {
 		void updatePageContentInDatabase(deps.db, pageEntity.id, pageEntity.content);
 	}
 
@@ -187,7 +163,7 @@ async function packPageMany(
 		...new Set(
 			pages.flatMap((pageEntity) => [
 				...(pageEntity.eyeCatchingImageId ? [pageEntity.eyeCatchingImageId] : []),
-				...collectAttachedFileIds(pageEntity.content),
+				...scanPageContent(pageEntity.content).attachedFileIds,
 			]),
 		),
 	];
@@ -204,7 +180,7 @@ async function packPageMany(
 
 	return await Promise.all(
 		pages.map((pageEntity) => {
-			const attachedFileIds = collectAttachedFileIds(pageEntity.content);
+			const attachedFileIds = scanPageContent(pageEntity.content).attachedFileIds;
 			return packPage(
 				deps,
 				pageEntity,
@@ -245,7 +221,7 @@ export const pagesCreateParamDef = z.object({
 	title: z.string(),
 	name: z.string().min(1).regex(pageNamePattern),
 	summary: z.string().nullable().optional(),
-	content: z.array(z.record(z.string(), z.unknown())),
+	content: z.array(z.record(z.string(), z.unknown())).max(MAX_PAGE_BLOCKS),
 	variables: z.array(z.record(z.string(), z.unknown())),
 	script: z.string(),
 	eyeCatchingImageId: misskeyId().nullable().optional(),
@@ -259,6 +235,24 @@ export async function handleApiPagesCreate(
 	me: MiLocalUser,
 	params: Params<typeof pagesCreateParamDef>,
 ): Promise<Packed<'Page'>> {
+	const contentCheck = checkPageContent(params.content);
+	if (contentCheck === 'too-many-blocks') {
+		throw new ApiError({
+			status: 400,
+			message: 'The page has too many blocks or they are nested too deeply.',
+			code: 'TOO_MANY_BLOCKS',
+			id: '882bec8b-adc7-4e73-898e-ece40be6a00a',
+		});
+	}
+	if (contentCheck === 'invalid') {
+		throw new ApiError({
+			status: 400,
+			message: 'The page content is invalid.',
+			code: 'INVALID_CONTENT',
+			id: 'eb2230d1-2f65-4bdf-9c18-c40b9ede4216',
+		});
+	}
+
 	let eyeCatchingImage = null;
 	if (params.eyeCatchingImageId != null) {
 		eyeCatchingImage = await fetchDriveFileByIdAndUserIdFromDatabase(deps.db, params.eyeCatchingImageId, me.id);
@@ -390,6 +384,23 @@ export async function handleApiPagesUpdate(
 			message: 'Specified name already exists.',
 			code: 'NAME_ALREADY_EXISTS',
 			id: '2298a392-d4a1-44c5-9ebb-ac1aeaa5a9ab',
+		});
+	}
+
+	if (result.status === 'too-many-blocks') {
+		throw new ApiError({
+			status: 400,
+			message: 'The page has too many blocks or they are nested too deeply.',
+			code: 'TOO_MANY_BLOCKS',
+			id: 'c39ec121-38e1-4eb2-be34-f706224df4df',
+		});
+	}
+	if (result.status === 'invalid') {
+		throw new ApiError({
+			status: 400,
+			message: 'The page content is invalid.',
+			code: 'INVALID_CONTENT',
+			id: 'bf44daaf-4105-438e-868c-7ad10d1ae6ac',
 		});
 	}
 

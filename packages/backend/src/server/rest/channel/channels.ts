@@ -5,6 +5,7 @@
 
 import type { endpointMetas as channelsContracts } from '@/server/rest/contracts/channels.js';
 import type { ContractErrors } from '../endpoint-contract.js';
+import { MAX_CHANNEL_PINNED_NOTES } from '@/const.js';
 import type { Params } from '../validation.js';
 import { z } from 'zod';
 import type { Config } from '@/config.js';
@@ -47,7 +48,7 @@ import { parseId } from '@/misc/id/parse-id.js';
 import { isDuplicateKeyValueDatabaseError } from '@/misc/is-duplicate-key-value-database-error.js';
 import type { Packed } from '@/misc/json-schema.js';
 import { sqlLikeEscape } from '@/misc/sql-like-escape.js';
-import { misskeyId, paginationParams } from '@/misc/zod-params.js';
+import { misskeyId, paginationParams, uniqueItems } from '@/misc/zod-params.js';
 import type { MiMeta } from '@/models/entities.js';
 import type { MiChannel } from '@/models/Channel.js';
 import type { MiDriveFile } from '@/models/DriveFile.js';
@@ -99,7 +100,7 @@ export const channelUpdateParamDef = z.object({
 	description: z.string().max(2048).nullable().optional(),
 	bannerId: misskeyId().nullable().optional(),
 	isArchived: z.boolean().nullable().optional(),
-	pinnedNoteIds: z.array(misskeyId()).optional(),
+	pinnedNoteIds: uniqueItems(z.array(misskeyId()).max(MAX_CHANNEL_PINNED_NOTES)).optional(),
 	color: z.string().min(1).max(16).optional(),
 	isSensitive: z.boolean().nullable().optional(),
 	allowRenoteToExternal: z.boolean().nullable().optional(),
@@ -174,6 +175,11 @@ async function buildChannelPackHint(
 	};
 }
 
+/** 固定ノートの ID を重複なしで返す。DB には上限を超える件数や重複が入りうるので、読み出しでも切り詰める。 */
+function listEffectivePinnedNoteIds(channel: MiChannel): string[] {
+	return [...new Set(channel.pinnedNoteIds.slice(0, MAX_CHANNEL_PINNED_NOTES))];
+}
+
 function packChannel(
 	deps: ChannelsDependencies,
 	channel: MiChannel,
@@ -191,7 +197,7 @@ function packChannel(
 		userId: channel.userId,
 		bannerUrl: bannerFile ? getDriveFilePublicUrl(bannerFile, deps) : null,
 		bannerId: channel.bannerId,
-		pinnedNoteIds: channel.pinnedNoteIds,
+		pinnedNoteIds: listEffectivePinnedNoteIds(channel),
 		color: channel.color,
 		isArchived: channel.isArchived,
 		usersCount: channel.usersCount,
@@ -235,15 +241,13 @@ async function packChannelDetailed(
 	const hint = await buildChannelPackHint(deps, [channel], me);
 	const packed = packChannel(deps, channel, me, hint);
 
-	const pinnedNotes =
-		channel.pinnedNoteIds.length > 0 ? await listNotesByIdsFromDatabase(deps.db, channel.pinnedNoteIds) : [];
-	const packedPinnedNotes = (await packNoteMany(deps, pinnedNotes, me)).sort(
-		(a, b) => channel.pinnedNoteIds.indexOf(a.id) - channel.pinnedNoteIds.indexOf(b.id),
-	);
+	const notes = packed.pinnedNoteIds.length > 0 ? await listNotesByIdsFromDatabase(deps.db, packed.pinnedNoteIds) : [];
+	const noteById = new Map(notes.map((note) => [note.id, note]));
+	const orderedNotes = packed.pinnedNoteIds.map((id) => noteById.get(id)).filter((note) => note != null);
 
 	return {
 		...packed,
-		pinnedNotes: packedPinnedNotes,
+		pinnedNotes: await packNoteMany(deps, orderedNotes, me),
 	};
 }
 

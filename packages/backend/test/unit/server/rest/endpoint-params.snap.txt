@@ -400,6 +400,7 @@ channels/update.channelId: pattern="^[a-zA-Z0-9]+$" format="misskey:id"
 channels/update.name: minLength=1 maxLength=128
 channels/update.description<anyOf0>: maxLength=2048
 channels/update.bannerId<anyOf0>: pattern="^[a-zA-Z0-9]+$" format="misskey:id"
+channels/update.pinnedNoteIds: maxItems=50 uniqueItems=true
 channels/update.pinnedNoteIds[]: pattern="^[a-zA-Z0-9]+$" format="misskey:id"
 channels/update.color: minLength=1 maxLength=16
 charts/active-users: required=["span"]
@@ -1214,6 +1215,7 @@ page-push: required=["event","pageId"]
 page-push.pageId: pattern="^[a-zA-Z0-9]+$" format="misskey:id"
 pages/create: required=["content","name","script","title","variables"]
 pages/create.name: minLength=1 pattern="^[^\\s:\\/?#\\[\\]@!$&'()*+,;=\\\\%\\x00-\\x20]{1,256}$"
+pages/create.content: maxItems=1024
 pages/create.eyeCatchingImageId<anyOf0>: pattern="^[a-zA-Z0-9]+$" format="misskey:id"
 pages/create.font: enum=["serif","sans-serif"]
 pages/delete: required=["pageId"]

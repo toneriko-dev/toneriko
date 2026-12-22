@@ -4,13 +4,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import * as fs from 'node:fs';
-import { Readable } from 'node:stream';
-import * as streamPromises from 'node:stream/promises';
 import { z } from 'zod';
 import { sql } from 'drizzle-orm';
 import { isHostInExactDenyList } from '@/misc/host-list.js';
-import type { Context } from 'hono';
 import { DB_MAX_IMAGE_COMMENT_LENGTH } from '@/const.js';
 import type { Config } from '@/config.js';
 import type { DownloadService } from '@/core/net/download-service.js';
@@ -59,7 +55,6 @@ import type { MiMeta } from '@/models/Meta.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
 import { ApiError } from '../error.js';
 import { castMultipartFields } from '../string-params.js';
-import { readRequestBodyWithLimit } from '@/server/body-limit.js';
 import { packDriveFileOrFail } from '../../../core/drive/drive-file-packing.js';
 import type { DriveFileDependencies } from '../../../core/drive/drive-file-packing.js';
 import { buildDriveFileDeletionDependencies } from './drive-files.js';
@@ -80,82 +75,6 @@ export type DriveFileUploadDependencies = Omit<DriveFilesDependencies, 'internal
 		publishMainStream?: MainStreamPublisher;
 		publishDriveStream?: DriveStreamPublisher;
 	};
-
-// ファイル欠如・サイズ超過は、API互換性のためエラーボディ無しの生ステータスとして呼び出し元へ返す。
-export type MultipartResult =
-	| { status: 'missing-file' }
-	| { status: 'too-large' }
-	| { status: 'ok'; file: { name: string | null; path: string }; cleanup: () => void; fields: Record<string, unknown> };
-
-// multipart のフィールド・境界文字列ぶんの余裕。ファイル本体の上限は maxFileSize で別途判定する。
-const MULTIPART_OVERHEAD = 1024 * 1024;
-
-export async function readApiMultipartRequest(c: Context, config: Pick<Config, 'limits'>): Promise<MultipartResult> {
-	// c.req.formData() はボディ全体を上限なしでメモリに読むため、先に上限つきで読み切る。
-	class BodyLimitExceeded extends Error {}
-	let rawBody: Uint8Array;
-	try {
-		rawBody = await readRequestBodyWithLimit(
-			c.req.raw,
-			config.limits.maximumFileSizeBytes + MULTIPART_OVERHEAD,
-			() => new BodyLimitExceeded(),
-		);
-	} catch (err) {
-		if (err instanceof BodyLimitExceeded) {
-			return { status: 'too-large' };
-		}
-		throw err;
-	}
-
-	let formData: FormData;
-	try {
-		formData = await new Response(rawBody, {
-			headers: { 'content-type': c.req.header('content-type') ?? '' },
-		}).formData();
-	} catch {
-		return { status: 'missing-file' };
-	}
-
-	let fileValue: File | null = null;
-	const fields: Record<string, unknown> = {};
-
-	for (const [key, value] of formData.entries()) {
-		if (value instanceof File) {
-			if (key === 'file' && fileValue == null) {
-				fileValue = value;
-			}
-		} else {
-			fields[key] = value;
-		}
-	}
-
-	if (fileValue == null) {
-		return { status: 'missing-file' };
-	}
-	if (fileValue.size > config.limits.maximumFileSizeBytes) {
-		return { status: 'too-large' };
-	}
-
-	const [path] = await createTemp();
-	try {
-		await streamPromises.pipeline(
-			Readable.fromWeb(fileValue.stream() as import('node:stream/web').ReadableStream),
-			fs.createWriteStream(path),
-		);
-	} catch (err) {
-		// 書き出し失敗時は cleanup を返せないため、ここで一時ファイルを削除する。
-		fs.unlink(path, () => {});
-		throw err;
-	}
-
-	return {
-		status: 'ok',
-		file: { name: fileValue.name || null, path },
-		// createTemp() の cleanup は production 以外で一時ファイルを残すため、環境によらず消すものを渡す。
-		cleanup: () => fs.unlink(path, () => {}),
-		fields,
-	};
-}
 
 function driveFileInternalError(): ApiError {
 	return new ApiError({

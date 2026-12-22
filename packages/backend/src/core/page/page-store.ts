@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { and, asc, desc, eq, gt, inArray, ne, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
+import { checkPageContent } from '@/core/page/page-content.js';
 import { page } from '@/db/schema/page.js';
 import type { PageInsert, PageRow } from '@/db/schema/page.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
@@ -33,6 +35,8 @@ export type PageUpdateResult =
 	| { status: 'not-found' }
 	| { status: 'forbidden' }
 	| { status: 'name-conflict' }
+	| { status: 'invalid' }
+	| { status: 'too-many-blocks' }
 	| { status: 'ok'; before: MiPage; after: MiPage };
 
 export type PageDeleteResult = { status: 'not-found' } | { status: 'forbidden' } | { status: 'ok'; page: MiPage };
@@ -154,6 +158,14 @@ async function updatePageInTransaction(
 		const conflicts = await pageNameExistsForUserInDatabase(tx, userId, values.name, id);
 		if (conflicts) {
 			return { status: 'name-conflict' };
+		}
+	}
+
+	// 上限を超えて保存されているページも、本文を変えなければ題名などを更新できる。
+	if (values.content != null) {
+		const contentCheck = checkPageContent(values.content);
+		if (contentCheck !== 'ok' && !isDeepStrictEqual(values.content, before.content)) {
+			return { status: contentCheck };
 		}
 	}
 

@@ -32,6 +32,7 @@
 		"generate-api-json": "bun run compile-config && bun ./scripts/generate-api-json.js"
 	},
 	"dependencies": {
+		"@fastify/busboy": "3.2.7",
 		"@kitajs/html": "4.2.13",
 		"@misskey-dev/emoji-assets": "17.0.6",
 		"@misskey-dev/emoji-data": "17.0.6",

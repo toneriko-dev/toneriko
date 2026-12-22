@@ -30,6 +30,15 @@ export const DB_MAX_NOTE_CW_LENGTH = 512;
 /** DB に保存できる画像説明文の最大文字数。サロゲートペアは1文字として数える。 */
 export const DB_MAX_IMAGE_COMMENT_LENGTH = 512;
 
+/** チャンネルに固定できるノートの件数。 */
+export const MAX_CHANNEL_PINNED_NOTES = 50;
+
+/** ページのブロックの件数。入れ子のブロックも数える。 */
+export const MAX_PAGE_BLOCKS = 1024;
+
+/** ページのブロックの深さ。最上位のセクションの見出しが h2 なので、h6 のセクションの中身までを許す。 */
+export const MAX_PAGE_BLOCK_DEPTH = 6;
+
 export const FILE_TYPE_IMAGE = [
 	'image/png',
 	'image/gif',
