@@ -5,7 +5,7 @@
 		"type": "git",
 		"url": "https://github.com/toneriko-dev/toneriko.git"
 	},
-	"packageManager": "bun@1.4.3",
+	"packageManager": "bun@1.5.0",
 	"workspaces": [
 		"packages/backend",
 		"packages/frontend",
@@ -19,7 +19,7 @@
 	],
 	"private": true,
 	"engines": {
-		"bun": "^1.4.3"
+		"bun": "^1.5.0"
 	},
 	"scripts": {
 		"compile-config": "cd packages/backend && bun run compile-config",
@@ -111,7 +111,7 @@
 		"semver": "7.8.6",
 		"sharp": "0.35.5",
 		"undici": "7.30.1",
-		"vitest": "5.0.5"
+		"vitest": "5.1.2"
 	},
 	"patchedDependencies": {
 		"@rushstack/ts-command-line@5.3.16": "dependency-patches/@rushstack%2Fts-command-line@5.3.16.patch"

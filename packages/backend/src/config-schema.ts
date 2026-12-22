@@ -178,8 +178,8 @@ export const sourceConfigV2Schema = z.strictObject({
 				})
 				.prefault({}),
 		})
-		// Bun.sql の idleTimeout は通信の無い時間で切るので、応答を待っている問い合わせも途中で切る。
-		// statement_timeout が先に効く長さでないと、長い問い合わせが時間切れのエラーではなく切断で失敗する。
+		// 長い問い合わせは、切断ではなく statement_timeout の時間切れで終わらせる。Bun.sql の idleTimeout は
+		// 応答待ちの問い合わせを切らないので、この検査は接続を閉じる時間の設定ミスを起動時に見つけるためのもの。
 		.refine(
 			(value) => {
 				const idle = parseDuration(value.pool.idleConnectionTimeout);

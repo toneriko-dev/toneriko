@@ -86,7 +86,7 @@ describe('configVersion 2 schema', () => {
 		).toThrow();
 	});
 
-	// Bun.sql の idleTimeout は実行中の問い合わせも切るので、statement_timeout が先に効く組み合わせだけを受け付ける。
+	// 遊休接続を閉じる時間は statement_timeout より長い組み合わせだけを受け付ける。
 	test('keeps idle connections longer than any statement can run', () => {
 		const parsePool = (pool: Record<string, string>) =>
 			sourceConfigV2Schema.parse({

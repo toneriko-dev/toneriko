@@ -17,7 +17,7 @@
 		"@types/node": "26.6.4",
 		"@typescript/lib-webworker": "npm:@types/serviceworker@0.0.200",
 		"rolldown": "1.2.19",
-		"vitest": "5.0.5"
+		"vitest": "5.1.2"
 	},
 	"type": "module"
 }
