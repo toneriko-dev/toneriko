@@ -20,6 +20,7 @@
     "packages/backend": {
       "name": "backend",
       "dependencies": {
+        "@fastify/busboy": "3.2.7",
         "@kitajs/html": "4.2.13",
         "@misskey-dev/emoji-assets": "17.0.6",
         "@misskey-dev/emoji-data": "17.0.6",
@@ -412,6 +413,8 @@
     "@esbuild/win32-ia32": ["@esbuild/win32-ia32@0.25.12", "", { "os": "win32", "cpu": "ia32" }, "sha512-HkqnmmBoCbCwxUKKNPBixiWDGCpQGVsrQfJoVGYLPT41XWF8lHuE5N6WhVia2n4o5QK5M4tYr21827fNhi4byQ=="],
 
     "@esbuild/win32-x64": ["@esbuild/win32-x64@0.25.12", "", { "os": "win32", "cpu": "x64" }, "sha512-alJC0uCZpTFrSL0CCDjcgleBXPnCrEAhTBILpeAp7M/OFgoqtAetfBzX0xM00MUsVVPpVjlPuMbREqnZCXaTnA=="],
+
+    "@fastify/busboy": ["@fastify/busboy@3.2.7", "", {}, "sha512-IVR+ecpSAJX1VOn0VsDccT8dIqgekrpzxgDrZxdZoz+DCYh3OyYyaBS52zsz+qu6ruPeMrFo2fjZoMvp8SLYnQ=="],
 
     "@fedify/vocab": ["@fedify/vocab@2.4.1", "", { "dependencies": { "@fedify/vocab-runtime": "2.4.1", "@fedify/vocab-tools": "2.4.1", "@fedify/webfinger": "2.4.1", "@logtape/logtape": "^2.2.0", "@multiformats/base-x": "^4.0.1", "@opentelemetry/api": "^1.9.1", "asn1js": "^3.0.10", "es-toolkit": "1.46.1", "jsonld": "^9.0.0", "pkijs": "^3.3.3", "temporal-polyfill": "^1.0.1" } }, "sha512-s4tTVak2cJ4EjA9QobJOcz7FxSB4ikrSCnADrTRQU+fYb0f56N2Owui3Na7iZ2q+qceMeUPh2FLlcb01So+3Uw=="],
 

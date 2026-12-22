@@ -597,6 +597,44 @@ describe('Endpoints', () => {
 		});
 	});
 
+	describe('チャンネルの固定ノート', () => {
+		test('上限を超える件数と重複を断り、保存した順に返す', async () => {
+			const now = Date.now();
+			const channel = await createChannelInDatabase(db, { id: genId(), name: `pins ${now}`, userId: alice.id });
+			const [first, second] = [await post(alice, { text: 'first' }), await post(alice, { text: 'second' })];
+			const update = async (pinnedNoteIds: string[]) =>
+				await api('channels/update', { channelId: channel.id, pinnedNoteIds }, alice);
+
+			for (const invalid of [Array.from({ length: 51 }, () => genId()), [first.id, first.id]]) {
+				const res = await update(invalid);
+				expect(res.status).toBe(400);
+				expect(castAsError(res.body as any).error.code).toBe('INVALID_PARAM');
+			}
+
+			expect((await update([second.id, first.id])).status).toBe(200);
+			const shown = await api('channels/show', { channelId: channel.id });
+			expect(shown.body.pinnedNoteIds).toEqual([second.id, first.id]);
+			expect(shown.body.pinnedNotes?.map((note) => note.id)).toEqual([second.id, first.id]);
+		});
+
+		test('上限を超えて保存されている固定ノートは、先頭から上限までを重複なしで返す', async () => {
+			const pinned = await post(alice, { text: 'pinned' });
+			const beyond = await post(alice, { text: 'beyond the limit' });
+			const filler = Array.from({ length: 48 }, () => genId());
+			const channel = await createChannelInDatabase(db, {
+				id: genId(),
+				name: 'too many pins',
+				userId: alice.id,
+				pinnedNoteIds: [pinned.id, pinned.id, ...filler, beyond.id],
+			});
+
+			const shown = await api('channels/show', { channelId: channel.id });
+			expect(shown.status).toBe(200);
+			expect(shown.body.pinnedNoteIds).toEqual([pinned.id, ...filler]);
+			expect(shown.body.pinnedNotes?.map((note) => note.id)).toEqual([pinned.id]);
+		});
+	});
+
 	describe('channels/search', () => {
 		let channelSearchFixture: {
 			prefix: string;
@@ -877,6 +915,28 @@ describe('Endpoints', () => {
 			assert.ok(res.body);
 			expect(castAsError(res.body).error.code).toBe('INVALID_PARAM');
 			expect(castAsError(res.body).error.kind).toBe('client');
+		});
+
+		test('multipart の項目が多すぎる・長すぎる要求と、複数のファイルを 413 で断る', async () => {
+			const attempt = async (edit: (form: FormData) => void) => {
+				const form = new FormData();
+				form.append('i', alice.token);
+				form.append('force', 'true');
+				form.append('file', new Blob(['multipart limit']), 'limit.txt');
+				edit(form);
+				return (await relativeFetch('api/drive/files/create', { method: 'POST', body: form })).status;
+			};
+
+			expect(await attempt(() => {})).toBe(200);
+			expect(
+				await attempt((form) => {
+					for (let i = 0; i < 17; i++) {
+						form.append(`extra${i}`, 'x');
+					}
+				}),
+			).toBe(413);
+			expect(await attempt((form) => form.append('comment', 'x'.repeat(16 * 1024 + 1)))).toBe(413);
+			expect(await attempt((form) => form.append('file2', new Blob(['second']), 'second.txt'))).toBe(413);
 		});
 
 		test('存在しないフォルダーにはファイルを作成できない', async () => {

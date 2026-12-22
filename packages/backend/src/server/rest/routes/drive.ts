@@ -7,7 +7,8 @@ import type { Hono } from 'hono';
 import { assertCredential, authenticateApiToken } from '../auth/auth.js';
 import { applyEndpointGuards } from '../endpoint-guards.js';
 import { endpointMetas } from '@/server/rest/endpoint-metas.js';
-import { handleApiDriveFilesCreate, readApiMultipartRequest } from '../drive/drive-file-upload.js';
+import { handleApiDriveFilesCreate } from '../drive/drive-file-upload.js';
+import { readMultipartUpload } from '../drive/multipart-upload.js';
 import { invalidParamError, payloadTooLargeError } from '../error.js';
 import { jsonResponse, tokenFromRequest, getRequestIp, runApiEndpoint } from '../shell-helpers.js';
 import type { ShellDependencies } from '../shell.js';
@@ -17,7 +18,7 @@ const driveFilesCreateMeta = endpointMetas['drive/files/create'].meta;
 export function registerDriveRoutes(app: Hono, deps: ShellDependencies): void {
 	app.post('/drive/files/create', async (c) => {
 		return await runApiEndpoint(c, async () => {
-			const parsed = await readApiMultipartRequest(c, deps.config);
+			const parsed = await readMultipartUpload(c.req.raw, deps.config.limits.maximumFileSizeBytes);
 			if (parsed.status === 'missing-file') {
 				throw invalidParamError({ param: 'file', reason: 'required' });
 			}
@@ -39,7 +40,7 @@ export function registerDriveRoutes(app: Hono, deps: ShellDependencies): void {
 
 				return jsonResponse(c, await handleApiDriveFilesCreate(deps, auth.user, fields, file, ip, headers));
 			} finally {
-				cleanup();
+				await cleanup();
 			}
 		});
 	});

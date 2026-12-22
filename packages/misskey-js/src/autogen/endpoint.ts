@@ -5570,12 +5570,14 @@ export type Endpoints = {
             | 'AUTHENTICATION_FAILED'
             | 'CREDENTIAL_REQUIRED'
             | 'INTERNAL_ERROR'
+            | 'INVALID_CONTENT'
             | 'INVALID_PARAM'
             | 'NAME_ALREADY_EXISTS'
             | 'NO_SUCH_FILE'
             | 'PAYLOAD_TOO_LARGE'
             | 'PERMISSION_DENIED'
             | 'RATE_LIMIT_EXCEEDED'
+            | 'TOO_MANY_BLOCKS'
             | 'YOUR_ACCOUNT_MOVED'
             | 'YOUR_ACCOUNT_SUSPENDED';
     };
@@ -5654,6 +5656,7 @@ export type Endpoints = {
             | 'AUTHENTICATION_FAILED'
             | 'CREDENTIAL_REQUIRED'
             | 'INTERNAL_ERROR'
+            | 'INVALID_CONTENT'
             | 'INVALID_PARAM'
             | 'NAME_ALREADY_EXISTS'
             | 'NO_SUCH_FILE'
@@ -5661,6 +5664,7 @@ export type Endpoints = {
             | 'PAYLOAD_TOO_LARGE'
             | 'PERMISSION_DENIED'
             | 'RATE_LIMIT_EXCEEDED'
+            | 'TOO_MANY_BLOCKS'
             | 'YOUR_ACCOUNT_MOVED'
             | 'YOUR_ACCOUNT_SUSPENDED';
     };

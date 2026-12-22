@@ -890,6 +890,63 @@ describe('Endpoints', () => {
 			expect(castAsError(duplicateName.body as any).error.id).toBe('4650348e-301c-499a-83c9-6aa988c66bc1');
 		});
 
+		test('ページのブロックの件数・深さ・形を検査し、上限を超えて保存済みのページは本文以外を更新できる', async () => {
+			const suffix = Date.now().toString(36);
+			const texts = (length: number) => Array.from({ length }, () => ({ type: 'text', text: 'a' }));
+			let deep: Record<string, unknown>[] = [{ type: 'text' }];
+			for (let i = 0; i < 6; i++) {
+				deep = [{ type: 'section', children: deep }];
+			}
+			const rejected: [Record<string, unknown>[], string][] = [
+				[[{ type: 'section', children: texts(1024) }], 'TOO_MANY_BLOCKS'],
+				[deep, 'TOO_MANY_BLOCKS'],
+				[[{ type: 'section', children: [null] }], 'INVALID_CONTENT'],
+			];
+			const stored = [{ type: 'input', inputType: 'text' }, ...texts(1024)];
+			const page = await createPageInDatabase(db, {
+				id: genId(),
+				updatedAt: new Date(),
+				title: 'over the limit',
+				name: `hono-page-over-${suffix}`,
+				summary: null,
+				alignCenter: false,
+				hideTitleWhenPinned: false,
+				font: 'sans-serif',
+				userId: alice.id,
+				eyeCatchingImageId: null,
+				content: stored,
+				variables: [],
+				script: '',
+				visibility: 'public',
+			});
+
+			for (const [content, code] of rejected) {
+				const created = await api(
+					'pages/create',
+					{ title: 'a', name: `hono-page-rejected-${suffix}`, content, variables: [], script: '' },
+					alice,
+				);
+				expect(created.status).toBe(400);
+				expect(castAsError(created.body as any).error.code).toBe(code);
+
+				const updated = await api('pages/update', { pageId: page.id, content }, alice);
+				expect(updated.status).toBe(400);
+				expect(castAsError(updated.body as any).error.code).toBe(code);
+			}
+
+			const shown = await api('pages/show', { pageId: page.id }, alice);
+			expect(shown.body.content).toEqual(stored);
+			const renamed = await api(
+				'pages/update',
+				{ pageId: page.id, title: 'renamed', content: shown.body.content },
+				alice,
+			);
+			expect(renamed.status).toBe(204);
+			const after = await api('pages/show', { pageId: page.id }, alice);
+			expect(after.body.title).toBe('renamed');
+			expect(after.body.content).toEqual(stored);
+		});
+
 		test('pages/update updates a page and rejects missing pages, foreign pages, and name conflicts', async () => {
 			const suffix = Date.now().toString(36);
 			const other = await createPageInDatabase(db, {
