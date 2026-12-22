@@ -165,7 +165,7 @@ export type OAuthProviderRuntimeDependencies = {
 	config: Config;
 	db: MiDrizzleDatabase;
 	httpRequestService: {
-		send: (url: string) => Promise<HttpResponseLike>;
+		send: (url: string, args: { size: number }) => Promise<HttpResponseLike>;
 	};
 	getCommonData: () => Promise<CommonData>;
 	logger: Logger;
