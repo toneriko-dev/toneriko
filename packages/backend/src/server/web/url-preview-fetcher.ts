@@ -28,7 +28,8 @@ SOFTWARE.
 */
 
 import { detect } from 'chardet';
-import { parse, TextNode } from 'node-html-parser';
+import { TextNode } from 'node-html-parser';
+import { parseUntrustedHtml } from '@/misc/parse-untrusted-html.js';
 import type { HTMLElement } from 'node-html-parser';
 import type { UrlPreviewSummary } from 'misskey-js/entities.js';
 import type { HttpRequestService, HttpRequestSendResponse } from '@/core/net/http-request-service.js';
@@ -204,8 +205,11 @@ export async function fetchUrlPreview(
 	const actualUrl = response.url === requested.href ? input : response.url;
 	const url = new URL(actualUrl);
 	if (isWikipedia(url)) return await fetchWikipedia(url, actualUrl);
-	const root = parse(url.hostname === 'bsky.app' ? await response.text() : await decodeHtml(response), {
-		blockTextElements: { script: true, noscript: true, style: true, pre: true, title: true },
+	const root = parseUntrustedHtml(url.hostname === 'bsky.app' ? await response.text() : await decodeHtml(response), {
+		maxLength: options.contentLengthLimit,
+		parserOptions: {
+			blockTextElements: { script: true, noscript: true, style: true, pre: true, title: true },
+		},
 	});
 	if (amazonHosts.has(url.hostname)) {
 		const title = root.querySelector('#title')?.text ?? '';
@@ -344,7 +348,7 @@ async function fetchOEmbedPlayer(
 			!body.html.endsWith('</iframe>')
 		)
 			return null;
-		const fragment = parse(body.html);
+		const fragment = parseUntrustedHtml(body.html);
 		const frames = fragment.querySelectorAll('iframe');
 		const frame = frames[0];
 		// 埋め込みHTMLは返さず、単独のHTTPS iframeから許可した属性だけを取り出す。

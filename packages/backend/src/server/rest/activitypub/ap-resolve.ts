@@ -5,7 +5,7 @@
 
 import { toPuny } from '@/misc/to-puny.js';
 import { isHostInAllowList, isHostInDenyList } from '@/misc/host-list.js';
-import * as htmlParser from 'node-html-parser';
+import { parseUntrustedHtml } from '@/misc/parse-untrusted-html.js';
 import type { Config } from '@/config.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { HttpRequestService } from '@/core/net/http-request-service.js';
@@ -301,7 +301,7 @@ async function signedGet(
 		const html = await res.text();
 
 		try {
-			const document = htmlParser.parse(html);
+			const document = parseUntrustedHtml(html);
 			const alternate = document.querySelector('head > link[rel="alternate"][type="application/activity+json"]');
 			if (alternate) {
 				const href = alternate.getAttribute('href');

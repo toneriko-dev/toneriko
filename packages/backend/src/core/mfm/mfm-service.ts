@@ -7,6 +7,7 @@ import { URL } from 'node:url';
 import * as htmlParser from 'node-html-parser';
 import type { Config } from '@/config.js';
 import { normalizeForSearch } from '@/misc/normalize-for-search.js';
+import { parseUntrustedHtml } from '@/misc/parse-untrusted-html.js';
 import type { IMentionedRemoteUsers } from '@/models/Note.js';
 import { mfmToHtml } from '@/core/mfm/mfm-to-html.js';
 import type * as mfm from 'mfm-js';
@@ -34,7 +35,8 @@ function anchorToMfm(
 		const part = txt.split('@');
 		// ホストのない @user 形式には href のホストを補い、@user@host 形式はそのまま扱う。
 		if (part.length === 2 && href) {
-			return `${txt}@${new URL(href).hostname}`;
+			const hostname = URL.parse(href)?.hostname;
+			return hostname ? `${txt}@${hostname}` : txt;
 		}
 		if (part.length === 3) {
 			return txt;
@@ -97,6 +99,11 @@ function parseRubyPairs(node: htmlParser.HTMLElement): [string, string][] | null
 		}
 
 		if (child.tagName === 'RT' && ruby.length > 0) {
+			// 入れ子の ruby では、段ごとに部分木全体を読み直すと深さの 2 乗の時間がかかる。
+			// 要素を含む rt は読まずに、通常のテキストとして解析させる。
+			if (child.childNodes.some((node) => node instanceof htmlParser.HTMLElement)) {
+				return null;
+			}
 			const rt = getText(child);
 			if (RUBY_UNSUPPORTED.test(rt)) {
 				return null;
@@ -119,7 +126,7 @@ export function createMfmService(config: Config) {
 		const normalizedHashtagNames =
 			hashtagNames == null ? undefined : new Set<string>(hashtagNames.map((x) => normalizeForSearch(x)));
 
-		const doc = htmlParser.parse(`<div>${html}</div>`);
+		const doc = parseUntrustedHtml(`<div>${html}</div>`);
 
 		let text = '';
 

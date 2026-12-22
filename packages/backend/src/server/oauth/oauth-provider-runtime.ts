@@ -5,7 +5,8 @@
 
 import dns from 'node:dns/promises';
 import { createHash } from 'node:crypto';
-import * as htmlParser from 'node-html-parser';
+import type * as htmlParser from 'node-html-parser';
+import { parseUntrustedHtml, UNTRUSTED_HTML_MAX_LENGTH } from '@/misc/parse-untrusted-html.js';
 import type * as Redis from 'ioredis';
 import { extractLinkHeaderUrisByRel } from '@/misc/parse-link-header.js';
 import ipaddr from 'ipaddr.js';
@@ -223,7 +224,7 @@ async function discoverClientInformation(
 	id: string,
 ): Promise<ClientInformation> {
 	try {
-		const res = await httpRequestService.send(id);
+		const res = await httpRequestService.send(id, { size: UNTRUSTED_HTML_MAX_LENGTH });
 
 		const redirectUris: string[] = [];
 		let name = id;
@@ -266,7 +267,7 @@ async function discoverClientInformation(
 			}
 		} else {
 			const text = await res.text();
-			const doc = htmlParser.parse(`<div>${text}</div>`);
+			const doc = parseUntrustedHtml(`<div>${text}</div>`);
 
 			redirectUris.push(
 				...[...doc.querySelectorAll('link[rel=redirect_uri][href]')]

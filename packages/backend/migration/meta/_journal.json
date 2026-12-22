@@ -22,6 +22,13 @@
       "when": 1791387706683,
       "tag": "0002_antenna_cache_version",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797955778067,
+      "tag": "0003_truncate_user_emojis",
+      "breakpoints": true
     }
   ]
 }

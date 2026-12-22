@@ -9,6 +9,8 @@ import { z } from 'zod';
 import { toArray, toSingle } from '@/misc/prelude/array.js';
 import { truncate } from '@/misc/truncate.js';
 import { checkHttps } from '@/misc/check-https.js';
+import { MAX_USER_EMOJIS } from '@/const.js';
+import { sliceCodePoints, sliceCodeUnits } from '@/misc/slice-code-points.js';
 import { normalizeForSearch } from '@/misc/normalize-for-search.js';
 import { genId } from '@/misc/id/gen-id.js';
 import { misskeyId } from '@/misc/zod-params.js';
@@ -187,6 +189,12 @@ function punyHostOfUrl(url: string): string {
 	return `${toPuny(urlObj.hostname)}${urlObj.port.length > 0 ? ':' + urlObj.port : ''}`;
 }
 
+// リモートのプロフィールから受け付ける項目の数と長さ。閲覧のたびに全項目を解析・送信するため制限する。
+const MAX_REMOTE_PROFILE_FIELDS = 16;
+const MAX_REMOTE_PROFILE_FIELD_NAME_LENGTH = 256;
+const MAX_REMOTE_PROFILE_FIELD_VALUE_LENGTH = 1500;
+const MAX_REMOTE_PROFILE_FIELD_HTML_LENGTH = 8192;
+
 function analyzeAttachments(
 	config: Pick<Config, 'instance'>,
 	attachments: IObject | IObject[] | undefined,
@@ -194,15 +202,33 @@ function analyzeAttachments(
 	const fields: { name: string; value: string }[] = [];
 
 	if (Array.isArray(attachments)) {
-		for (const attachment of attachments.filter(isPropertyValue)) {
+		const mfmService = createMfmService(config as Config);
+		for (const attachment of attachments) {
+			if (fields.length === MAX_REMOTE_PROFILE_FIELDS) break;
+			if (!isPropertyValue(attachment)) continue;
+			const html = sliceCodeUnits(attachment.value, MAX_REMOTE_PROFILE_FIELD_HTML_LENGTH);
 			fields.push({
-				name: attachment.name,
-				value: createMfmService(config as Config).fromHtml(attachment.value),
+				name: sliceCodePoints(attachment.name, MAX_REMOTE_PROFILE_FIELD_NAME_LENGTH),
+				value: sliceCodePoints(mfmService.fromHtml(html), MAX_REMOTE_PROFILE_FIELD_VALUE_LENGTH),
 			});
 		}
 	}
 
 	return fields;
+}
+
+/** プロフィールの絵文字タグから、登録できるものを名前の重複なく上限まで取り出す。 */
+function limitProfileEmojiTags(tags: IObject | IObject[] | undefined): IObject[] {
+	const result = new Map<string, IObject>();
+	for (const tag of toArray(tags)) {
+		if (result.size >= MAX_USER_EMOJIS) break;
+		if (!isEmoji(tag) || typeof tag.name !== 'string') continue;
+		const url = (tag.icon as { url?: unknown } | undefined)?.url;
+		if (typeof url !== 'string' || !checkHttps(url)) continue;
+		const name = tag.name.replaceAll(':', '');
+		if (!result.has(name)) result.set(name, tag);
+	}
+	return [...result.values()];
 }
 
 export async function extractEmojis(
@@ -476,12 +502,12 @@ export async function updatePerson(
 
 	const person = validateActor(deps.config, object, uri);
 
-	const emojis = await extractEmojis(deps, person.tag ?? [], exist.host).catch(() => [] as MiEmoji[]);
+	const emojis = await extractEmojis(deps, limitProfileEmojiTags(person.tag), exist.host).catch(() => [] as MiEmoji[]);
 	const emojiNames = emojis.map((emoji) => emoji.name);
 
 	const fields = analyzeAttachments(deps.config, person.attachment ?? []);
 
-	const tags = extractApHashtags(person.tag).map(normalizeForSearch).splice(0, 32);
+	const tags = extractApHashtags(person.tag).slice(0, 32).map(normalizeForSearch);
 
 	const [followingVisibility, followersVisibility] = await Promise.all(
 		[isPublicCollection(deps, person.following, history), isPublicCollection(deps, person.followers, history)].map(
@@ -639,7 +665,7 @@ export async function createPerson(
 	}
 
 	const fields = analyzeAttachments(deps.config, person.attachment ?? []);
-	const tags = extractApHashtags(person.tag).map(normalizeForSearch).splice(0, 32);
+	const tags = extractApHashtags(person.tag).slice(0, 32).map(normalizeForSearch);
 	const isBot = getApType(object) === 'Service' || getApType(object) === 'Application';
 
 	const [followingVisibility, followersVisibility] = await Promise.all(
@@ -656,7 +682,7 @@ export async function createPerson(
 		throw new Error('unexpected schema of person url: ' + url);
 	}
 
-	const emojis = await extractEmojis(deps, person.tag ?? [], host)
+	const emojis = await extractEmojis(deps, limitProfileEmojiTags(person.tag), host)
 		.then((_emojis) => _emojis.map((emoji) => emoji.name))
 		.catch(() => [] as string[]);
 

@@ -110,6 +110,14 @@ class JsonLdForbiddenDirectiveError extends JsonLdError {
 	}
 }
 
+class JsonLdCanonicalizationTimeoutError extends JsonLdError {
+	constructor() {
+		super('8562cce7-8f40-4d38-9198-617015073251', 'LD signature canonicalization timed out');
+	}
+}
+
+/** 空白ノードの多い文書では正規化の計算量が大きく増えるため、署名検証 1 回あたりの時間を制限する。 */
+const LD_SIGNATURE_CANONICALIZATION_TIMEOUT = 5000;
 const FORBIDDEN_DIRECTIVES = new Set(['@included', '@graph', '@reverse']);
 const LOADER_TIMEOUT = 5000;
 
@@ -213,14 +221,18 @@ export function createJsonLd(httpRequestService: HttpRequestService) {
 		};
 	}
 
-	async function normalize(data: JsonLdDocument): Promise<string> {
-		const customLoader = getLoader();
-		return (await import('jsonld')).default.normalize(data, {
-			documentLoader: customLoader,
-		});
+	async function normalize(data: JsonLdDocument, signal?: AbortSignal): Promise<string> {
+		signal?.throwIfAborted();
+		const options = {
+			documentLoader: getLoader(),
+			canonizeOptions: { signal },
+		};
+		const normalized = await (await import('jsonld')).default.normalize(data, options);
+		signal?.throwIfAborted();
+		return normalized;
 	}
 
-	async function createVerifyData(data: unknown, options: unknown): Promise<string> {
+	async function createVerifyData(data: unknown, options: unknown, signal?: AbortSignal): Promise<string> {
 		const transformedOptions: Record<string, unknown> = {
 			...(options as Record<string, unknown>),
 			'@context': 'https://w3id.org/identity/v1',
@@ -230,11 +242,11 @@ export function createJsonLd(httpRequestService: HttpRequestService) {
 		delete transformedOptions['signatureValue'];
 		const canonizedOptions =
 			canonicalizeSignatureOptions(transformedOptions) ??
-			(await normalize(transformedOptions as unknown as JsonLdDocument)).toString();
+			(await normalize(transformedOptions as unknown as JsonLdDocument, signal)).toString();
 		const optionsHash = sha256(canonizedOptions);
 		const transformedData: Record<string, unknown> = { ...(data as Record<string, unknown>) };
 		delete transformedData['signature'];
-		const cannonizedData = await normalize(transformedData as unknown as JsonLdDocument);
+		const cannonizedData = await normalize(transformedData as unknown as JsonLdDocument, signal);
 		const documentHash = sha256(cannonizedData.toString());
 		return `${optionsHash}${documentHash}`;
 	}
@@ -290,7 +302,16 @@ export function createJsonLd(httpRequestService: HttpRequestService) {
 			if (signed.signature == null) {
 				throw new Error('verifyRsaSignature2017: data.signature is required');
 			}
-			const toBeSigned = await createVerifyData(data, signed.signature);
+			const signal = AbortSignal.timeout(LD_SIGNATURE_CANONICALIZATION_TIMEOUT);
+			let toBeSigned: string;
+			try {
+				toBeSigned = await createVerifyData(data, signed.signature, signal);
+			} catch (error) {
+				if (signal.aborted) {
+					throw new JsonLdCanonicalizationTimeoutError();
+				}
+				throw error;
+			}
 			const verifier = crypto.createVerify('sha256');
 			verifier.update(toBeSigned);
 			return verifier.verify(publicKey, signed.signature.signatureValue, 'base64');
