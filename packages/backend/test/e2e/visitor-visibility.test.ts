@@ -23,6 +23,7 @@ import {
 	react,
 	relativeFetch,
 	resolveStreamingUrl,
+	role,
 	signup,
 	successfulApiCall,
 } from '../utils.js';
@@ -57,6 +58,7 @@ describe('ugcVisibilityForVisitor (未ログインの閲覧者に見せる範囲
 	let remoteParent: Note;
 	let channelId: string;
 	let clipId: string;
+	let roleId: string;
 
 	const setVisibility = async (value: Setting) => {
 		await successfulApiCall({
@@ -98,6 +100,11 @@ describe('ugcVisibilityForVisitor (未ログインの閲覧者に見せる範囲
 		];
 		remoteParent = replies[1]!;
 		leaf = await post(local, { text: 'leaf', replyId: remoteParent.id });
+
+		roleId = (await role(root, { isPublic: true, isExplorable: true })).id;
+		for (const user of [local, remote]) {
+			await successfulApiCall({ endpoint: 'admin/roles/assign', parameters: { roleId, userId: user.id }, user: root });
+		}
 
 		clipId = (await clip(local, { isPublic: true })).id;
 		for (const note of [localNote, remoteNote]) {
@@ -295,17 +302,16 @@ describe('ugcVisibilityForVisitor (未ログインの閲覧者に見せる範囲
 		});
 
 		test('ストリーミングは見せてよい投稿者の投稿と、見せてよいノートの更新だけを流す', async () => {
-			const streamed = async (user: UserToken | null) => {
-				const stream = await openStream(user, {
+			const connect = async (user: UserToken | null) =>
+				await openStream(user, {
 					global: { channel: 'globalTimeline' },
 					local: { channel: 'localTimeline' },
 					hashtag: { channel: 'hashtag', params: { q: [[`stream${tag}`]] } },
 					channel: { channel: 'channel', params: { channelId } },
+					role: { channel: 'roleTimeline', params: { roleId } },
 				});
-				return stream;
-			};
-			const visitor = await streamed(null);
-			const signedIn = await streamed(viewer);
+			const visitor = await connect(null);
+			const signedIn = await connect(viewer);
 			try {
 				for (const stream of [visitor, signedIn]) {
 					stream.send('subNote', { id: localNote.id });
@@ -326,6 +332,7 @@ describe('ugcVisibilityForVisitor (未ログインの閲覧者に見せる範囲
 					local: authors.filter((author) => author === 'local').map((author) => notes[author].id),
 					hashtag: authors.map((author) => notes[author].id),
 					channel: authors.map((author) => channelNotes[author].id),
+					role: authors.flatMap((author) => [notes[author].id, channelNotes[author].id]).sort(),
 				});
 				await vi.waitFor(() => {
 					expect(signedIn.noteIds()).toEqual(expectedFor(['local', 'remote']));
@@ -372,7 +379,8 @@ async function openStream(
 					id,
 					messages
 						.filter((message) => message.type === 'channel' && message.body.id === id && message.body.type === 'note')
-						.map((message) => message.body.body.id),
+						.map((message) => message.body.body.id)
+						.sort(),
 				]),
 			),
 		updates: () => messages.filter((message) => message.type === 'noteUpdated').map((message) => message.body.type),
