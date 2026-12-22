@@ -27,7 +27,18 @@ export function detectI18nFacadeChunk(sourceCode: string, fileName: string, file
 		return null;
 	}
 
-	// import と export だけからなるモジュールを facade として扱う。
+	// 再 export だけ、または import と export だけからなるモジュールを facade として扱う。
+	// どちらの形になるかは minifier が決める。
+	const [firstNode] = programNode.body;
+	if (programNode.body.length === 1 && firstNode?.type === 'ExportNamedDeclaration' && firstNode.source != null) {
+		return {
+			fileName: path.posix.basename(firstNode.source.value),
+			nameMap: Object.fromEntries(
+				firstNode.specifiers.map((spec) => [getExportName(spec.exported), getExportName(spec.local)]),
+			),
+		};
+	}
+
 	if (programNode.body.length !== 2) {
 		return null;
 	}
