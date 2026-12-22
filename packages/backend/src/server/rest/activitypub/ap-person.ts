@@ -237,7 +237,12 @@ export async function extractEmojis(
 	host: string,
 ): Promise<MiEmoji[]> {
 	const punyHost = toPuny(host);
-	const emojiTags = toArray(tags).filter(isEmoji);
+	const emojiTags = toArray(tags)
+		.filter(isEmoji)
+		.filter((tag) => {
+			const url: unknown = toSingle(tag.icon)?.url;
+			return typeof url === 'string' && checkHttps(url);
+		});
 
 	const existingEmojis = await listEmojisByHostAndNamesFromDatabase(
 		deps.db,

@@ -9,6 +9,9 @@ import type { ComputedRef } from 'vue';
 // frontend の MkCustomEmoji と embed の EmCustomEmoji が、同じ規則でカスタム絵文字の画像 URL を決めるための共通処理。
 // 絵文字一覧とメディアプロキシはアプリごとに異なるので呼び出し側から渡す。
 
+// `/emoji/` の後ろに階層を含むパス (`/emoji/../x` など) は一致しない。
+const customEmojiImagePathRegex = /^\/emoji\/[\w+\-.@:]+\.webp$/;
+
 type CustomEmojiUrlProps = {
 	readonly name: string;
 	readonly host?: string | null | undefined;
@@ -59,7 +62,7 @@ export function useCustomEmojiUrl(
 			return undefined;
 		}
 
-		return rawUrl.value.startsWith('/emoji/') || (props.useOriginalSize && isLocal.value)
+		return customEmojiImagePathRegex.test(rawUrl.value) || (props.useOriginalSize && isLocal.value)
 			? rawUrl.value
 			: deps.getProxiedImageUrl(rawUrl.value, props.useOriginalSize ? undefined : 'emoji', false, true);
 	});

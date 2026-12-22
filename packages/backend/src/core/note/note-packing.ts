@@ -6,6 +6,7 @@
 import { toPuny, toPunyNullable } from '@/misc/to-puny.js';
 import type * as Redis from 'ioredis';
 import { fetchChannelByIdFromDatabase, listChannelsByIdsFromDatabase } from '@/core/channel/channel-store.js';
+import { resolveEmojiImageUrl } from '@/core/emoji/emoji-url.js';
 import { fetchEmojisByNamesAndHostsFromDatabaseCached } from '@/core/emoji/emoji-store.js';
 import {
 	followingExistsInDatabase,
@@ -160,10 +161,11 @@ export async function populateEmojisMany(
 	const results = requests.map(() => ({}) as Record<string, string>);
 	for (let i = 0; i < refs.length; i++) {
 		const emoji = emojis[i];
-		if (emoji == null) {
+		const url = emoji == null ? null : resolveEmojiImageUrl(emoji);
+		if (url == null) {
 			continue;
 		}
-		results[refs[i]!.requestIndex]![refs[i]!.emojiName] = emoji.publicUrl || emoji.originalUrl;
+		results[refs[i]!.requestIndex]![refs[i]!.emojiName] = url;
 	}
 
 	return results;
