@@ -119,12 +119,12 @@ describe('ugcVisibilityForVisitor (未ログインの閲覧者に見せる範囲
 			await react(viewer, note, '👍');
 		}
 
-		// ハイライトの集計はリアクションの一部だけを抽出して数え、リモートの投稿は全体の集計に入れない。取り出す側の
-		// 絞り込みを見るため、集計へ直接入れる。全体のハイライトは最初の取得から 30 分キャッシュされるので、先に入れる。
+		// ハイライトの集計はリアクションの一部だけを抽出して数え、リモートの投稿は利用者別の集計に入れない。取り出す側の
+		// 絞り込みを見るため、集計へ直接入れる。全体のハイライトは、サーバーのプロセス内のキャッシュが先に走るファイルの
+		// 取得で埋まるため、test/unit/server/rest/note/featured-notes.test.ts で見る。
 		const redis = new Redis(fixtureConfig.valkey.primary);
 		try {
 			for (const note of [localNote, remoteNote]) {
-				await incrementFeaturedRanking(redis, 'featuredGlobalNotesRanking', GLOBAL_NOTES_RANKING_WINDOW, note.id, 1);
 				const perUser = `featuredPerUserNotesRanking:${note.userId}`;
 				await incrementFeaturedRanking(redis, perUser, PER_USER_NOTES_RANKING_WINDOW, note.id, 1);
 			}
@@ -145,7 +145,6 @@ describe('ugcVisibilityForVisitor (未ログインの閲覧者に見せる範囲
 	const authorFiltered: [string, () => { local: Note; remote: Note }, (viewer: Viewer) => Promise<Note[]>][] = [
 		['notes', main, async (v) => (await api('notes', { limit: 100 }, v)).body],
 		['notes/global-timeline', main, async (v) => (await api('notes/global-timeline', { limit: 100 }, v)).body],
-		['notes/featured', main, async (v) => (await api('notes/featured', { limit: 100 }, v)).body],
 		['notes/featured (channel)', inChannel, async (v) => (await api('notes/featured', { channelId }, v)).body],
 		['notes/search', main, async (v) => (await api('notes/search', { query: tag, limit: 100 }, v)).body],
 		['notes/search-by-tag', main, async (v) => (await api('notes/search-by-tag', { tag, limit: 100 }, v)).body],
