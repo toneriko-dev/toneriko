@@ -86,8 +86,7 @@ describe('configVersion 2 schema', () => {
 		).toThrow();
 	});
 
-	// 遊休接続を閉じる時間は statement_timeout より長い組み合わせだけを受け付ける。
-	test('keeps idle connections longer than any statement can run', () => {
+	test('connection pool timeouts are independent of each other', () => {
 		const parsePool = (pool: Record<string, string>) =>
 			sourceConfigV2Schema.parse({
 				...createSourceConfig(),
@@ -96,12 +95,18 @@ describe('configVersion 2 schema', () => {
 
 		const config = materializeConfig(parsePool({}), { version: 'test' });
 		expect(config.database.pool.idleConnectionTimeoutMs).toBe(600_000);
-		expect(config.database.pool.idleConnectionTimeoutMs).toBeGreaterThan(config.database.pool.statementTimeoutMs);
-		expect(() => parsePool({ idleConnectionTimeout: '0s', statementTimeout: '0s' })).not.toThrow();
-		expect(() => parsePool({ idleConnectionTimeout: '30s', statementTimeout: '10s' })).not.toThrow();
-		expect(() => parsePool({ idleConnectionTimeout: '10s', statementTimeout: '10s' })).toThrow(/idleConnectionTimeout/);
-		expect(() => parsePool({ idleConnectionTimeout: '5s' })).toThrow(/idleConnectionTimeout/);
-		expect(() => parsePool({ statementTimeout: '0s' })).toThrow(/idleConnectionTimeout/);
+		// idleConnectionTimeout は使われていない接続だけに効くので、statementTimeout との大小を問わない。
+		for (const pool of [
+			{ idleConnectionTimeout: '0s', statementTimeout: '0s' },
+			{ idleConnectionTimeout: '30s', statementTimeout: '10s' },
+			{ idleConnectionTimeout: '5s', statementTimeout: '10s' },
+			{ idleConnectionTimeout: '5s', statementTimeout: '0s' },
+		]) {
+			expect(materializeConfig(parsePool(pool), { version: 'test' }).database.pool).toMatchObject({
+				idleConnectionTimeoutMs: Number.parseInt(pool.idleConnectionTimeout, 10) * 1000,
+				statementTimeoutMs: Number.parseInt(pool.statementTimeout, 10) * 1000,
+			});
+		}
 		// Bun.sql に最小接続数の設定は無い。使われない項目は受け付けない。
 		expect(() =>
 			sourceConfigV2Schema.parse({

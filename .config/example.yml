@@ -51,7 +51,7 @@ database:
     maximumConnectionsPerHost: 60
     connectionTimeout: 5s
     # 使われない接続を閉じるまでの時間 (0 は閉じない)。張り直した直後のリクエストは約 50ms 遅れる。
-    # statementTimeout より長くすること (短いと、長い問い合わせが時間切れではなく切断で失敗する)。
+    # 実行中の問い合わせと、開いている transaction の接続は閉じない。
     idleConnectionTimeout: 10m
     statementTimeout: 10s
 
