@@ -18,9 +18,6 @@ export default mergeConfig(
 	defineConfig({
 		test: {
 			fileParallelism: false,
-			// 起動するサーバーはビルド済みなので、vitest に変換させず Bun でそのまま読む。変換させると、サーバーの中で
-			// Error の stack を読んだときに、vitest 5.0 の位置の変換が例外を投げてサーバーごと止まる。
-			server: { deps: { external: [/\/built-test\//] } },
 			include: ['./test/e2e/**/*.test.ts'],
 			globalSetup: './test/target.ts',
 			setupFiles: ['./test/setup.e2e.ts'],

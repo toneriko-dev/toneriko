@@ -140,57 +140,43 @@ export const sourceConfigV2Schema = z.strictObject({
 				.prefault({}),
 		})
 		.prefault({}),
-	database: z
-		.strictObject({
-			primary: z.strictObject({
-				host: z.string().min(1),
-				port: portSchema.default(5432),
-				name: z.string().min(1),
-				user: z.string().min(1),
-				password: secretSourceSchema,
-				ssl: z.boolean().optional(),
-			}),
-			pool: z
-				.strictObject({
-					/**
-					 * ホスト全体の DB 接続予算。DBを使うプロセス数 (HTTP + キュー) で割って各プールに配分する。
-					 * 各プールは最低 1 接続なので、DB 利用プロセス数を下回る予算は起動時に拒否する。
-					 *
-					 * プロセスごとの指定にすると `httpWorkers: 3` + キュー1 で 30×4 = 120 接続を要求し、
-					 * PostgreSQL のデフォルト `max_connections = 100` に張り付いて溢れる。
-					 *
-					 * デフォルトの 60 は「デフォルトトポロジ (HTTP 1 + キュー 1) で 1プロセスあたり 30」になる値。
-					 * HTTP が 1 プロセスのときは接続数を増やすほど rps が上がるが、HTTP を 3 プロセスに分けると
-					 * 少ない接続数でほぼ頭打ちになる。
-					 */
-					maximumConnectionsPerHost: positiveIntegerSchema.default(60),
-					connectionTimeout: durationSchema.default('5s'),
-					/**
-					 * 使われずにこの時間が過ぎた接続を閉じる。0 は閉じない。
-					 *
-					 * Bun.sql のプールは接続が無いと上限までまとめて張る。張り直した直後のリクエストは、接続の確立と
-					 * PostgreSQL 側のカタログの読み込みで約 50ms 遅れる。数分おきに使うおひとり様のサーバーでも
-					 * 張り直しが起きない長さにする。代償は残る接続 1 本あたり PostgreSQL 側で約 2MiB で、
-					 * プロセスあたりの本数は maximumConnectionsPerHost の配分で決まる。
-					 */
-					idleConnectionTimeout: durationSchema.default('10m'),
-					statementTimeout: durationSchema.default('10s'),
-				})
-				.prefault({}),
-		})
-		// 長い問い合わせは、切断ではなく statement_timeout の時間切れで終わらせる。Bun.sql の idleTimeout は
-		// 応答待ちの問い合わせを切らないので、この検査は接続を閉じる時間の設定ミスを起動時に見つけるためのもの。
-		.refine(
-			(value) => {
-				const idle = parseDuration(value.pool.idleConnectionTimeout);
-				const statement = parseDuration(value.pool.statementTimeout);
-				return idle === 0 || (statement > 0 && statement < idle);
-			},
-			{
-				message: 'idleConnectionTimeout must be 0 or longer than a non-zero statementTimeout',
-				path: ['pool', 'idleConnectionTimeout'],
-			},
-		),
+	database: z.strictObject({
+		primary: z.strictObject({
+			host: z.string().min(1),
+			port: portSchema.default(5432),
+			name: z.string().min(1),
+			user: z.string().min(1),
+			password: secretSourceSchema,
+			ssl: z.boolean().optional(),
+		}),
+		pool: z
+			.strictObject({
+				/**
+				 * ホスト全体の DB 接続予算。DBを使うプロセス数 (HTTP + キュー) で割って各プールに配分する。
+				 * 各プールは最低 1 接続なので、DB 利用プロセス数を下回る予算は起動時に拒否する。
+				 *
+				 * プロセスごとの指定にすると `httpWorkers: 3` + キュー1 で 30×4 = 120 接続を要求し、
+				 * PostgreSQL のデフォルト `max_connections = 100` に張り付いて溢れる。
+				 *
+				 * デフォルトの 60 は「デフォルトトポロジ (HTTP 1 + キュー 1) で 1プロセスあたり 30」になる値。
+				 * HTTP が 1 プロセスのときは接続数を増やすほど rps が上がるが、HTTP を 3 プロセスに分けると
+				 * 少ない接続数でほぼ頭打ちになる。
+				 */
+				maximumConnectionsPerHost: positiveIntegerSchema.default(60),
+				connectionTimeout: durationSchema.default('5s'),
+				/**
+				 * 使われずにこの時間が過ぎた接続を閉じる。0 は閉じない。
+				 *
+				 * Bun.sql のプールは接続が無いと上限までまとめて張る。張り直した直後のリクエストは、接続の確立と
+				 * PostgreSQL 側のカタログの読み込みで約 50ms 遅れる。数分おきに使うおひとり様のサーバーでも
+				 * 張り直しが起きない長さにする。代償は残る接続 1 本あたり PostgreSQL 側で約 2MiB で、
+				 * プロセスあたりの本数は maximumConnectionsPerHost の配分で決まる。
+				 */
+				idleConnectionTimeout: durationSchema.default('10m'),
+				statementTimeout: durationSchema.default('10s'),
+			})
+			.prefault({}),
+	}),
 	valkey: z
 		.strictObject({
 			connections: z
