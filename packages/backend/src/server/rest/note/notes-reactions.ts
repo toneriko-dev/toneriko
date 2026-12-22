@@ -17,6 +17,7 @@ import { isDuplicateKeyValueDatabaseError } from '@/misc/is-duplicate-key-value-
 import { isQuote, isRenote } from '@/misc/is-renote.js';
 import { misskeyId, paginationParams } from '@/misc/zod-params.js';
 import { blockingExistsInDatabase } from '@/core/user/blocking-store.js';
+import { resolveEmojiImageUrl } from '@/core/emoji/emoji-url.js';
 import { fetchEmojiByNameAndHostFromDatabaseCached } from '@/core/emoji/emoji-store.js';
 import {
 	fetchNoteByIdFromDatabase,
@@ -233,13 +234,15 @@ export async function createNoteReaction(
 			? null
 			: await fetchEmojiByNameAndHostFromDatabaseCached(deps.db, decoded.name, decoded.host ?? null);
 
+	const customEmojiUrl = customEmoji == null ? null : resolveEmojiImageUrl(customEmoji);
+
 	deps.publishNoteStream?.(note, 'reacted', {
 		reaction: decoded.reaction,
 		emoji:
-			customEmoji != null
+			customEmoji != null && customEmojiUrl != null
 				? {
 						name: customEmoji.host ? `${customEmoji.name}@${customEmoji.host}` : `${customEmoji.name}@.`,
-						url: customEmoji.publicUrl || customEmoji.originalUrl,
+						url: customEmojiUrl,
 					}
 				: null,
 		userId: user.id,

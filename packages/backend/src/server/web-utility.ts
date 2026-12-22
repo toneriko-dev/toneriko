@@ -48,13 +48,24 @@ function htmlResponse(
 	});
 }
 
-function shouldSendFlushHeader(origin: string | undefined, configUrl: URL): boolean {
-	if (origin == null) {
-		return true;
+/**
+ * Clear-Site-Data は、利用者がこのページを開いたときだけ付ける。
+ * ほかのサイトが画像や fetch として読み込んだときに付けると、利用者のログイン状態が消える。
+ */
+function shouldSendFlushHeader(c: Context, configUrl: URL): boolean {
+	const origin = c.req.header('origin');
+	if (origin != null) {
+		// `Origin: null` は URL として読めない。
+		const originUrl = URL.parse(origin);
+		if (originUrl?.protocol !== 'https:' || originUrl.host !== configUrl.host) {
+			return false;
+		}
 	}
 
-	const originUrl = new URL(origin);
-	return originUrl.protocol === 'https:' && originUrl.host === configUrl.host;
+	return (
+		(c.req.header('sec-fetch-dest') ?? 'document') === 'document' &&
+		(c.req.header('sec-fetch-mode') ?? 'navigate') === 'navigate'
+	);
 }
 
 export function createWebUtilityApp(deps: WebUtilityDependencies): Hono {
@@ -98,7 +109,7 @@ export function createWebUtilityApp(deps: WebUtilityDependencies): Hono {
 			'Set-Cookie': 'http-flush-failed=1; Path=/flush; Max-Age=60',
 		};
 
-		if (shouldSendFlushHeader(c.req.header('origin'), configUrl)) {
+		if (shouldSendFlushHeader(c, configUrl)) {
 			headers['Clear-Site-Data'] = '"*"';
 		}
 
