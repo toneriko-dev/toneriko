@@ -85,7 +85,7 @@ export const miscEndpoints = implementEndpoints<ShellDependencies>()(miscContrac
 	'email-address/available': async ({ deps, input }) => await handleApiEmailAddressAvailable(deps, input),
 	endpoint: async ({ input }) => await handleApiEndpoint(input),
 	'fetch-external-resources': async ({ deps, input, me }) => await handleApiFetchExternalResources(deps, me, input),
-	'get-avatar-decorations': async ({ deps }) => await handleApiGetAvatarDecorations(deps),
+	'get-avatar-decorations': async ({ deps, me }) => await handleApiGetAvatarDecorations(deps, me),
 	'invite/delete': async ({ deps, errors, input, me }) => {
 		await handleApiInviteDelete(deps, me, input, errors);
 	},

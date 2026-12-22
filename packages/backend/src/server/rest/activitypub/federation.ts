@@ -483,6 +483,7 @@ export const federationHostFollowingParamDef = z.object({
 
 export async function handleApiFederationFollowers(
 	deps: FederationDependencies,
+	me: MiLocalUser | null | undefined,
 	params: Params<typeof federationHostFollowingParamDef>,
 ): Promise<FollowingListItem[]> {
 	const pagination = resolveDateIdPagination({ gen: (time) => genId(time) }, params);
@@ -491,6 +492,7 @@ export async function handleApiFederationFollowers(
 		order: pagination.order,
 		sinceId: pagination.sinceId,
 		untilId: pagination.untilId,
+		viewer: (await userIsModerator(deps, me ?? null)) ? 'all' : (me ?? null),
 	});
 
 	return await packFollowings(deps, followings);
@@ -498,6 +500,7 @@ export async function handleApiFederationFollowers(
 
 export async function handleApiFederationFollowing(
 	deps: FederationDependencies,
+	me: MiLocalUser | null | undefined,
 	params: Params<typeof federationHostFollowingParamDef>,
 ): Promise<FollowingListItem[]> {
 	const pagination = resolveDateIdPagination({ gen: (time) => genId(time) }, params);
@@ -506,6 +509,7 @@ export async function handleApiFederationFollowing(
 		order: pagination.order,
 		sinceId: pagination.sinceId,
 		untilId: pagination.untilId,
+		viewer: (await userIsModerator(deps, me ?? null)) ? 'all' : (me ?? null),
 	});
 
 	return await packFollowings(deps, followings);

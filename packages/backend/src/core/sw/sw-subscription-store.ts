@@ -65,17 +65,21 @@ export async function updateSwSubscriptionByUserAndEndpointInDatabase(
 	await db.update(swSubscription).set(data).where(swSubscriptionByUserAndEndpointCondition(userId, endpoint));
 }
 
-export async function deleteSwSubscriptionByEndpointFromDatabase(
+/** userId が null なら、同じブラウザの購読に結び付いた全アカウントの登録を削除する。 */
+export async function deleteSwSubscriptionsByPushSubscriptionFromDatabase(
 	db: MiDrizzleDatabase,
 	userId: MiUser['id'] | null,
-	endpoint: string,
+	params: Pick<MiSwSubscription, 'endpoint' | 'auth' | 'publickey'>,
 ): Promise<void> {
 	await db
 		.delete(swSubscription)
 		.where(
-			userId == null
-				? eq(swSubscription.endpoint, endpoint)
-				: swSubscriptionByUserAndEndpointCondition(userId, endpoint),
+			and(
+				eq(swSubscription.endpoint, params.endpoint),
+				eq(swSubscription.auth, params.auth),
+				eq(swSubscription.publickey, params.publickey),
+				userId == null ? undefined : eq(swSubscription.userId, userId),
+			),
 		);
 }
 

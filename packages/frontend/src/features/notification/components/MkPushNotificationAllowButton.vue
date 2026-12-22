@@ -50,6 +50,7 @@ import { apiWithDialog, promiseDialog, alert } from '@/os.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { i18n } from '@/i18n.js';
 import { getAccounts } from '@/accounts.js';
+import { encodePushSubscriptionKey } from '@/features/notification/encode-push-subscription-key.js';
 
 defineProps<{
 	primary?: boolean;
@@ -112,8 +113,8 @@ async function subscribe() {
 
 					pushRegistrationInServer.value = await misskeyApi('sw/register', {
 						endpoint: subscription.endpoint,
-						auth: encode(subscription.getKey('auth')),
-						publickey: encode(subscription.getKey('p256dh')),
+						auth: encodePushSubscriptionKey(subscription.getKey('auth')),
+						publickey: encodePushSubscriptionKey(subscription.getKey('p256dh')),
 					});
 				},
 				async (err) => {
@@ -136,34 +137,23 @@ async function unsubscribe() {
 		return;
 	}
 
-	const endpoint = pushSubscription.value.endpoint;
+	const params = {
+		endpoint: pushSubscription.value.endpoint,
+		auth: encodePushSubscriptionKey(pushSubscription.value.getKey('auth')),
+		publickey: encodePushSubscriptionKey(pushSubscription.value.getKey('p256dh')),
+	};
 	const accounts = await getAccounts();
 
 	pushRegistrationInServer.value = undefined;
 
 	if ($i && accounts.length >= 2) {
-		apiWithDialog(
-			'sw/unregister',
-			{
-				endpoint,
-			},
-			$i.token,
-		);
+		// ブラウザの購読は他のアカウントと共有しているので、このアカウントの登録だけを解除する。
+		apiWithDialog('sw/unregister', params, $i.token);
 	} else {
 		pushSubscription.value.unsubscribe();
-		apiWithDialog(
-			'sw/unregister',
-			{
-				endpoint,
-			},
-			null,
-		);
+		apiWithDialog('sw/unregister', params, null);
 		pushSubscription.value = null;
 	}
-}
-
-function encode(buffer: ArrayBuffer | null) {
-	return btoa(String.fromCharCode(...(buffer != null ? new Uint8Array(buffer) : [])));
 }
 
 function urlBase64ToUint8Array(base64String: string): BufferSource {

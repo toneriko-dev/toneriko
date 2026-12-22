@@ -61,6 +61,7 @@ import { deliverQuestionUpdate } from '../../../core/activitypub/notes-ap.js';
 import { createNote, prepareRemoteNoteEdit, updateHashtagsRankings } from '@/core/note/note-creation-service.js';
 import { recordHashtagUsagesInDatabase } from '@/core/hashtag/hashtag-store.js';
 import { updateDriveFileInDatabase } from '@/core/drive/drive-file-store.js';
+import { isVisibleForMe } from '@/core/note/note-packing.js';
 import { isNoteContentVisibleForMe } from '../note/note.js';
 import type { CreateNoteData, NoteCreationDependencies } from '@/core/note/note-creation-service.js';
 import type { NoteStreamPublisher } from '../../../core/events.js';
@@ -451,12 +452,22 @@ export async function createNoteFromAp(
 
 	const files = await resolveNoteAttachments(deps, actor, note);
 
-	const reply = await resolveIncomingReply(note.inReplyTo, (target) =>
-		resolveNote(deps, target, {
+	const reply = await resolveIncomingReply(note.inReplyTo, async (target) => {
+		const resolved = await resolveNote(deps, target, {
 			sentFrom: new URL(actor.uri),
 			resolver: history,
-		}),
-	);
+		});
+		// リモートのノートの公開範囲は配送元のサーバーが判断するため、ローカルのノートだけを確認する。
+		// 投票も返信として届くので、ここで結び付けなければ投票先にもならない。
+		if (
+			resolved != null &&
+			resolved.userHost === null &&
+			(resolved.localOnly || !(await isVisibleForMe(deps, resolved, actor.id)))
+		) {
+			throw new StatusError('inReplyTo is not visible to the actor', 404);
+		}
+		return resolved;
+	});
 
 	let quote: MiNote | undefined | null = null;
 	const quoteUri =
@@ -470,7 +481,7 @@ export async function createNoteFromAp(
 			}
 			try {
 				const res = await resolveNote(deps, u);
-				if (res == null) {
+				if (res == null || (res.userHost === null && res.localOnly)) {
 					return { status: 'permerror' };
 				}
 				return { status: 'ok', res };

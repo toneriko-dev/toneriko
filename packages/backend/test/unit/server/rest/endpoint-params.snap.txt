@@ -1260,7 +1260,7 @@ roles/users.untilDate: minimum=-9007199254740991 maximum=9007199254740991
 roles/users.limit: minimum=1 maximum=100
 sw/register: required=["auth","endpoint","publickey"]
 sw/show-registration: required=["endpoint"]
-sw/unregister: required=["endpoint"]
+sw/unregister: required=["auth","endpoint","publickey"]
 sw/update-registration: required=["endpoint"]
 test: required=["required"]
 test.id: pattern="^[a-zA-Z0-9]+$" format="misskey:id"

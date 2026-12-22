@@ -566,7 +566,7 @@ describe('Endpoints', () => {
 			expect(missingUpdate.status).toBe(400);
 			expect(castAsError(missingUpdate.body as any).error.code).toBe('NO_SUCH_REGISTRATION');
 
-			const unregistered = await api('sw/unregister', { endpoint }, alice);
+			const unregistered = await api('sw/unregister', { endpoint, auth: 'auth-1', publickey: 'public-key-1' }, alice);
 			expect(unregistered.status).toBe(204);
 			expect(unregistered.body).toBeNull();
 
@@ -586,7 +586,11 @@ describe('Endpoints', () => {
 				},
 				alice,
 			);
-			const anonymousUnregister = await api('sw/unregister', { endpoint });
+			const mismatched = await api('sw/unregister', { endpoint, auth: 'other', publickey: 'public-key' });
+			expect(mismatched.status).toBe(204);
+			expect((await api('sw/show-registration', { endpoint }, alice)).body).not.toBeNull();
+
+			const anonymousUnregister = await api('sw/unregister', { endpoint, auth: 'auth', publickey: 'public-key' });
 			expect(anonymousUnregister.status).toBe(204);
 
 			const afterAnonymousUnregister = await api('sw/show-registration', { endpoint }, alice);

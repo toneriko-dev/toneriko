@@ -16,6 +16,7 @@ import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { MiMeta } from '@/models/entities.js';
 import type { MiUser } from '@/models/User.js';
 import { parseId } from '@/misc/id/parse-id.js';
+import { shouldHideNoteByTime } from '@/misc/should-hide-note-by-time.js';
 
 export type FeedPackerDependencies = {
 	config: Config;
@@ -30,7 +31,14 @@ export async function packFeed(deps: FeedPackerDependencies, user: MiUser): Prom
 	};
 
 	const profile = await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, user.id);
-	const notes = await listPublicFeedNotesByUserIdFromDatabase(deps.db, user.id, 20);
+	const notes = (await listPublicFeedNotesByUserIdFromDatabase(deps.db, user.id, 20)).filter((note) => {
+		const createdAt = parseId(note.id).date;
+		// フィードは誰でも読めるため、フォロワー限定に変わるノートも載せない。
+		return (
+			!shouldHideNoteByTime(user.makeNotesHiddenBefore, createdAt) &&
+			!shouldHideNoteByTime(user.makeNotesFollowersOnlyBefore, createdAt)
+		);
+	});
 	const latestNote = notes[0];
 
 	const feed = new Feed({

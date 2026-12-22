@@ -252,7 +252,7 @@ describe('Endpoints', () => {
 				category: 'hono',
 			});
 
-			const res = await api('get-avatar-decorations', {});
+			const res = await api('get-avatar-decorations', {}, alice);
 			expect(res.status).toBe(200);
 			const listed = res.body.find((item) => item.id === decoration.id);
 			assert.ok(listed);
@@ -261,6 +261,13 @@ describe('Endpoints', () => {
 			expect(listed.url).toBe(decoration.url);
 			expect(listed.roleIdsThatCanBeUsedThisDecoration).toStrictEqual([createdRole.id]);
 			expect(listed.category).toBe(decoration.category);
+
+			// 非公開ロールの ID は未ログインの応答に含めない。
+			const anonymous = await api('get-avatar-decorations', {});
+			expect(anonymous.status).toBe(200);
+			expect(
+				anonymous.body.find((item) => item.id === decoration.id)?.roleIdsThatCanBeUsedThisDecoration,
+			).toStrictEqual([]);
 		});
 	});
 

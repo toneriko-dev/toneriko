@@ -63,7 +63,7 @@ import type { Packed } from '@/misc/json-schema.js';
 import { packClipsMany } from '../clip/clips.js';
 import type { ClipDependencies } from '../clip/clips.js';
 import { ApiError } from '../error.js';
-import { fetchNoteDiffs, filterVisibleNotes, packNote } from '../../../core/note/note-packing.js';
+import { fetchNoteDiffs, filterVisibleNotes, isVisibleForMe, packNote } from '../../../core/note/note-packing.js';
 import { packNoteMany } from './note.js';
 import type { NoteDependencies } from '../../../core/note/note-packing.js';
 import type { NotificationDependencies } from '../../../core/notification/notification.js';
@@ -266,7 +266,7 @@ export async function handleApiNotesFavoritesCreate(
 	errors: ContractErrors<(typeof notesContracts)['notes/favorites/create']>,
 ): Promise<void> {
 	const note = await fetchNoteByIdFromDatabase(deps.db, params.noteId);
-	if (note == null) {
+	if (note == null || !(await isVisibleForMe(deps, note, me.id))) {
 		throw errors.noSuchNote();
 	}
 

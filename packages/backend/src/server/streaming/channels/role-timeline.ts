@@ -10,9 +10,12 @@ import type { NoteDependencies } from '@/core/note/note-packing.js';
 import { isNoteMutedOrBlockedForStream, requiresSigninForStream, sendNoteToStream } from '../channel.js';
 import type { StreamChannelDefinition } from '../channel.js';
 
-async function isRoleExplorableForStream(deps: { db: NoteDependencies['db'] }, roleId: string): Promise<boolean> {
+async function isRoleTimelineAvailableForStream(
+	deps: { db: NoteDependencies['db'] },
+	roleId: string,
+): Promise<boolean> {
 	const role = await fetchRoleByIdFromDatabase(deps.db, roleId);
-	return role?.isExplorable ?? false;
+	return role != null && role.isPublic && role.isExplorable;
 }
 
 export const honoStreamChannelRoleTimeline: StreamChannelDefinition<NoteDependencies> = {
@@ -29,7 +32,7 @@ export const honoStreamChannelRoleTimeline: StreamChannelDefinition<NoteDependen
 			if (data.type === 'note') {
 				const note = data.body as unknown as Packed<'Note'>;
 
-				if (!(await isRoleExplorableForStream(deps, roleId))) {
+				if (!(await isRoleTimelineAvailableForStream(deps, roleId))) {
 					return;
 				}
 				if (note.visibility !== 'public') {

@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { Config } from '@/config.js';
 import {
 	createSwSubscriptionInDatabase,
-	deleteSwSubscriptionByEndpointFromDatabase,
+	deleteSwSubscriptionsByPushSubscriptionFromDatabase,
 	fetchSwSubscriptionFromDatabase,
 	isDuplicateKeyValueDatabaseError,
 	updateSwSubscriptionByUserAndEndpointInDatabase,
@@ -36,6 +36,12 @@ export const swRegisterParamDef = z.object({
 
 export const swShowRegistrationParamDef = z.object({
 	endpoint: z.string(),
+});
+
+export const swUnregisterParamDef = z.object({
+	endpoint: z.string(),
+	auth: z.string(),
+	publickey: z.string(),
 });
 
 export const swUpdateRegistrationParamDef = z.object({
@@ -171,9 +177,9 @@ export async function handleApiSwShowRegistration(
 export async function handleApiSwUnregister(
 	deps: SwDependencies,
 	me: MiLocalUser | null,
-	params: Params<typeof swShowRegistrationParamDef>,
+	params: Params<typeof swUnregisterParamDef>,
 ): Promise<void> {
-	await deleteSwSubscriptionByEndpointFromDatabase(deps.db, me?.id ?? null, params.endpoint);
+	await deleteSwSubscriptionsByPushSubscriptionFromDatabase(deps.db, me?.id ?? null, params);
 }
 
 export async function handleApiSwUpdateRegistration(

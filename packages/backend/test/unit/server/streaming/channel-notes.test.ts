@@ -550,7 +550,7 @@ describe('hono-stream-connection: note filtering channels', () => {
 		expect(channelMessages(raw)).toHaveLength(1);
 	});
 
-	test('roleTimeline: isExplorableなロールの公開ノートを受け取る', async () => {
+	test('roleTimeline: 公開かつ isExplorable なロールの公開ノートを受け取る', async () => {
 		const viewer = await createTestUser(deps, 'honostreamroletlviewer');
 		const author = await createTestUser(deps, 'honostreamroletlauthor');
 		const roleId = genId();
@@ -560,6 +560,7 @@ describe('hono-stream-connection: note filtering channels', () => {
 			description: '',
 			updatedAt: new Date(),
 			lastUsedAt: new Date(),
+			isPublic: true,
 			isExplorable: true,
 		});
 
