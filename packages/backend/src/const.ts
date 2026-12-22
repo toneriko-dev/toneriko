@@ -14,6 +14,9 @@ export const USER_ONLINE_THRESHOLD = 1000 * 60 * 10;
 
 export const PER_NOTE_REACTION_USER_PAIR_CACHE_MAX = 16;
 
+/** 名前とプロフィールで使う絵文字として、利用者ごとに保存する最大数。ノートやユーザーを返すたびに全件を引く。 */
+export const MAX_USER_EMOJIS = 128;
+
 // DB_* の値は DB スキーマと一致させる。
 
 /**

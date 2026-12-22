@@ -10,7 +10,8 @@ import { createPublicKey } from 'node:crypto';
 import { toPuny } from '@/misc/to-puny.js';
 import type * as Redis from 'ioredis';
 import * as mfm from 'mfm-js';
-import * as htmlParser from 'node-html-parser';
+import { MAX_USER_EMOJIS } from '@/const.js';
+import { parseUntrustedHtml } from '@/misc/parse-untrusted-html.js';
 import type { Config } from '@/config.js';
 import { listAvatarDecorationsFromDatabase } from '@/core/avatar-decoration/avatar-decoration-store.js';
 import { getDriveFilePublicUrl } from '@/core/drive/drive-file-public-url.js';
@@ -484,7 +485,7 @@ export async function verifyLink(deps: AccountUpdateDependencies, url: string, u
 
 	try {
 		const html = await deps.httpRequestService.getHtml(url);
-		const doc = htmlParser.parse(html);
+		const doc = parseUntrustedHtml(html);
 		const myLink = `${deps.config.instance.url}/@${user.username}`;
 
 		const aEls = Array.from(doc.getElementsByTagName('a'));
@@ -805,7 +806,7 @@ export async function handleApiIUpdate(
 		emojis.push(...extractCustomEmojisFromMfm(tokens));
 	}
 
-	updates.emojis = emojis;
+	updates.emojis = [...new Set(emojis)].slice(0, MAX_USER_EMOJIS);
 	updates.tags = tags;
 
 	void updateUsertags(deps, user, tags).catch(() => {});

@@ -55,7 +55,7 @@ import { isStatementTimeoutError } from '@/misc/db-errors.js';
 import { omitUndefined } from '@/misc/clone.js';
 import { isDuplicateKeyValueDatabaseError } from '@/misc/is-duplicate-key-value-database-error.js';
 import { isUserRelated } from '@/misc/is-user-related.js';
-import { normalizeForSearch } from '@/misc/normalize-for-search.js';
+import { MAX_NORMALIZED_TAG_LENGTH, normalizeForSearch } from '@/misc/normalize-for-search.js';
 import { misskeyId, paginationParams } from '@/misc/zod-params.js';
 import type { MiMeta } from '@/models/entities.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
@@ -793,8 +793,8 @@ const notesSearchByTagCommonFieldsSchema = z.object({
 });
 export const notesSearchByTagParamDef = z.intersection(
 	z.union([
-		z.object({ tag: z.string().min(1) }),
-		z.object({ query: z.array(z.array(z.string().min(1)).min(1)).min(1) }),
+		z.object({ tag: z.string().min(1).max(MAX_NORMALIZED_TAG_LENGTH) }),
+		z.object({ query: z.array(z.array(z.string().min(1).max(MAX_NORMALIZED_TAG_LENGTH)).min(1)).min(1) }),
 	]),
 	notesSearchByTagCommonFieldsSchema,
 );

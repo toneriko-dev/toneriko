@@ -15,7 +15,7 @@ import {
 } from '@/core/hashtag/hashtag-store.js';
 import type { HashtagSort } from '@/core/hashtag/hashtag-store.js';
 import { listUsersByTagFromDatabase } from '@/core/user/user-store.js';
-import { normalizeForSearch } from '@/misc/normalize-for-search.js';
+import { MAX_NORMALIZED_TAG_LENGTH, normalizeForSearch } from '@/misc/normalize-for-search.js';
 import type { Packed } from '@/misc/json-schema.js';
 import type { MiHashtag } from '@/models/Hashtag.js';
 import type { MiUser } from '@/models/User.js';
@@ -60,7 +60,7 @@ export const hashtagsSearchParamDef = z.object({
 });
 
 export const hashtagsShowParamDef = z.object({
-	tag: z.string(),
+	tag: z.string().max(MAX_NORMALIZED_TAG_LENGTH),
 });
 
 async function fetchHashtagCharts(
@@ -189,7 +189,7 @@ export async function handleApiHashtagsShow(
 }
 
 export const hashtagsUsersParamDef = z.object({
-	tag: z.string(),
+	tag: z.string().max(MAX_NORMALIZED_TAG_LENGTH),
 	limit: z.int().min(1).max(100).optional().default(10),
 	offset: z.int().nonnegative().optional().default(0),
 	sort: z.enum(['+follower', '-follower', '+createdAt', '-createdAt', '+updatedAt', '-updatedAt']),

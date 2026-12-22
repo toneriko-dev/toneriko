@@ -4,7 +4,8 @@
  */
 
 import { URL } from 'node:url';
-import * as htmlParser from 'node-html-parser';
+import type * as htmlParser from 'node-html-parser';
+import { parseUntrustedHtml } from '@/misc/parse-untrusted-html.js';
 import type { HttpRequestService } from '@/core/net/http-request-service.js';
 import type { Logger } from '@/logger.js';
 import type { MiInstance } from '@/models/Instance.js';
@@ -108,7 +109,7 @@ async function fetchDom(
 	const url = 'https://' + instance.host;
 	const html = await deps.httpRequestService.getHtml(url);
 
-	return htmlParser.parse(html);
+	return parseUntrustedHtml(html);
 }
 
 async function fetchManifest(

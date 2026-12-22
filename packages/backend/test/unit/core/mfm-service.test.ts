@@ -135,6 +135,19 @@ describe('MfmService', () => {
 			).toBe('a **Misskey**(ミスキー) b c');
 		});
 
+		test('要素を含む rt は、ruby にせず中身を解析する', () => {
+			expect(mfmService.fromHtml('<p>a <ruby>Misskey<rp>(</rp><rt><b>ミスキー</b></rt><rp>)</rp></ruby> b</p>')).toBe(
+				'a Misskey(**ミスキー**) b',
+			);
+			expect(mfmService.fromHtml('<p>a <ruby>Miss<rt><ruby>key<rt>キー</rt></ruby></rt></ruby> b</p>')).toBe(
+				'a Miss$[ruby key キー] b',
+			);
+		});
+
+		test('ホストを取り出せないメンションのリンクは、本文だけを残す', () => {
+			expect(mfmService.fromHtml('<p>a <a href="/users/alice">@alice</a> b</p>')).toBe('a @alice b');
+		});
+
 		test('mention', () => {
 			expect(
 				mfmService.fromHtml('<p>a <a href="https://example.com/@user" class="u-url mention">@user</a> d</p>'),
