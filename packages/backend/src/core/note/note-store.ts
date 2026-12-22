@@ -416,7 +416,7 @@ function notePaginationOrder(options: { sinceId?: MiNote['id'] | null; untilId?:
 const noteColumnKeys = Object.keys(getTableColumns(note)) as (keyof NoteInsert)[];
 
 // updatedAt は null を取る timestamp。drizzle の timestamp 変換は placeholder の null で toISOString を呼んで落ちるため、
-// 変換を通さず ISO 文字列か null を timestamptz として渡す (Bun.sql は Date を toString() で送るので Date のままにしない)。
+// 変換を通さず ISO 文字列か null を timestamptz として渡す。
 function notePlaceholder(key: keyof NoteInsert, name: string): unknown {
 	return key === 'updatedAt' ? sql`${sql.placeholder(name)}::timestamptz` : sql.placeholder(name);
 }
@@ -2232,7 +2232,7 @@ export async function listHomeTimelineNotesFromDatabase(
 	];
 
 	// フォロー数が多いユーザーで IN ($1,...,$N) のプレースホルダ展開が数万個に膨らむのを避けるため、
-	// 配列1パラメータの = ANY() で渡す。DB driver が PostgreSQL 配列リテラルへ変換する。
+	// 配列1パラメータの = ANY() で渡す。
 	const meOrFolloweeIds = [options.me.id, ...options.followeeIds];
 
 	// フォロー中の人が、ミュートしたチャンネルのノートをチャンネルの外でリノートしたものを除く。

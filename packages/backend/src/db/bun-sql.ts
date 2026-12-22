@@ -31,49 +31,6 @@ type DrizzleBunSqlClient = {
 	savepoint: (callback: (client: DrizzleBunSqlClient) => Promise<unknown>) => Promise<unknown>;
 };
 
-function padNumber(value: number, length = 2): string {
-	return String(Math.abs(value)).padStart(length, '0');
-}
-
-// Bun.sql は Date を `toString()` (例: `Fri Aug 07 2026 03:29:40 GMT+0900 (Japan Standard Time)`) で送るため
-// PostgreSQL が `time zone "gmt+0900" not recognized` で拒否する。ローカル時刻 +
-// オフセット表記へ変換する。
-function encodeDate(value: Date): string {
-	const offsetMinutes = -value.getTimezoneOffset();
-	const sign = offsetMinutes < 0 ? '-' : '+';
-	const date = `${padNumber(value.getFullYear(), 4)}-${padNumber(value.getMonth() + 1)}-${padNumber(value.getDate())}`;
-	const time = `${padNumber(value.getHours())}:${padNumber(value.getMinutes())}:${padNumber(value.getSeconds())}.${padNumber(value.getMilliseconds(), 3)}`;
-	const offset = `${sign}${padNumber(Math.trunc(offsetMinutes / 60))}:${padNumber(offsetMinutes % 60)}`;
-	return `${date}T${time}${offset}`;
-}
-
-function encodePostgresArrayElement(value: unknown): string {
-	if (value == null) {
-		return 'NULL';
-	}
-	if (Array.isArray(value)) {
-		return encodePostgresArray(value);
-	}
-	const text = value instanceof Date ? encodeDate(value) : String(value);
-	return `"${text.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
-}
-
-function encodePostgresArray(values: readonly unknown[]): string {
-	return `{${values.map(encodePostgresArrayElement).join(',')}}`;
-}
-
-// Bun.sql は JS の配列を PostgreSQL の配列パラメータへ変換しないため、`= ANY($1)` に配列を渡すと
-// `malformed array literal` で落ちる。ドライバ境界で配列リテラルへ変換する。
-function toBunSqlParameter(param: unknown): unknown {
-	if (Array.isArray(param)) {
-		return encodePostgresArray(param);
-	}
-	if (param instanceof Date) {
-		return encodeDate(param);
-	}
-	return param;
-}
-
 // Bun.sql は行の配列そのものを返す。`db.execute()` の戻り値を `result.rows` / `result.rowCount` で読む
 // コード (DatabaseQueryResult) のために、その配列へ `rows` と `rowCount` を足す。
 function withRowsResultShape(rows: unknown): unknown {
@@ -122,9 +79,7 @@ function wrapBunSqlClient(client: SQL): DrizzleBunSqlClient {
 			// Bun.sql のクエリオブジェクトは遅延実行。`.values()` と await のどちらが先に来るか
 			// ドライバ側の分岐次第なので、ここでは実行せずに包むだけにする。
 			const query =
-				params == null || params.length === 0
-					? client.unsafe(queryText)
-					: client.unsafe(queryText, params.map(toBunSqlParameter) as never[]);
+				params == null || params.length === 0 ? client.unsafe(queryText) : client.unsafe(queryText, params as never[]);
 			return {
 				values: () =>
 					(query.values() as Promise<unknown[][]>).catch((error: unknown) => {
