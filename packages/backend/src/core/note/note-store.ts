@@ -35,6 +35,8 @@ import {
 	MAX_PREPARED_INLINE_JOB_ROWS,
 	prepareInlineDbOutboxJobs,
 } from '@/core/queue/queue-outbox-store.js';
+import { isAllUgcHiddenFromVisitor } from '@/core/note/visitor-visibility.js';
+import type { VisitorVisibilityMeta } from '@/core/note/visitor-visibility.js';
 import type { InlineDbOutboxJob } from '@/core/queue/queue-outbox-store.js';
 import type { DbNotePostCreateJobData } from '@/core/queue/types.js';
 import { following } from '@/db/schema/following.js';
@@ -101,9 +103,26 @@ function pureRenoteCondition(alias: string): SQL {
 	)`;
 }
 
-function noteVisibilityCondition(me: { id: MiUser['id'] } | null, alias = 'note'): SQL {
+/** 未ログインの閲覧者がありうる一覧は、サーバー設定も渡さないと呼び出せないようにする。 */
+type NoteViewer = { me: { id: MiUser['id'] } } | ({ me: { id: MiUser['id'] } | null } & VisitorVisibilityMeta);
+
+/** 未ログインの閲覧者に設定で見せない投稿者の投稿を、一覧から除く条件。ログイン中なら空。 */
+function visitorNoteConditions(viewer: NoteViewer): SQL[] {
+	if (viewer.me != null || !('ugcVisibilityForVisitor' in viewer) || viewer.ugcVisibilityForVisitor === 'all') {
+		return [];
+	}
+	return [viewer.ugcVisibilityForVisitor === 'local' ? sql`"note"."userHost" IS NULL` : sql`FALSE`];
+}
+
+function noteVisibilityCondition(viewer: NoteViewer, alias = 'note'): SQL {
+	const { me } = viewer;
 	const visibility = noteColumn(alias, 'visibility');
 	if (me == null) {
+		// 'local' はここでは絞らない。返信・リノート・クリップなど、ノートに付随して出る一覧にも使うため、
+		// 投稿者のホストで絞る一覧だけが visitorNoteConditions を併用する。
+		if ('ugcVisibilityForVisitor' in viewer && isAllUgcHiddenFromVisitor(viewer)) {
+			return sql`FALSE`;
+		}
 		return sql`(${visibility} = 'public' OR ${visibility} = 'home')`;
 	}
 
@@ -909,6 +928,7 @@ export async function listChildNotesFromDatabase(
 		sinceId?: MiNote['id'] | null;
 		untilId?: MiNote['id'] | null;
 		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		blockedHosts: string[];
 	},
 ): Promise<MiNote[]> {
@@ -927,7 +947,7 @@ export async function listChildNotesFromDatabase(
 					AND ${quoteContentCondition('note')}
 				)
 			)
-			AND ${noteVisibilityCondition(options.me)}
+			AND ${noteVisibilityCondition(options)}
 			AND ${baseNoteFilteringCondition(options.me, options.blockedHosts)}
 		ORDER BY "note"."id" ${notePaginationOrder(options)}
 		LIMIT ${options.limit}
@@ -954,7 +974,7 @@ export async function listMentionNotesFromDatabase(
 			ARRAY[${options.me.id}]::varchar[] <@ "note"."mentions"
 			OR ARRAY[${options.me.id}]::varchar[] <@ "note"."visibleUserIds"
 		)`,
-		noteVisibilityCondition(options.me),
+		noteVisibilityCondition(options),
 		baseNoteFilteringCondition(options.me, options.blockedHosts),
 		mutedNoteThreadCondition(options.me),
 	];
@@ -996,6 +1016,7 @@ export async function listReplyNotesFromDatabase(
 		sinceId?: MiNote['id'] | null;
 		untilId?: MiNote['id'] | null;
 		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		blockedHosts: string[];
 	},
 ): Promise<MiNote[]> {
@@ -1008,7 +1029,7 @@ export async function listReplyNotesFromDatabase(
 		LEFT JOIN "user" AS "renoteUser" ON "renoteUser"."id" = "note"."renoteUserId"
 		WHERE ${notePaginationCondition(options)}
 			AND "note"."replyId" = ${options.replyId}
-			AND ${noteVisibilityCondition(options.me)}
+			AND ${noteVisibilityCondition(options)}
 			AND ${baseNoteFilteringCondition(options.me, options.blockedHosts)}
 		ORDER BY "note"."id" ${notePaginationOrder(options)}
 		LIMIT ${options.limit}
@@ -1025,6 +1046,7 @@ export async function listRenoteNotesFromDatabase(
 		sinceId?: MiNote['id'] | null;
 		untilId?: MiNote['id'] | null;
 		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		blockedHosts: string[];
 	},
 ): Promise<MiNote[]> {
@@ -1037,7 +1059,7 @@ export async function listRenoteNotesFromDatabase(
 		LEFT JOIN "user" AS "renoteUser" ON "renoteUser"."id" = "note"."renoteUserId"
 		WHERE ${notePaginationCondition(options)}
 			AND "note"."renoteId" = ${options.renoteId}
-			AND ${noteVisibilityCondition(options.me)}
+			AND ${noteVisibilityCondition(options)}
 			AND ${baseNoteFilteringCondition(options.me, options.blockedHosts)}
 		ORDER BY "note"."id" ${notePaginationOrder(options)}
 		LIMIT ${options.limit}
@@ -1114,6 +1136,8 @@ const publicNotesPlans = new Map<number, ReturnType<typeof createPublicNotesPlan
 export async function listPublicNotesFromDatabase(
 	db: MiDrizzleDatabase,
 	options: {
+		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		limit: number;
 		sinceId?: MiNote['id'] | null;
 		untilId?: MiNote['id'] | null;
@@ -1124,13 +1148,16 @@ export async function listPublicNotesFromDatabase(
 		poll?: boolean;
 	},
 ): Promise<MiNote[]> {
+	if (options.me == null && isAllUgcHiddenFromVisitor(options)) return [];
+	const local = options.local === true || (options.me == null && options.ugcVisibilityForVisitor === 'local');
+
 	// SQL の形状だけを有限の key にし、limit と since/until の値は実行時に渡す。
 	const hasSinceId = options.sinceId != null;
 	const hasUntilId = options.untilId != null;
 	const key =
 		Number(hasSinceId) +
 		2 * Number(hasUntilId) +
-		4 * Number(options.local === true) +
+		4 * Number(local) +
 		8 *
 			(flagIndex(options.reply) +
 				3 * flagIndex(options.renote) +
@@ -1142,7 +1169,7 @@ export async function listPublicNotesFromDatabase(
 		plan = createPublicNotesPlan({
 			hasSinceId,
 			hasUntilId,
-			local: options.local === true,
+			local,
 			reply: options.reply,
 			renote: options.renote,
 			withFiles: options.withFiles,
@@ -1181,34 +1208,9 @@ export async function listNotesByAttachedFileIdFromDatabase(
 export async function listFeaturedNotesByIdsFromDatabase(
 	db: MiDrizzleDatabase,
 	ids: MiNote['id'][],
-	blockedHosts: string[],
-): Promise<MiNote[]> {
-	if (ids.length === 0) {
-		return [];
-	}
-
-	const result = await db.execute<NoteRow>(sql`
-		SELECT "note".*
-		FROM "note" AS "note"
-		INNER JOIN "user" AS "user" ON "user"."id" = "note"."userId"
-		LEFT JOIN "note" AS "renote" ON "renote"."id" = "note"."renoteId"
-		LEFT JOIN "user" AS "replyUser" ON "replyUser"."id" = "note"."replyUserId"
-		LEFT JOIN "user" AS "renoteUser" ON "renoteUser"."id" = "note"."renoteUserId"
-		WHERE "note"."id" IN (${sql.join(
-			ids.map((id) => sql`${id}`),
-			sql`, `,
-		)})
-			AND ${baseNoteFilteringCondition(null, blockedHosts)}
-	`);
-
-	return result.rows.map((row) => deserializeNote(row));
-}
-
-export async function listVisibleNotesByIdsFromDatabase(
-	db: MiDrizzleDatabase,
-	ids: MiNote['id'][],
 	options: {
 		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		blockedHosts: string[];
 	},
 ): Promise<MiNote[]> {
@@ -1227,7 +1229,37 @@ export async function listVisibleNotesByIdsFromDatabase(
 			ids.map((id) => sql`${id}`),
 			sql`, `,
 		)})
-			AND ${noteVisibilityCondition(options.me)}
+			AND ${joinConditions([baseNoteFilteringCondition(null, options.blockedHosts), ...visitorNoteConditions(options)])}
+	`);
+
+	return result.rows.map((row) => deserializeNote(row));
+}
+
+export async function listVisibleNotesByIdsFromDatabase(
+	db: MiDrizzleDatabase,
+	ids: MiNote['id'][],
+	options: {
+		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
+		blockedHosts: string[];
+	},
+): Promise<MiNote[]> {
+	if (ids.length === 0) {
+		return [];
+	}
+
+	const result = await db.execute<NoteRow>(sql`
+		SELECT "note".*
+		FROM "note" AS "note"
+		INNER JOIN "user" AS "user" ON "user"."id" = "note"."userId"
+		LEFT JOIN "note" AS "renote" ON "renote"."id" = "note"."renoteId"
+		LEFT JOIN "user" AS "replyUser" ON "replyUser"."id" = "note"."replyUserId"
+		LEFT JOIN "user" AS "renoteUser" ON "renoteUser"."id" = "note"."renoteUserId"
+		WHERE "note"."id" IN (${sql.join(
+			ids.map((id) => sql`${id}`),
+			sql`, `,
+		)})
+			AND ${noteVisibilityCondition(options)}
 			AND ${noteHostAndSuspensionFilteringCondition(options.blockedHosts)}
 	`);
 
@@ -1237,7 +1269,7 @@ export async function listVisibleNotesByIdsFromDatabase(
 export async function listVisibleNotesWithUsersByIdsFromDatabase(
 	db: MiDrizzleDatabase,
 	ids: MiNote['id'][],
-	me: { id: MiUser['id'] } | null,
+	me: { id: MiUser['id'] },
 ): Promise<(MiNote & { user: MiUser })[]> {
 	if (ids.length === 0) {
 		return [];
@@ -1250,7 +1282,7 @@ export async function listVisibleNotesWithUsersByIdsFromDatabase(
 		})
 		.from(note)
 		.innerJoin(userTable, eq(userTable.id, note.userId))
-		.where(and(inArray(note.id, ids), noteVisibilityCondition(me)));
+		.where(and(inArray(note.id, ids), noteVisibilityCondition({ me })));
 
 	return rows.map((row) => ({
 		...deserializeNote(row.note),
@@ -1423,6 +1455,7 @@ export async function searchNotesByTextFromDatabase(
 		/** 本文の trigram index (IDX_NOTE_TEXT_TRGM) があるか。無ければ trigram の取れない語と同じく走査の範囲を区切る。 */
 		useTextIndex: boolean;
 		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		blockedHosts: string[];
 		limit: number;
 		sinceId?: MiNote['id'] | null;
@@ -1446,9 +1479,12 @@ export async function searchNotesByTextFromDatabase(
 	},
 	tuning: NoteTextSearchTuning = defaultNoteTextSearchTuning,
 ): Promise<MiNote[]> {
+	// 必ず空になる条件のまま流すと、一致の多い語で表の端まで範囲を広げて探し続ける。
+	if (options.me == null && isAllUgcHiddenFromVisitor(options)) return [];
+
 	const conditions: SQL[] = [
 		notePaginationCondition(options),
-		noteVisibilityCondition(options.me),
+		noteVisibilityCondition(options),
 		baseNoteFilteringCondition(options.me, options.blockedHosts),
 	];
 	// 投稿の行だけで判定できる条件。一致の id を先に集める問い合わせにも同じものを載せ、集める件数を減らす。
@@ -1489,6 +1525,8 @@ export async function searchNotesByTextFromDatabase(
 		conditions.push(condition);
 		noteRowConditions.push(condition);
 	};
+
+	for (const condition of visitorNoteConditions(options)) pushNoteRowCondition(condition);
 
 	if (options.host) {
 		if (options.host === '.') {
@@ -1763,7 +1801,7 @@ export async function listFilteredTimelineNotesByIdsFromDatabase(
 			options.ids.map((id) => sql`${id}`),
 			sql`, `,
 		)})`,
-		noteVisibilityCondition(options.me),
+		noteVisibilityCondition(options),
 		baseNoteFilteringCondition(options.me, options.blockedHosts),
 	];
 
@@ -1808,6 +1846,7 @@ export async function listNotesByTagSearchFromDatabase(
 		withFiles?: boolean;
 		poll?: boolean | null;
 		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		blockedHosts: string[];
 	},
 ): Promise<MiNote[]> {
@@ -1818,8 +1857,9 @@ export async function listNotesByTagSearchFromDatabase(
 	const conditions: SQL[] = [
 		notePaginationCondition(options),
 		sql`(${sql.join(tagConditions, sql` OR `)})`,
-		noteVisibilityCondition(options.me),
+		noteVisibilityCondition(options),
 		baseNoteFilteringCondition(options.me, options.blockedHosts),
+		...visitorNoteConditions(options),
 	];
 
 	if (options.reply != null) {
@@ -1850,13 +1890,14 @@ export async function listClipNotesFromDatabase(
 		untilId?: MiNote['id'] | null;
 		searchWords?: string[];
 		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		blockedHosts: string[];
 	},
 ): Promise<MiNote[]> {
 	const conditions: SQL[] = [
 		notePaginationCondition(options),
 		sql`"clipNote"."clipId" = ${options.clipId}`,
-		noteVisibilityCondition(options.me),
+		noteVisibilityCondition(options),
 		clipNoteFilteringCondition(options.me, options.blockedHosts),
 	];
 
@@ -1892,6 +1933,7 @@ export async function listGlobalTimelineNotesFromDatabase(
 		withFiles: boolean;
 		withRenotes: boolean;
 		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		blockedHosts: string[];
 	},
 ): Promise<MiNote[]> {
@@ -1900,6 +1942,7 @@ export async function listGlobalTimelineNotesFromDatabase(
 		sql`"note"."visibility" = 'public'`,
 		isNull(note.channelId),
 		baseNoteFilteringCondition(options.me, options.blockedHosts),
+		...visitorNoteConditions(options),
 	];
 
 	if (options.me != null) {
@@ -1926,6 +1969,7 @@ export async function listLocalTimelineNotesFromDatabase(
 		withFiles: boolean;
 		withReplies: boolean;
 		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		blockedHosts: string[];
 		mutedChannelIds?: string[];
 		withRenotes: boolean;
@@ -1936,7 +1980,7 @@ export async function listLocalTimelineNotesFromDatabase(
 		sql`"note"."visibility" = 'public'`,
 		isNull(note.userHost),
 		isNull(note.channelId),
-		noteVisibilityCondition(options.me),
+		noteVisibilityCondition(options),
 		baseNoteFilteringCondition(options.me, options.blockedHosts),
 	];
 
@@ -1983,6 +2027,7 @@ export async function listChannelTimelineNotesFromDatabase(
 		sinceId?: MiNote['id'] | null;
 		untilId?: MiNote['id'] | null;
 		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		blockedHosts: string[];
 		mutedChannelIds?: string[];
 	},
@@ -1991,6 +2036,7 @@ export async function listChannelTimelineNotesFromDatabase(
 		notePaginationCondition(options),
 		eq(note.channelId, options.channelId),
 		baseNoteFilteringCondition(options.me, options.blockedHosts),
+		...visitorNoteConditions(options),
 	];
 
 	if (options.mutedChannelIds && options.mutedChannelIds.length > 0) {
@@ -2021,6 +2067,7 @@ export async function listUserTimelineNotesFromDatabase(
 		/** false なら他人への返信を除く (fanout の userTimeline に入れない投稿と同じ)。 */
 		withReplies: boolean;
 		me: { id: MiUser['id'] } | null;
+		ugcVisibilityForVisitor: VisitorVisibilityMeta['ugcVisibilityForVisitor'];
 		blockedHosts: string[];
 		mutingChannelIds: string[];
 	},
@@ -2029,7 +2076,8 @@ export async function listUserTimelineNotesFromDatabase(
 	const conditions: SQL[] = [
 		notePaginationCondition(options),
 		sql`"note"."userId" = ${options.userId}`,
-		noteVisibilityCondition(options.me),
+		noteVisibilityCondition(options),
+		...visitorNoteConditions(options),
 		userTimelineFilteringCondition(options.me, options.blockedHosts, options.userId),
 	];
 
@@ -2178,7 +2226,7 @@ export async function listHomeTimelineNotesFromDatabase(
 				AND "note"."replyUserId" = "note"."userId"
 			)
 		)`,
-		noteVisibilityCondition(options.me),
+		noteVisibilityCondition(options),
 		baseNoteFilteringCondition(options.me, options.blockedHosts),
 		mutedUserRenotesCondition(options.me),
 	];
@@ -2277,7 +2325,7 @@ export async function listHybridTimelineNotesFromDatabase(
 					AND "note"."userHost" IS NULL
 				)
 			)`,
-		noteVisibilityCondition(options.me),
+		noteVisibilityCondition(options),
 		baseNoteFilteringCondition(options.me, options.blockedHosts),
 		mutedUserRenotesCondition(options.me),
 	];
@@ -2368,7 +2416,7 @@ export async function listUserListTimelineNotesFromDatabase(
 				AND "userListMemberships"."withReplies" = TRUE
 			)
 		)`,
-		noteVisibilityCondition(options.me),
+		noteVisibilityCondition(options),
 		baseNoteFilteringCondition(options.me, options.blockedHosts),
 		mutedUserRenotesCondition(options.me),
 	];
@@ -2424,14 +2472,14 @@ export async function adjustNotesPageCountInDatabase(
 }
 
 /**
- * 返信と返信先のどちらも `me` から見えるものだけを数える。フォロワー限定やダイレクトの返信を含めると、
+ * 返信と返信先のどちらも `viewer` から見えるものだけを数える。フォロワー限定やダイレクトの返信を含めると、
  * 見えないはずのやり取りの相手が一覧から推測できてしまう。
  */
 export async function listFrequentlyRepliedUsersFromDatabase(
 	db: MiDrizzleDatabase,
 	userId: MiUser['id'],
 	limit: number,
-	me: { id: MiUser['id'] } | null,
+	viewer: { me: { id: MiUser['id'] } | null } & VisitorVisibilityMeta,
 ): Promise<{ userId: MiUser['id']; count: number }[]> {
 	const result = await db.execute<{ userId: MiUser['id']; count: string | number }>(sql`
 		WITH "recent_replies" AS (
@@ -2441,7 +2489,7 @@ export async function listFrequentlyRepliedUsersFromDatabase(
 				FROM "note"
 				WHERE "note"."userId" = ${userId}
 					AND "note"."replyId" IS NOT NULL
-					AND ${noteVisibilityCondition(me)}
+					AND ${noteVisibilityCondition(viewer)}
 				ORDER BY "note"."id" DESC
 				LIMIT 1000
 			) AS "recent_notes"
@@ -2449,7 +2497,7 @@ export async function listFrequentlyRepliedUsersFromDatabase(
 		SELECT "target"."userId" AS "userId", COUNT(*) AS "count"
 		FROM "note" AS "target"
 		INNER JOIN "recent_replies" ON "recent_replies"."replyId" = "target"."id"
-			AND ${noteVisibilityCondition(me, 'target')}
+			AND ${noteVisibilityCondition(viewer, 'target')}
 		-- 他の一覧系 (users / users/recommendation) と同じくサスペンド中のユーザーは出さない。
 		-- LIMIT の前に除かないと、除外した分だけ件数が減る。
 		INNER JOIN "user" ON "user"."id" = "target"."userId" AND "user"."isSuspended" = FALSE

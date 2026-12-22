@@ -139,7 +139,9 @@ export async function handleApiAdminAccountsFindByEmail(
 		throw errors.userNotFound();
 	}
 
-	return await packUserDetailedNotMe(deps, await fetchUserByIdOrFailFromDatabase(deps.db, profile.userId));
+	return await packUserDetailedNotMe(deps, await fetchUserByIdOrFailFromDatabase(deps.db, profile.userId), null, {
+		ignoreVisitorVisibility: true,
+	});
 }
 
 export async function handleApiAdminAccountsDelete(

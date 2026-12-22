@@ -392,6 +392,7 @@ export async function handleApiClipsNotes(
 							.map((word) => sqlLikeEscape(word))
 					: undefined,
 			me: me ?? null,
+			ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 			blockedHosts: deps.meta.blockedHosts,
 		}),
 	);

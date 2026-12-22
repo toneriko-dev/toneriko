@@ -223,6 +223,7 @@ export function createApObjectRoutesApp(deps: ApObjectRoutesDependencies): Hono 
 							limit,
 							allowPartial: false,
 							me: null,
+							ignoreVisitorVisibility: true,
 							redisTimelines: [`userTimeline:${user.id}`, `userTimelineWithReplies:${user.id}`],
 							useDbFallback: true,
 							ignoreAuthorFromMute: true,

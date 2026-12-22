@@ -52,7 +52,7 @@ describe('一覧の取得後に削除が確定したユーザーの整形', () =
 		];
 		await deleteUserByIdFromDatabase(runtime.db, deleted.id);
 
-		const packed = await packFollowings(runtime, rows);
+		const packed = await packFollowings(runtime, rows, null);
 
 		expect(packed.map((item) => item.followeeId)).toEqual([alive.id]);
 		expect(packed[0]!.followee.id).toBe(alive.id);

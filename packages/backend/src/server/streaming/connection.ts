@@ -15,6 +15,7 @@ import { listMutedChannelIdsByUserIdFromDatabase } from '@/core/channel/channel-
 import { listMuteeIdsByMuterIdFromDatabase } from '@/core/user/muting-store.js';
 import { listBlockerIdsByBlockeeIdFromDatabase } from '@/core/user/blocking-store.js';
 import { listRenoteMuteeIdsByMuterIdFromDatabase } from '@/core/user/renote-muting-store.js';
+import { isAllUgcHiddenFromVisitor } from '@/core/note/visitor-visibility.js';
 import { markAllApiNotificationsAsRead } from '@/server/rest/notification/notification.js';
 import type { NotificationDependencies } from '@/core/notification/notification.js';
 import { isJsonObject } from '@/misc/json-value.js';
@@ -333,6 +334,10 @@ export class StreamConnection {
 		type: string;
 		body: { id: string; userId: string; visibility: string; visibleUserIds?: string[]; body: JsonValue };
 	}): void => {
+		if (this.user == null && isAllUgcHiddenFromVisitor(this.deps.meta)) {
+			return;
+		}
+
 		if (data.body.userId !== this.user?.id) {
 			if (
 				data.body.visibility === 'specified' &&

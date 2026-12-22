@@ -221,7 +221,8 @@ async function packAbuseUserReports(
 		...reports.map((report) => report.targetUser ?? report.targetUserId),
 		...reports.map((report) => report.assignee ?? report.assigneeId).filter((x) => x != null),
 	];
-	const users = userRefs.length > 0 ? await packUserDetailedNotMeMany(deps, userRefs) : [];
+	const users =
+		userRefs.length > 0 ? await packUserDetailedNotMeMany(deps, userRefs, null, { ignoreVisitorVisibility: true }) : [];
 	const userMap = new Map(users.filter((user) => user != null).map((user) => [String(user.id), user]));
 
 	// 一覧のクエリの後で削除が確定したユーザーは外部キーに合わせる: 通報者・対象が消えた通報は消える (cascade)、

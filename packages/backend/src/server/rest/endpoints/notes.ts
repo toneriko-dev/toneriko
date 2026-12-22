@@ -49,7 +49,7 @@ import {
 } from '../note/notes-reactions.js';
 
 export const notesEndpoints = implementEndpoints<ShellDependencies>()(notesContracts, {
-	notes: async ({ deps, input }) => await handleApiNotes(deps, input),
+	notes: async ({ deps, me, input }) => await handleApiNotes(deps, me, input),
 	'notes/children': async ({ deps, me, input }) => await handleApiNotesChildren(deps, me, input),
 	'notes/clips': async ({ deps, me, input, errors }) => await handleApiNotesClips(deps, me, input, errors),
 	'notes/conversation': async ({ deps, me, input, errors }) =>

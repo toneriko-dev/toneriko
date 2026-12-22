@@ -113,6 +113,7 @@ export async function handleApiUsersReactions(
 		const noteIds = page.map((reaction) => reaction.noteId);
 		const notes = await listVisibleNotesByIdsFromDatabase(deps.db, noteIds, {
 			me: me ?? null,
+			ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 			blockedHosts: deps.meta.blockedHosts,
 		});
 		const noteMap = new Map(notes.map((note) => [note.id, note]));

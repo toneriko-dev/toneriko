@@ -196,15 +196,16 @@ describe('NoteStore text search paths', () => {
 	};
 
 	const optionSets = (): [string, SearchOptions, number][] => [
-		['signed in', { me, blockedHosts: [], limit: 3 }, 30],
-		['signed in, larger page', { me, blockedHosts: [], limit: 7 }, 12],
-		['signed out', { me: null, blockedHosts: [], limit: 4 }, 20],
-		['with cw only', { me, blockedHosts: [], limit: 3, withCw: true }, 12],
-		['public only', { me, blockedHosts: [], limit: 5, visibility: 'public' }, 12],
+		['signed in', { me, ugcVisibilityForVisitor: 'all', blockedHosts: [], limit: 3 }, 30],
+		['signed in, larger page', { me, ugcVisibilityForVisitor: 'all', blockedHosts: [], limit: 7 }, 12],
+		['signed out', { me: null, ugcVisibilityForVisitor: 'all', blockedHosts: [], limit: 4 }, 20],
+		['with cw only', { me, ugcVisibilityForVisitor: 'all', blockedHosts: [], limit: 3, withCw: true }, 12],
+		['public only', { me, ugcVisibilityForVisitor: 'all', blockedHosts: [], limit: 5, visibility: 'public' }, 12],
 		[
 			'within a period',
 			{
 				me,
+				ugcVisibilityForVisitor: 'all',
 				blockedHosts: [],
 				limit: 3,
 				rangeStartId: genId(Date.now() - 2_000 * HOUR),
@@ -216,6 +217,7 @@ describe('NoteStore text search paths', () => {
 			'between ids',
 			{
 				me,
+				ugcVisibilityForVisitor: 'all',
 				blockedHosts: [],
 				limit: 3,
 				sinceId: genId(Date.now() - 9_000 * HOUR),
@@ -223,9 +225,21 @@ describe('NoteStore text search paths', () => {
 			},
 			12,
 		],
-		['oldest first', { me, blockedHosts: [], limit: 3, sinceId: genId(Date.now() - 9_000 * HOUR) }, 12],
-		['without sensitive files', { me, blockedHosts: [], limit: 5, withSensitiveFiles: false }, 12],
-		['with sensitive files only', { me, blockedHosts: [], limit: 5, withSensitiveFiles: true }, 2],
+		[
+			'oldest first',
+			{ me, ugcVisibilityForVisitor: 'all', blockedHosts: [], limit: 3, sinceId: genId(Date.now() - 9_000 * HOUR) },
+			12,
+		],
+		[
+			'without sensitive files',
+			{ me, ugcVisibilityForVisitor: 'all', blockedHosts: [], limit: 5, withSensitiveFiles: false },
+			12,
+		],
+		[
+			'with sensitive files only',
+			{ me, ugcVisibilityForVisitor: 'all', blockedHosts: [], limit: 5, withSensitiveFiles: true },
+			2,
+		],
 	];
 
 	for (const [name, tuning] of Object.entries(tunings)) {
@@ -248,7 +262,16 @@ describe('NoteStore text search paths', () => {
 		const search = (useTextIndex: boolean, tuning: Partial<NoteTextSearchTuning>) =>
 			searchNotesByTextFromDatabase(
 				runtime.db,
-				{ me, blockedHosts: [], limit: 3, query: mutedMarker, usePgroonga: false, useTextIndex, timeLimitMs: 10_000 },
+				{
+					me,
+					ugcVisibilityForVisitor: 'all',
+					blockedHosts: [],
+					limit: 3,
+					query: mutedMarker,
+					usePgroonga: false,
+					useTextIndex,
+					timeLimitMs: 10_000,
+				},
 				{ ...defaultNoteTextSearchTuning, ...tuning },
 			);
 		expect((await search(false, {})).map((note) => note.id)).toStrictEqual([visibleMutedMarkerNoteId]);
@@ -268,6 +291,7 @@ describe('NoteStore text search paths', () => {
 			runtime.db,
 			{
 				me,
+				ugcVisibilityForVisitor: 'all',
 				blockedHosts: [],
 				limit: 3,
 				query: marker,
@@ -286,7 +310,16 @@ describe('NoteStore text search paths', () => {
 		await expect(
 			searchNotesByTextFromDatabase(
 				runtime.db,
-				{ me, blockedHosts: [], limit: 3, query: mutedMarker, usePgroonga: false, useTextIndex: true, timeLimitMs: 0 },
+				{
+					me,
+					ugcVisibilityForVisitor: 'all',
+					blockedHosts: [],
+					limit: 3,
+					query: mutedMarker,
+					usePgroonga: false,
+					useTextIndex: true,
+					timeLimitMs: 0,
+				},
 				{ ...defaultNoteTextSearchTuning, ...tunings['ranges']! },
 			),
 		).rejects.toBeInstanceOf(NoteSearchTimedOutError);
@@ -303,7 +336,14 @@ describe('NoteStore text search paths', () => {
 			text: 'from the future',
 		});
 		try {
-			const options = { me, blockedHosts: [], limit: 3, query: marker, usePgroonga: false };
+			const options = {
+				me,
+				ugcVisibilityForVisitor: 'all' as const,
+				blockedHosts: [],
+				limit: 3,
+				query: marker,
+				usePgroonga: false,
+			};
 			statements.length = 0;
 			const actual = await searchNotesByTextFromDatabase(
 				runtime.db,
@@ -325,7 +365,15 @@ describe('NoteStore text search paths', () => {
 			transactions = 0;
 			await searchNotesByTextFromDatabase(
 				runtime.db,
-				{ me, blockedHosts: [], limit: 3, query: marker, usePgroonga: false, useTextIndex: true },
+				{
+					me,
+					ugcVisibilityForVisitor: 'all',
+					blockedHosts: [],
+					limit: 3,
+					query: marker,
+					usePgroonga: false,
+					useTextIndex: true,
+				},
 				{ ...defaultNoteTextSearchTuning, ...tuning },
 			);
 			return {

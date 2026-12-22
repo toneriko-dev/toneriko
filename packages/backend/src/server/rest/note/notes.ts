@@ -63,6 +63,7 @@ import type { Packed } from '@/misc/json-schema.js';
 import { packClipsMany } from '../clip/clips.js';
 import type { ClipDependencies } from '../clip/clips.js';
 import { ApiError } from '../error.js';
+import { isAllUgcHiddenFromVisitor, isUgcVisibleToVisitor } from '../../../core/note/visitor-visibility.js';
 import { fetchNoteDiffs, filterVisibleNotes, isVisibleForMe, packNote } from '../../../core/note/note-packing.js';
 import { packNoteMany } from './note.js';
 import type { NoteDependencies } from '../../../core/note/note-packing.js';
@@ -106,6 +107,7 @@ export async function handleApiNotesChildren(
 		sinceId,
 		untilId,
 		me: me ?? null,
+		ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 		blockedHosts: deps.meta.blockedHosts,
 	});
 
@@ -124,6 +126,10 @@ export async function handleApiNotesConversation(
 	params: Params<typeof notesConversationParamDef>,
 	errors: ContractErrors<(typeof notesContracts)['notes/conversation']>,
 ): Promise<Packed<'Note'>[]> {
+	if (me == null && isAllUgcHiddenFromVisitor(deps.meta)) {
+		return [];
+	}
+
 	const note = await fetchNoteByIdFromDatabase(deps.db, params.noteId);
 	if (note == null) {
 		throw errors.noSuchNote();
@@ -206,6 +212,7 @@ export async function handleApiNotesReplies(
 		sinceId,
 		untilId,
 		me: me ?? null,
+		ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 		blockedHosts: deps.meta.blockedHosts,
 	});
 
@@ -231,6 +238,7 @@ export async function handleApiNotesRenotes(
 		sinceId,
 		untilId,
 		me: me ?? null,
+		ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 		blockedHosts: deps.meta.blockedHosts,
 	});
 
@@ -365,11 +373,7 @@ export async function handleApiNotesShow(
 		throw errors.contentRestrictedByUser();
 	}
 
-	if (deps.meta.ugcVisibilityForVisitor === 'none' && me == null) {
-		throw errors.contentRestrictedByServer();
-	}
-
-	if (deps.meta.ugcVisibilityForVisitor === 'local' && note.userHost != null && me == null) {
+	if (me == null && !isUgcVisibleToVisitor(deps.meta, note.userHost)) {
 		throw errors.contentRestrictedByServer();
 	}
 
@@ -405,6 +409,7 @@ export async function handleApiNotesGlobalTimeline(
 		withFiles: params.withFiles,
 		withRenotes: params.withRenotes,
 		me: me ?? null,
+		ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 		blockedHosts: deps.meta.blockedHosts,
 	});
 
@@ -423,6 +428,7 @@ export const notesParamDef = z.object({
 
 export async function handleApiNotes(
 	deps: NotesDependencies,
+	me: { id: MiUser['id'] } | null | undefined,
 	params: Params<typeof notesParamDef>,
 ): Promise<Packed<'Note'>[]> {
 	const { sinceId, untilId } = resolveApiDateIdPagination(params);
@@ -430,6 +436,8 @@ export async function handleApiNotes(
 	const notes = await listPublicNotesFromDatabase(
 		deps.db,
 		omitUndefined({
+			me: me ?? null,
+			ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 			limit: params.limit,
 			sinceId,
 			untilId,
@@ -442,7 +450,7 @@ export async function handleApiNotes(
 	);
 
 	// 公開 API のため、閲覧者固有情報を含めない。
-	return await packNoteMany(deps, notes, null);
+	return await packNoteMany(deps, notes, null, { ignoreVisitorVisibility: me != null });
 }
 
 export const notesLocalTimelineParamDef = z.object({
@@ -488,6 +496,7 @@ export async function handleApiNotesLocalTimeline(
 			withRenotes: params.withRenotes,
 			withReplies: params.withReplies,
 			me,
+			ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 			blockedHosts: deps.meta.blockedHosts,
 			mutedChannelIds: viewerRelation?.mutedChannelIds ?? [],
 		});
@@ -682,9 +691,13 @@ export async function handleApiNotesFeatured(
 	const blockedSet = new Set(blockedByOthers);
 
 	const notes = await collectFilteredInOrder(noteIds, params.limit, async (ids) =>
-		(await listFeaturedNotesByIdsFromDatabase(deps.db, ids, deps.meta.blockedHosts)).filter(
-			(note) => !(me && (isUserRelated(note, blockedSet) || isUserRelated(note, mutedSet))),
-		),
+		(
+			await listFeaturedNotesByIdsFromDatabase(deps.db, ids, {
+				me: me ?? null,
+				ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
+				blockedHosts: deps.meta.blockedHosts,
+			})
+		).filter((note) => !(me && (isUserRelated(note, blockedSet) || isUserRelated(note, mutedSet)))),
 	);
 
 	return await packNoteMany(deps, notes, me);
@@ -753,6 +766,7 @@ export async function handleApiNotesSearch(
 				usePgroonga: provider === 'sqlPgroonga',
 				useTextIndex: deps.config.search.noteTextIndex,
 				me,
+				ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 				blockedHosts: deps.meta.blockedHosts,
 				limit: params.limit,
 				sinceId,
@@ -823,6 +837,7 @@ export async function handleApiNotesSearchByTag(
 			withFiles: params.withFiles,
 			poll: params.poll,
 			me: me ?? null,
+			ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 			blockedHosts: deps.meta.blockedHosts,
 		}),
 	);
@@ -841,6 +856,10 @@ export async function handleApiNotesShowPartialBulk(
 ): Promise<
 	{ id: string; reactions: Record<string, number>; reactionEmojis: Record<string, string>; updatedAt?: string }[]
 > {
+	if (me == null && isAllUgcHiddenFromVisitor(deps.meta)) {
+		return [];
+	}
+
 	const notes = await listNotesByIdsFromDatabase(deps.db, params.noteIds);
 	const visibleNotes = await filterVisibleNotes(deps, notes, me?.id ?? null);
 	return await fetchNoteDiffs(deps, visibleNotes);

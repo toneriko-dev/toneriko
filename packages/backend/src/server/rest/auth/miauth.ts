@@ -90,6 +90,8 @@ export async function handleApiMiauthCheck(
 	return {
 		ok: true,
 		token: token.token,
-		user: await packUserDetailedNotMe(deps, await fetchUserByIdOrFailFromDatabase(deps.db, token.userId)),
+		user: await packUserDetailedNotMe(deps, await fetchUserByIdOrFailFromDatabase(deps.db, token.userId), null, {
+			ignoreVisitorVisibility: true,
+		}),
 	};
 }

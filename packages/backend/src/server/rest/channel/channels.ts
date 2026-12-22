@@ -574,6 +574,7 @@ export async function handleApiChannelsTimeline(
 		sinceId,
 		untilId,
 		me,
+		ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
 		blockedHosts: deps.meta.blockedHosts,
 		mutedChannelIds: mutingChannelIds,
 	});

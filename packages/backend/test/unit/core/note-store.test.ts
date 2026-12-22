@@ -75,6 +75,7 @@ describe('NoteStore renote filtering', () => {
 					withRenotes: true,
 					withReplies,
 					me: null,
+					ugcVisibilityForVisitor: 'all',
 					blockedHosts: [],
 					mutingChannelIds: [],
 				})
@@ -168,6 +169,7 @@ describe('NoteStore renote filtering', () => {
 			withRenotes: false,
 			withReplies: false,
 			me: null,
+			ugcVisibilityForVisitor: 'all',
 			blockedHosts: [],
 			mutingChannelIds: [],
 		});
@@ -182,6 +184,7 @@ describe('NoteStore renote filtering', () => {
 			noteId: sourceId,
 			limit: 20,
 			me: null,
+			ugcVisibilityForVisitor: 'all',
 			blockedHosts: [],
 		});
 		const childIds = new Set(children.map((note) => note.id));
@@ -197,6 +200,7 @@ describe('NoteStore renote filtering', () => {
 			withReplies: true,
 			withRenotes: false,
 			me: null,
+			ugcVisibilityForVisitor: 'all',
 			blockedHosts: [],
 		});
 		const localTimelineIds = new Set(localTimeline.map((note) => note.id));
@@ -275,6 +279,7 @@ describe('NoteStore renote filtering', () => {
 			withFiles: false,
 			withRenotes: true,
 			me: viewer,
+			ugcVisibilityForVisitor: 'all',
 			blockedHosts: [],
 		});
 		const timelineIds = new Set(timeline.map((note) => note.id));
@@ -322,6 +327,7 @@ describe('NoteStore blocked hosts', () => {
 			withRenotes: true,
 			withReplies: true,
 			me: null,
+			ugcVisibilityForVisitor: 'all',
 			blockedHosts,
 			mutingChannelIds: [],
 		});
@@ -333,6 +339,7 @@ describe('NoteStore blocked hosts', () => {
 			withFiles: false,
 			withRenotes: true,
 			me: null,
+			ugcVisibilityForVisitor: 'all',
 			blockedHosts,
 		});
 		expect(globalTimeline.map((note) => note.id)).toContain(noteId);
@@ -376,6 +383,7 @@ describe('NoteStore blocked hosts', () => {
 					withFiles: false,
 					withRenotes: true,
 					me: null,
+					ugcVisibilityForVisitor: 'all',
 					blockedHosts: [blockedHost],
 				})
 			).map((note) => note.id),
@@ -495,6 +503,7 @@ describe('NoteStore text search without the trigram index', () => {
 				usePgroonga: false,
 				useTextIndex,
 				me: null,
+				ugcVisibilityForVisitor: 'all',
 				blockedHosts: [],
 				limit: 10,
 			});

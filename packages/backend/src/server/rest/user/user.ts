@@ -150,6 +150,12 @@ type UserDetailedExtras = {
 };
 
 /**
+ * me を渡さずに pack しても、返す相手が未ログインの閲覧者でなければ (管理画面、ログイン中の一覧、Webhook)
+ * ignoreVisitorVisibility を true にする。false のままだと ugcVisibilityForVisitor がピン留めノートを隠す。
+ */
+type UserPackingViewerOptions = Pick<NonNullable<Parameters<typeof packNoteMany>[3]>, 'ignoreVisitorVisibility'>;
+
+/**
  * relation は me が別ユーザーの場合のみ、twoFactor は本人またはモデレーターが閲覧する場合のみ返す。
  */
 async function buildUserDetailedExtras(
@@ -167,6 +173,7 @@ async function buildUserDetailedExtras(
 		pinnedNotes?: Packed<'Note'>[];
 		hasSecurityKey?: boolean;
 	},
+	viewerOptions: UserPackingViewerOptions = {},
 ): Promise<UserDetailedExtras> {
 	const isMe = me != null && me.id === user.id;
 	let iAmModerator = hint?.iAmModerator ?? false;
@@ -186,6 +193,7 @@ async function buildUserDetailedExtras(
 		const noteById = new Map(notes.map((note) => [note.id, note]));
 		const orderedNotes = pinnedNoteIds.map((id) => noteById.get(id)).filter((note) => note != null);
 		pinnedNotes = await packNoteMany(deps as UserPackingDependencies & NoteDependencies, orderedNotes, me, {
+			...viewerOptions,
 			detail: true,
 		});
 	}
@@ -244,10 +252,11 @@ export async function packUserDetailedNotMe(
 	deps: UserPackingDependencies,
 	user: MiUser,
 	me?: { id: MiUser['id'] } | null,
+	viewerOptions?: UserPackingViewerOptions,
 ): Promise<UserDetailedNotMeApiResponse> {
 	const profile = await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, user.id);
 	const memo = me ? await fetchUserMemoTextFromDatabase(deps.db, me.id, user.id) : null;
-	const extras = await buildUserDetailedExtras(deps, user, profile, me);
+	const extras = await buildUserDetailedExtras(deps, user, profile, me, undefined, viewerOptions);
 
 	return packUserDetailedNotMeCore(deps, user, profile, memo, extras);
 }
@@ -260,6 +269,7 @@ export async function packUserDetailedNotMeMany(
 	deps: UserPackingDependencies,
 	srcs: (MiUser['id'] | MiUser)[],
 	me?: { id: MiUser['id'] } | null,
+	viewerOptions?: UserPackingViewerOptions,
 ): Promise<(UserDetailedNotMeApiResponse | null)[]> {
 	const resolved = await resolveUsersOrNullFromSrcs(deps, srcs);
 	const candidates = resolved.filter((user) => user != null);
@@ -327,6 +337,7 @@ export async function packUserDetailedNotMeMany(
 		const noteById = new Map(notes.map((note) => [note.id, note]));
 		const orderedNotes = allPinnedNoteIds.map((id) => noteById.get(id)).filter((note) => note != null);
 		const packedPinnedNotes = await packNoteMany(deps as UserPackingDependencies & NoteDependencies, orderedNotes, me, {
+			...viewerOptions,
 			detail: true,
 		});
 		for (const note of packedPinnedNotes) {
@@ -1194,7 +1205,10 @@ export async function handleApiUsersGetFrequentlyRepliedUsers(
 		throw errors.noSuchUser();
 	}
 
-	const repliedUsers = await listFrequentlyRepliedUsersFromDatabase(deps.db, user.id, params.limit, me ?? null);
+	const repliedUsers = await listFrequentlyRepliedUsersFromDatabase(deps.db, user.id, params.limit, {
+		me: me ?? null,
+		ugcVisibilityForVisitor: deps.meta.ugcVisibilityForVisitor,
+	});
 	if (repliedUsers.length === 0) {
 		return [];
 	}
