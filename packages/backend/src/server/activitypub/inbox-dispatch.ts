@@ -421,7 +421,7 @@ async function announceNoteFromAp(
 			return;
 		}
 
-		if (!(await isVisibleForMe(deps, renote, actor.id))) {
+		if ((renote.userHost === null && renote.localOnly) || !(await isVisibleForMe(deps, renote, actor.id))) {
 			return 'skip: invalid actor for this activity';
 		}
 

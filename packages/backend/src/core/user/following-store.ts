@@ -5,6 +5,7 @@
 
 import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, not, or, sql, getTableName } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { defineCachedQueryPlan } from '@/db/prepared.js';
 import { following } from '@/db/schema/following.js';
 import type { FollowingInsert, FollowingRow } from '@/db/schema/following.js';
@@ -259,22 +260,51 @@ export async function listFollowingsByHostWithPaginationFromDatabase(
 		sinceId?: MiFollowing['id'] | null;
 		untilId?: MiFollowing['id'] | null;
 		order: FollowingOrder;
+		/** 'all' は公開範囲を問わず返す。null は未ログインの閲覧者を表す。 */
+		viewer: 'all' | Pick<MiUser, 'id'> | null;
 	},
 ): Promise<MiFollowing[]> {
-	const conditions: SQL[] = [
-		hostType === 'follower' ? eq(following.followerHost, host) : eq(following.followeeHost, host),
-	];
+	// host 側の利用者を一覧の持ち主とする。followee の行はその人のフォロワー一覧、follower の行はフォロー一覧にあたる。
+	const [hostColumn, ownerId, visibility] =
+		hostType === 'follower'
+			? [following.followerHost, following.followerId, userProfile.followingVisibility]
+			: [following.followeeHost, following.followeeId, userProfile.followersVisibility];
+	const conditions: (SQL | undefined)[] = [eq(hostColumn, host)];
+	const { viewer } = options;
+	if (viewer == null) {
+		conditions.push(eq(visibility, 'public'));
+	} else if (viewer !== 'all') {
+		const viewerFollowing = alias(following, 'viewerFollowing');
+		conditions.push(
+			or(
+				eq(visibility, 'public'),
+				eq(ownerId, viewer.id),
+				and(
+					eq(visibility, 'followers'),
+					inArray(
+						ownerId,
+						db
+							.select({ followeeId: viewerFollowing.followeeId })
+							.from(viewerFollowing)
+							.where(eq(viewerFollowing.followerId, viewer.id)),
+					),
+				),
+			),
+		);
+	}
 
-	pushIdPaginationConditions(conditions, following.id, options.sinceId, options.untilId);
+	const idConditions: SQL[] = [];
+	pushIdPaginationConditions(idConditions, following.id, options.sinceId, options.untilId);
 
 	const rows = await db
-		.select()
+		.select({ following })
 		.from(following)
-		.where(and(...conditions))
+		.innerJoin(userProfile, eq(userProfile.userId, ownerId))
+		.where(and(...conditions, ...idConditions))
 		.orderBy(options.order === 'asc' ? asc(following.id) : desc(following.id))
 		.limit(options.limit);
 
-	return rows.map((row) => deserializeFollowing(row));
+	return rows.map((row) => deserializeFollowing(row.following));
 }
 
 export async function listFolloweeIdsWithRepliesByFollowerIdFromDatabase(

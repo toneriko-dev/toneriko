@@ -40,6 +40,7 @@ import {
 } from '@/server/rest/role/roles.js';
 import {
 	swRegisterParamDef,
+	swUnregisterParamDef,
 	swShowRegistrationParamDef,
 	swUpdateRegistrationParamDef,
 } from '@/server/rest/notification/sw.js';
@@ -1719,9 +1720,16 @@ export const endpointMetas = {
 
 			requireCredential: false,
 
+			// ブラウザの購読を解除すると全アカウントの登録が無効になるため、資格情報ではなく
+			// 購読の auth secret (RFC 8291) で持ち主であることを確認する。
+			limit: {
+				duration: HOUR,
+				max: 30,
+			},
+
 			description: 'Unregister from receiving push notifications.',
 		},
-		paramDef: swShowRegistrationParamDef,
+		paramDef: swUnregisterParamDef,
 	}),
 	'sw/update-registration': defineContract({
 		meta: {

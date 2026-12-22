@@ -17,8 +17,8 @@ import {
 } from '../activitypub/federation.js';
 
 export const federationEndpoints = implementEndpoints<ShellDependencies>()(federationContracts, {
-	'federation/followers': async ({ deps, input }) => await handleApiFederationFollowers(deps, input),
-	'federation/following': async ({ deps, input }) => await handleApiFederationFollowing(deps, input),
+	'federation/followers': async ({ deps, input, me }) => await handleApiFederationFollowers(deps, me, input),
+	'federation/following': async ({ deps, input, me }) => await handleApiFederationFollowing(deps, me, input),
 	'federation/instances': async ({ deps, input, me }) => await handleApiFederationInstances(deps, me, input),
 	'federation/show-instance': async ({ deps, input, me }) => await handleApiFederationShowInstance(deps, me, input),
 	'federation/update-remote-user': async ({ deps, input }) => {

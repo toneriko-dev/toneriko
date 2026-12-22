@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { listAvatarDecorationsFromDatabase } from '@/core/avatar-decoration/avatar-decoration-store.js';
 import { listRolesFromDatabase } from '@/core/role/role-store.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
+import type { MiUser } from '@/models/User.js';
 import { parseApiParams } from '../validation.js';
 
 export type AvatarDecorationDependencies = {
@@ -15,7 +16,10 @@ export type AvatarDecorationDependencies = {
 
 export const getAvatarDecorationsParamDef = z.object({});
 
-export async function handleApiGetAvatarDecorations(deps: AvatarDecorationDependencies): Promise<
+export async function handleApiGetAvatarDecorations(
+	deps: AvatarDecorationDependencies,
+	me: { id: MiUser['id'] } | null | undefined,
+): Promise<
 	{
 		id: string;
 		name: string;
@@ -27,7 +31,8 @@ export async function handleApiGetAvatarDecorations(deps: AvatarDecorationDepend
 > {
 	const decorations = await listAvatarDecorationsFromDatabase(deps.db);
 	const allRoles = await listRolesFromDatabase(deps.db);
-	const roleIds = new Set(allRoles.map((role) => role.id));
+	const visibleRoles = me == null ? allRoles.filter((role) => role.isPublic) : allRoles;
+	const roleIds = new Set(visibleRoles.map((role) => role.id));
 
 	return decorations.map((decoration) => ({
 		id: decoration.id,

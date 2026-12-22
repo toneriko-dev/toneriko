@@ -351,6 +351,12 @@
 - Fix: 一覧の続きの読み込みに失敗すると、何も表示されずに止まる問題を修正 (理由と再試行ボタンを出す)
 
 ### Server
+- Fix: リモートからの返信・引用・リノートで、閲覧できないローカルのノートを参照できる問題を修正 (GHSA-w5mg-rcr5-xgh5)
+- Fix: 指定公開のノートが、宛先に含まれずメンションだけされた利用者の一覧に出る問題を修正 (GHSA-7vmr-pp86-h39h)
+- Fix: `federation/followers` と `federation/following` が、利用者のフォロー・フォロワーの公開範囲に従わない問題を修正 (GHSA-83hh-jf84-9vxg)
+- Fix: プッシュ通知の登録解除で、購読の持ち主かを確認していない問題を修正。`sw/unregister` は `auth` と `publickey` が必須になった (GHSA-jm62-67vg-fcv2)
+- Fix: ジョブキューの管理画面に webhook の secret が表示される問題を修正 (GHSA-f3qw-8mfp-v9fp)
+- Fix: 閲覧できないノートをお気に入りに入れられる問題と、Web フィード・ロールのタイムライン・アイコンデコレーションの一覧で公開範囲の設定が反映されない問題を修正 (GHSA-3c26-495f-pqxc の関連修正)
 - Enhance: `admin/get-table-stats` の応答を `{ databaseSize, tables: [{ name, count, dataSize, indexSize, totalSize }] }` の形に変更し、大きい順に並べる (破壊的変更)。シーケンスなどテーブル以外を含めず、行数は `n_live_tup` から取る
 - Enhance: `retention` API の応答に、集計した日のサーバーの日付 `dateKey` を含めるように
 - Fix: ソーシャルタイムラインを DB から読むとき (Redis の範囲外・fanout 無効時)、フォローしていない人の followers 限定ノートへの返信が含まれる問題を修正

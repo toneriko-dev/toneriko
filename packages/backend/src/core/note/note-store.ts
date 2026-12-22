@@ -111,11 +111,11 @@ function noteVisibilityCondition(me: { id: MiUser['id'] } | null, alias = 'note'
 		(${visibility} = 'public' OR ${visibility} = 'home')
 		OR ${noteColumn(alias, 'userId')} = ${me.id}
 		OR ARRAY[${me.id}]::varchar[] <@ ${noteColumn(alias, 'visibleUserIds')}
-		OR ARRAY[${me.id}]::varchar[] <@ ${noteColumn(alias, 'mentions')}
 		OR (
 			${visibility} = 'followers'
 			AND (
-				${noteColumn(alias, 'userId')} IN (SELECT "followeeId" FROM "following" WHERE "followerId" = ${me.id})
+				ARRAY[${me.id}]::varchar[] <@ ${noteColumn(alias, 'mentions')}
+				OR ${noteColumn(alias, 'userId')} IN (SELECT "followeeId" FROM "following" WHERE "followerId" = ${me.id})
 				OR ${noteColumn(alias, 'replyUserId')} = ${me.id}
 			)
 		)

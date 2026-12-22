@@ -624,17 +624,29 @@ export async function fetchOrRegisterInstance(
 	});
 }
 
+/** 受信者から見えるノートとして pack する。受信者が閲覧できないノートでは null を返す。 */
+async function packNoteForRecipient(
+	deps: NoteCreationDependencies,
+	note: MiNote,
+	recipientId: MiUser['id'],
+): Promise<Packed<'Note'> | null> {
+	const packed = await packNote(deps, note, { id: recipientId }, { detail: true });
+	return packed.isHidden ? null : packed;
+}
+
 async function enqueueUserWebhook(
 	deps: NoteCreationDependencies,
 	userId: MiUser['id'],
 	type: 'note' | 'reply' | 'renote' | 'mention',
-	packPayload: () => Promise<unknown>,
+	/** 送り先の利用者に見せられないノートでは null を返す。 */
+	packPayload: () => Promise<Packed<'Note'> | null>,
 	idempotencyKey?: string,
 ): Promise<void> {
 	const webhooks = await listActiveWebhooksByUserIdAndEventFromDatabase(deps.db, userId, type);
 	// 送り先がない場合は、通知本文の pack に伴う DB 取得を避ける。
 	if (webhooks.length === 0) return;
 	const note = await packPayload();
+	if (note == null) return;
 
 	await Promise.all(
 		webhooks.map((webhook) => {
@@ -1075,7 +1087,6 @@ async function postNoteCreated(
 	}
 
 	if (!silent && stage === 'notifications') {
-		const noteObj = await packNote(deps, note, null, { skipHide: true, withReactionAndUserPairCache: true });
 		const nm = new NotificationManager(user, note);
 		const publishMainStreamEvents: (() => void)[] = [];
 		const localMentionedUsers = mentionedUsers.filter((u) => u.host == null);
@@ -1104,8 +1115,12 @@ async function postNoteCreated(
 					data.reply.threadId ?? data.reply.id,
 				);
 				if (!isThreadMuted) {
-					nm.push(data.reply.userId, 'reply');
-					publishMainStreamEvents.push(() => deps.publishMainStream?.(data.reply!.userId, 'reply', noteObj));
+					const replyUserId = data.reply.userId;
+					const packedForReplyUser = await packNoteForRecipient(deps, note, replyUserId);
+					nm.push(replyUserId, 'reply');
+					if (packedForReplyUser != null) {
+						publishMainStreamEvents.push(() => deps.publishMainStream?.(replyUserId, 'reply', packedForReplyUser));
+					}
 				}
 			}
 		}
@@ -1116,7 +1131,11 @@ async function postNoteCreated(
 				nm.push(data.renote.userId, type);
 			}
 			if (user.id !== data.renote.userId && data.renote.userHost === null) {
-				publishMainStreamEvents.push(() => deps.publishMainStream?.(data.renote!.userId, 'renote', noteObj));
+				const renoteUserId = data.renote.userId;
+				const packedForRenoteUser = await packNoteForRecipient(deps, note, renoteUserId);
+				if (packedForRenoteUser != null) {
+					publishMainStreamEvents.push(() => deps.publishMainStream?.(renoteUserId, 'renote', packedForRenoteUser));
+				}
 			}
 		}
 
@@ -1127,11 +1146,16 @@ async function postNoteCreated(
 	}
 
 	if (!silent && stage === 'webhooks') {
-		let packed: Promise<Packed<'Note'>> | undefined;
-		const noteObj = () =>
-			(packed ??= packNote(deps, note, null, { skipHide: true, withReactionAndUserPairCache: true }));
 		// webhook はローカルユーザーだけが持つ。リモートの投稿者について毎回検索しない。
-		if (user.host == null) await enqueueUserWebhook(deps, user.id, 'note', noteObj, note.id);
+		if (user.host == null) {
+			await enqueueUserWebhook(
+				deps,
+				user.id,
+				'note',
+				() => packNote(deps, note, null, { skipHide: true, withReactionAndUserPairCache: true }),
+				note.id,
+			);
+		}
 		const localMentionedUsers = mentionedUsers.filter((mentioned) => mentioned.host == null);
 		const threadMutedUserIds = new Set(
 			await listNoteThreadMutedUserIdsFromDatabase(
@@ -1160,11 +1184,25 @@ async function postNoteCreated(
 				data.reply.threadId ?? data.reply.id,
 			);
 			if (!isThreadMuted) {
-				await enqueueUserWebhook(deps, data.reply.userId, 'reply', noteObj, note.id);
+				const replyUserId = data.reply.userId;
+				await enqueueUserWebhook(
+					deps,
+					replyUserId,
+					'reply',
+					() => packNoteForRecipient(deps, note, replyUserId),
+					note.id,
+				);
 			}
 		}
 		if (data.renote?.userHost === null && user.id !== data.renote.userId) {
-			await enqueueUserWebhook(deps, data.renote.userId, 'renote', noteObj, note.id);
+			const renoteUserId = data.renote.userId;
+			await enqueueUserWebhook(
+				deps,
+				renoteUserId,
+				'renote',
+				() => packNoteForRecipient(deps, note, renoteUserId),
+				note.id,
+			);
 		}
 	}
 

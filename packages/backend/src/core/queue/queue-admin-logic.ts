@@ -472,14 +472,27 @@ export async function abandonQueueOutboxDeadLetter(
 	return await abandonDeadLetterOutboxInDatabase(deps.db, id, revision);
 }
 
-function packQueueJob(job: Bull.Job): Packed<'QueueJob'> {
+/** 署名用の secret はジョブの表示に不要なため伏せる。 */
+function redactQueueJobData(queueType: QueueType, data: unknown): unknown {
+	if (
+		(queueType === 'userWebhookDeliver' || queueType === 'systemWebhookDeliver') &&
+		typeof data === 'object' &&
+		data != null &&
+		'secret' in data
+	) {
+		return { ...data, secret: '(redacted)' };
+	}
+	return data;
+}
+
+function packQueueJob(queueType: QueueType, job: Bull.Job): Packed<'QueueJob'> {
 	const stacktrace = job.stacktrace ? job.stacktrace.filter(Boolean) : [];
 	stacktrace.reverse();
 
 	return {
 		id: job.id!,
 		name: job.name,
-		data: job.data,
+		data: redactQueueJobData(queueType, job.data) as Packed<'QueueJob'>['data'],
 		opts: job.opts,
 		timestamp: job.timestamp,
 		processedOn: job.processedOn,
@@ -503,7 +516,7 @@ export async function fetchQueueJob(
 	const queue = getQueue(deps, queueType);
 	const job = await queue.getJob(jobId);
 	if (job != null) {
-		return packQueueJob(job);
+		return packQueueJob(queueType, job);
 	}
 	throw new Error(`Job not found: ${jobId}`);
 }
@@ -526,23 +539,23 @@ export async function fetchQueueJobs(
 ): Promise<Packed<'QueueJob'>[]> {
 	const RETURN_LIMIT = 100;
 	const queue = getQueue(deps, queueType);
-	let jobs: Bull.Job[];
+	const listJobs = async (end: number) => {
+		const jobs: Bull.Job[] = await queue.getJobs(jobTypes, 0, end);
+		return jobs.map((job) => packQueueJob(queueType, job));
+	};
 
-	if (search) {
-		jobs = await queue.getJobs(jobTypes, 0, 1000);
-		const terms = search.toLowerCase().split(' ');
-
-		jobs = jobs.filter((job) => {
-			const jobString = JSON.stringify(job).toLowerCase();
-			return terms.every((term) => jobString.includes(term));
-		});
-
-		jobs = jobs.slice(0, RETURN_LIMIT);
-	} else {
-		jobs = await queue.getJobs(jobTypes, 0, RETURN_LIMIT);
+	if (!search) {
+		return await listJobs(RETURN_LIMIT);
 	}
 
-	return jobs.map(packQueueJob);
+	const terms = search.toLowerCase().split(' ');
+	// 伏せた値を部分一致の有無から推測できないよう、返す内容と同じデータを検索する。
+	return (await listJobs(1000))
+		.filter((job) => {
+			const jobString = JSON.stringify(job).toLowerCase();
+			return terms.every((term) => jobString.includes(term));
+		})
+		.slice(0, RETURN_LIMIT);
 }
 
 export async function fetchQueues(deps: AdminQueueDependencies) {

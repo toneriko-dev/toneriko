@@ -5853,6 +5853,7 @@ export type Endpoints = {
             | 'INTERNAL_ERROR'
             | 'INVALID_PARAM'
             | 'PAYLOAD_TOO_LARGE'
+            | 'RATE_LIMIT_EXCEEDED'
             | 'YOUR_ACCOUNT_SUSPENDED';
     };
     'sw/update-registration': {

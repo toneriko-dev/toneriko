@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { encodePushSubscriptionKey } from '@/features/notification/encode-push-subscription-key.js';
 import { apiUrl } from '@/shared/utility/config.js';
 import { cloudBackup } from '@/preferences/utility.js';
 import { store } from '@/store.js';
@@ -69,13 +70,15 @@ export async function signout() {
 			const registration = await navigator.serviceWorker.ready;
 			const push = await registration.pushManager.getSubscription();
 			if (push) {
+				// Service Worker ごと解除するので、この購読に結び付いた全アカウントの登録を解除する。
 				await window.fetch(`${apiUrl}/sw/unregister`, {
 					method: 'POST',
 					body: JSON.stringify({
 						endpoint: push.endpoint,
+						auth: encodePushSubscriptionKey(push.getKey('auth')),
+						publickey: encodePushSubscriptionKey(push.getKey('p256dh')),
 					}),
 					headers: {
-						Authorization: `Bearer ${$i.token}`,
 						'Content-Type': 'application/json',
 					},
 				});
