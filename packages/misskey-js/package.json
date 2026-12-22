@@ -60,11 +60,11 @@
 		"@microsoft/api-extractor": "7.59.3",
 		"@types/node": "26.6.4",
 		"@types/ws": "8.18.2",
-		"@vitest/coverage-v8": "5.0.3",
+		"@vitest/coverage-v8": "5.0.5",
 		"tsdown": "0.23.0",
-		"vitest": "5.0.3",
+		"vitest": "5.0.5",
 		"vitest-websocket-mock": "0.8.0",
-		"ws": "8.22.0"
+		"ws": "8.23.0"
 	},
 	"files": [
 		"built"
