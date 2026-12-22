@@ -3,13 +3,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { loadConfig } from '@/config.js';
 import type { Config } from '@/config.js';
 import { createBunSqlClient } from '@/db/bun-sql.js';
 
-// Bun.sql の idleTimeout は応答待ちのクエリの途中でも接続を切るため、
-// 長時間の DDL を実行する migration 接続では無効化が必要。
+// Bun.sql の idleTimeout は使われていない接続だけを閉じ、応答待ちのクエリは切らない。
+// 実行中に切られると、数十秒かかる問い合わせが statement_timeout ではなく切断で失敗する。
 describe('createBunSqlClient idle timeout', () => {
 	const config = loadConfig();
 	const withIdleTimeout = (ms: number): Config => ({
@@ -27,8 +27,25 @@ describe('createBunSqlClient idle timeout', () => {
 		}
 	};
 
-	test('the pool idle timeout cuts a running query', async () => {
-		await expect(sleepOnReserved(createBunSqlClient(withIdleTimeout(1000), 1))).rejects.toThrow(/idle timeout/i);
+	test('the pool idle timeout does not cut a running query', async () => {
+		await expect(sleepOnReserved(createBunSqlClient(withIdleTimeout(1000), 1))).resolves.toBeUndefined();
+	});
+
+	test('the pool idle timeout closes an unused connection', async () => {
+		const observer = createBunSqlClient(config, 1);
+		const sql = createBunSqlClient(withIdleTimeout(1000), 1);
+		try {
+			const [row] = (await sql.unsafe('SELECT pg_backend_pid() AS pid')) as { pid: number }[];
+			await vi.waitFor(
+				async () => {
+					const alive = await observer.unsafe('SELECT 1 FROM pg_stat_activity WHERE pid = $1', [row!.pid]);
+					expect(alive).toHaveLength(0);
+				},
+				{ timeout: 10_000, interval: 100 },
+			);
+		} finally {
+			await Promise.all([sql.close({ timeout: 0 }), observer.close({ timeout: 0 })]);
+		}
 	});
 
 	test('idleTimeoutSeconds 0 lets a long statement finish', async () => {

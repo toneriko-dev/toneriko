@@ -54,6 +54,9 @@ export default defineConfig({
 						enabled: true,
 						provider: playwright(),
 						headless: true,
+						// setupFiles (test/init.ts) が先に読む i18n などもテストごとに差し替える。import map 方式は読み込み済みの
+						// モジュールを差し替えられず、テストファイルの読み込みに失敗する。
+						importMapMocks: false,
 						instances: [{ browser: 'chromium' }],
 						commands: {
 							isolateNetwork: defineBrowserCommand(async ({ page }) => {

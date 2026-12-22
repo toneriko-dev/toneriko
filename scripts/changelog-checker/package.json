@@ -4,7 +4,7 @@
 	"description": "",
 	"type": "module",
 	"engines": {
-		"bun": "^1.4.3"
+		"bun": "^1.5.0"
 	},
 	"scripts": {
 		"run": "bun src/index.ts",
@@ -13,7 +13,7 @@
 	},
 	"devDependencies": {
 		"@types/node": "26.6.4",
-		"@vitest/coverage-v8": "5.0.5",
-		"vitest": "5.0.5"
+		"@vitest/coverage-v8": "5.1.2",
+		"vitest": "5.1.2"
 	}
 }

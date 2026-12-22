@@ -156,7 +156,8 @@ function buildConnectionUrl(config: Config): string {
 }
 
 /**
- * Bun.sql の idleTimeout は、応答を待っているクエリの途中でも接続を切る。数十秒かかる DDL を流す接続では 0 (無効) を渡す。
+ * Bun.sql の idleTimeout は使われていない接続だけを閉じ、応答待ちのクエリや予約中の接続は切らない。
+ * 使い終えたら呼び出し側がすぐ閉じる接続では 0 (無効) を渡す。
  */
 export function createBunSqlClient(
 	config: Config,
