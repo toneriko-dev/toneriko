@@ -57,14 +57,12 @@ import {
 	countMutualFollowingsBetweenUsersFromDatabase,
 } from '@/core/user/following-store.js';
 import { isDuplicateKeyValueDatabaseError } from '@/misc/is-duplicate-key-value-database-error.js';
-import { mutingExistsInDatabase } from '@/core/user/muting-store.js';
 import { logModerationEventInDatabase } from '@/core/moderation/moderation-log-logic.js';
 import {
 	fetchUserByIdFromDatabase,
 	fetchUserByIdOrFailFromDatabase,
 	listUsersByIdsFromDatabase,
 } from '@/core/user/user-store.js';
-import { fetchUserProfileByUserIdFromDatabase } from '@/core/user/user-profile-store.js';
 import { genId } from '@/misc/id/gen-id.js';
 import { omitUndefined } from '@/misc/clone.js';
 import { parseId } from '@/misc/id/parse-id.js';
@@ -77,7 +75,7 @@ import type { ChatRoomInvitationRow } from '@/db/schema/chat-room-invitation.js'
 import type { ChatRoomMembershipRow } from '@/db/schema/chat-room-membership.js';
 import type { MiDriveFile } from '@/models/DriveFile.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
-import { xaddNotification } from '../../../core/notification/notification.js';
+import { createNotifierNotification } from '../../../core/notification/notifier-notification.js';
 import { ApiError, invalidParamError } from '../error.js';
 import { packDriveFile, packDriveFileManyByIds } from '../../../core/drive/drive-file-packing.js';
 import { packUserLite, packUserLiteMany } from '../../../core/user/user-packing.js';
@@ -550,65 +548,6 @@ async function pushChatNotification(
 	await pushSwNotification(deps, userId, 'newChatMessage', body);
 }
 
-// notifierId を考慮したフィルタ (never/following/follower/mutualFollow/
-// followingOrFollower と mute 判定) を DB から直接読み、現在の関係で通知可否を判定する。
-async function createChatRoomInvitationNotification(
-	deps: ChatDependencies,
-	notifieeId: MiUser['id'],
-	invitationId: string,
-	notifierId: MiUser['id'],
-): Promise<void> {
-	if (notifieeId === notifierId) {
-		return;
-	}
-
-	const profile = await fetchUserProfileByUserIdFromDatabase(deps.db, notifieeId);
-	const receiveConfig = (profile?.notificationRecieveConfig ?? {}).chatRoomInvitationReceived;
-	if (receiveConfig?.type === 'never') {
-		return;
-	}
-
-	const muted = await mutingExistsInDatabase(deps.db, notifieeId, notifierId);
-	if (muted) {
-		return;
-	}
-
-	if (receiveConfig?.type === 'following') {
-		if (!(await followingExistsInDatabase(deps.db, notifieeId, notifierId))) {
-			return;
-		}
-	} else if (receiveConfig?.type === 'follower') {
-		if (!(await followingExistsInDatabase(deps.db, notifierId, notifieeId))) {
-			return;
-		}
-	} else if (receiveConfig?.type === 'mutualFollow') {
-		const count = await countMutualFollowingsBetweenUsersFromDatabase(deps.db, notifieeId, notifierId);
-		if (count !== 2) {
-			return;
-		}
-	} else if (receiveConfig?.type === 'followingOrFollower') {
-		const [isFollowing, isFollower] = await Promise.all([
-			followingExistsInDatabase(deps.db, notifieeId, notifierId),
-			followingExistsInDatabase(deps.db, notifierId, notifieeId),
-		]);
-		if (!isFollowing && !isFollower) {
-			return;
-		}
-	}
-
-	const notification = {
-		id: genId(),
-		createdAt: new Date().toISOString(),
-		type: 'chatRoomInvitationReceived',
-		notifierId,
-		invitationId,
-	};
-	await xaddNotification(deps, notifieeId, notification);
-
-	deps.publishMainStream?.(notifieeId, 'notification', notification);
-	void pushSwNotification(deps, notifieeId, 'notification', notification);
-}
-
 async function createChatMessageToUser(
 	deps: ChatDependencies,
 	fromUser: { id: MiUser['id']; host: MiUser['host'] },
@@ -1035,15 +974,15 @@ async function isChatRoomMember(deps: ChatDependencies, room: MiChatRoom, userId
 
 async function createChatRoomInvitation(
 	deps: ChatDependencies,
-	inviterId: MiUser['id'],
+	inviter: MiUser,
 	roomId: MiChatRoom['id'],
 	inviteeId: MiUser['id'],
 ): Promise<ChatRoomInvitationRow> {
-	if (inviterId === inviteeId) {
+	if (inviter.id === inviteeId) {
 		throw invalidParamError({ param: 'userId', reason: 'self invitation' });
 	}
 
-	const room = await fetchChatRoomByIdAndOwnerIdOrFailFromDatabase(deps.db, roomId, inviterId);
+	const room = await fetchChatRoomByIdAndOwnerIdOrFailFromDatabase(deps.db, roomId, inviter.id);
 	if ((await fetchUserByIdFromDatabase(deps.db, inviteeId)) == null) {
 		throw noSuchUserError('0f451b9e-fc21-491a-b2bf-46331103a945');
 	}
@@ -1065,7 +1004,12 @@ async function createChatRoomInvitation(
 		throw error;
 	});
 
-	void createChatRoomInvitationNotification(deps, inviteeId, invitation.id, inviterId);
+	trackPromise(
+		createNotifierNotification(deps, inviteeId, inviter, {
+			type: 'chatRoomInvitationReceived',
+			invitationId: created.id,
+		}),
+	);
 
 	return created;
 }
@@ -1885,7 +1829,7 @@ export async function handleApiChatRoomsInvitationsCreate(
 		throw noSuchRoomError('916f9507-49ba-4e90-b57f-1fd4deaa47a5');
 	}
 
-	const invitation = await createChatRoomInvitation(deps, me.id, room.id, params.userId);
+	const invitation = await createChatRoomInvitation(deps, me, room.id, params.userId);
 	return await packChatRoomInvitation(deps, invitation, me);
 }
 
