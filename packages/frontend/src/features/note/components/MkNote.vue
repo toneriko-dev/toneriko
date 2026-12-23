@@ -476,7 +476,7 @@ provide(DI.mfmEmojiReactCallback, (reaction) => {
 			userId: $i!.id,
 			reaction,
 		});
-	});
+	}, (err) => os.alertApiError(err, { endpoint: 'notes/reactions/create' }));
 });
 
 if (!props.mock) {
@@ -615,7 +615,7 @@ async function react() {
 				userId: $i!.id,
 				reaction: '❤️',
 			});
-		});
+		}, (err) => os.alertApiError(err, { endpoint: 'notes/reactions/create' }));
 		const el = reactButton.value;
 		if (el && prefer.animation) {
 			const rect = el.getBoundingClientRect();
@@ -664,7 +664,7 @@ async function react() {
 						userId: $i!.id,
 						reaction,
 					});
-				});
+				}, (err) => os.alertApiError(err, { endpoint: 'notes/reactions/create' }));
 
 			},
 			() => {
@@ -692,7 +692,7 @@ function undoReact(): void {
 			userId: $i!.id,
 			reaction: oldReaction,
 		});
-	});
+	}, (err) => os.alertApiError(err, { endpoint: 'notes/reactions/delete' }));
 }
 
 function toggleReact() {
@@ -813,7 +813,7 @@ async function showRenoteMenu() {
 					noteId: note.id,
 				}).then(() => {
 					globalEvents.emit('noteDeleted', note.id);
-				});
+				}, (err) => os.alertApiError(err, { endpoint: 'notes/delete' }));
 			},
 		};
 	}

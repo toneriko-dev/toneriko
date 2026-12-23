@@ -190,9 +190,12 @@ export function getNoteMenu(props: {
 
 			misskeyApi('notes/delete', {
 				noteId: appearNote.id,
-			}).then(() => {
-				globalEvents.emit('noteDeleted', appearNote.id);
-			});
+			}).then(
+				() => {
+					globalEvents.emit('noteDeleted', appearNote.id);
+				},
+				(err) => os.alertApiError(err, { endpoint: 'notes/delete' }),
+			);
 		});
 	}
 
@@ -208,18 +211,22 @@ export function getNoteMenu(props: {
 				return;
 			}
 
-			misskeyApi('notes/delete', {
-				noteId: appearNote.id,
-			}).then(() => {
-				globalEvents.emit('noteDeleted', appearNote.id);
-			});
-
-			post({
-				initialNote: appearNote,
-				...(appearNote.renote === undefined ? {} : { renote: appearNote.renote }),
-				...(appearNote.reply === undefined ? {} : { reply: appearNote.reply }),
-				...(appearNote.channel === undefined ? {} : { channel: appearNote.channel }),
-			});
+			// 削除できていないのに投稿し直すと同じ内容の投稿が 2 つになるため、削除の成功を確かめてから編集を開く。
+			os.promiseDialog(
+				misskeyApi('notes/delete', {
+					noteId: appearNote.id,
+				}),
+				() => {
+					globalEvents.emit('noteDeleted', appearNote.id);
+					post({
+						initialNote: appearNote,
+						...(appearNote.renote === undefined ? {} : { renote: appearNote.renote }),
+						...(appearNote.reply === undefined ? {} : { reply: appearNote.reply }),
+						...(appearNote.channel === undefined ? {} : { channel: appearNote.channel }),
+					});
+				},
+				(err) => os.alertApiError(err, { endpoint: 'notes/delete' }),
+			);
 		});
 	}
 
