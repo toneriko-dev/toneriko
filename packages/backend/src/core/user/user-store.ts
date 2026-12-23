@@ -322,6 +322,17 @@ export async function fetchUserByIdOrFailFromDatabase(db: MiDrizzleDatabase, id:
 	return user;
 }
 
+/** transaction の終わりまで、同じ利用者の他の更新を待たせる。 */
+export async function lockUserByIdInDatabase(tx: MiDrizzleDatabase, id: MiUser['id']): Promise<MiUser> {
+	const [row] = await tx.select().from(userTable).where(eq(userTable.id, id)).for('no key update');
+
+	if (row == null) {
+		throw new EntityNotFoundError('MiUser', { id });
+	}
+
+	return deserializeUser(row);
+}
+
 export async function fetchUserByUriFromDatabase(
 	db: MiDrizzleDatabase,
 	uri: NonNullable<MiUser['uri']>,
