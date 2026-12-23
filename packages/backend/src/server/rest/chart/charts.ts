@@ -32,6 +32,8 @@ function createApiChart<S extends ChartSchema>(
 	return createChart({
 		db: deps.db,
 		lock: (key) => acquireChartInsertLock(deps.redis, key),
+		// 読み取り専用で差分を積まないため、保存は行われない。
+		limitSave: (save) => save(),
 		logger: deps.logger as Logger,
 		name: definition.name,
 		schema: definition.schema,

@@ -338,9 +338,19 @@ export function schemaToEntity(
 	};
 }
 
+export type ChartSaveLimiter = (save: () => Promise<void>) => Promise<void>;
+
+/**
+ * 失敗までにこの時間が掛かったグループがあれば、DB か Valkey が応答していないとみなす。
+ * 接続 (5 秒) とコマンド (10 秒) の時間切れの既定値より短く、SQL のエラーがすぐ返る場合より長くする。
+ */
+const UNRESPONSIVE_SAVE_MS = 3000;
+
 export type ChartOptions<T extends ChartSchema> = {
 	db: MiDrizzleDatabase;
 	lock: (key: string) => Promise<() => void>;
+	/** グループごとの保存を、空きができるまで待たせて実行する。全チャートで共有し、保存が使う DB 接続の数を抑える。 */
+	limitSave: ChartSaveLimiter;
 	logger: Logger;
 	name: string;
 	schema: T;
@@ -363,6 +373,7 @@ export type Chart<T extends ChartSchema> = Omit<ChartCore<T>, 'commit'>;
 export function createChart<T extends ChartSchema>({
 	db: chartDb,
 	lock,
+	limitSave,
 	logger,
 	name: chartName,
 	schema: chartSchema,
@@ -720,13 +731,21 @@ export function createChart<T extends ChartSchema>({
 
 		// 保存できたグループの差分だけを最後に 1 度で buffer から除く。保存中に積まれた差分は残る。
 		const savedEntries = new Set<(typeof buffer)[number]>();
-		const results = await Promise.allSettled(
-			groups.map((group) =>
-				Promise.all([claimCurrentLog(group, 'hour'), claimCurrentLog(group, 'day')]).then(([logHour, logDay]) =>
-					update(logHour, logDay),
-				),
-			),
-		);
+		let unresponsive = false;
+		const saveGroup = async (group: string | null): Promise<void> => {
+			// 応答しない相手を残りのグループで待ち続けると、グループ数に比例して保存が終わらなくなる。
+			// 始めていないグループの差分は buffer に残り、次の保存で書く。
+			if (unresponsive) return;
+			const startedAt = performance.now();
+			try {
+				const [logHour, logDay] = await Promise.all([claimCurrentLog(group, 'hour'), claimCurrentLog(group, 'day')]);
+				await update(logHour, logDay);
+			} catch (error) {
+				if (performance.now() - startedAt >= UNRESPONSIVE_SAVE_MS) unresponsive = true;
+				throw error;
+			}
+		};
+		const results = await Promise.allSettled(groups.map((group) => limitSave(() => saveGroup(group))));
 		pendingBuffer = pendingBuffer.filter((q) => !savedEntries.has(q));
 		const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
 		if (failure != null) throw failure.reason;
