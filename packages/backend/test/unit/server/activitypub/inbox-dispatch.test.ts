@@ -4,6 +4,9 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { eq } from 'drizzle-orm';
+import { queueOutbox } from '@/db/schema/queue-outbox.js';
+import type { DeliverJobData } from '@/core/queue/types.js';
 import { loadConfig } from '@/config.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
@@ -275,22 +278,21 @@ describe('hono-ap-inbox performOneActivity', () => {
 			actor: actor.uri!,
 			object: localUserUri(deps, followee),
 		};
-		const deliver = vi.spyOn(deps.deliverQueue, 'add').mockResolvedValue({} as never);
-		try {
-			await performOneActivity(deps, asRemote(actor), activity, new Set());
-			expect(await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(deps.db, actor.id, followee.id)).toBeNull();
-			expect(await fetchFollowRequestFromDatabase(deps.db, actor.id, followee.id)).toBeNull();
-			expect(deliver).toHaveBeenCalledOnce();
-			const delivery = deliver.mock.calls[0]![1];
-			expect(delivery.to).toBe(actor.inbox);
-			expect(JSON.parse(delivery.content)).toMatchObject({
-				type: 'Reject',
-				actor: localUserUri(deps, followee),
-				object: { type: 'Follow', id: activity.id, actor: actor.uri, object: localUserUri(deps, followee) },
-			});
-		} finally {
-			deliver.mockRestore();
-		}
+		await performOneActivity(deps, asRemote(actor), activity, new Set());
+		expect(await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(deps.db, actor.id, followee.id)).toBeNull();
+		expect(await fetchFollowRequestFromDatabase(deps.db, actor.id, followee.id)).toBeNull();
+		const rows = await deps.db
+			.select()
+			.from(queueOutbox)
+			.where(eq(queueOutbox.orderingKey, `follow:${actor.id}:${followee.id}`));
+		expect(rows).toHaveLength(1);
+		const delivery = (rows[0]!.data as { data: DeliverJobData }).data;
+		expect(delivery.to).toBe(actor.inbox);
+		expect(JSON.parse(delivery.content)).toMatchObject({
+			type: 'Reject',
+			actor: localUserUri(deps, followee),
+			object: { type: 'Follow', id: activity.id, actor: actor.uri, object: localUserUri(deps, followee) },
+		});
 	});
 
 	test('Follow: 鍵アカウントへのフォローはフォローリクエストを作る', async () => {

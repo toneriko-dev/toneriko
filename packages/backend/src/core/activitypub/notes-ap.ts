@@ -15,7 +15,7 @@ import {
 	runDbOutboxJobEagerly,
 } from '@/core/queue/queue-outbox-store.js';
 import { createJsonLd } from '@/core/activitypub/json-ld.js';
-import { createDeliverJob, enqueueDeliverJob } from '@/core/queue/deliver-queue.js';
+import { createDeliverJob } from '@/core/queue/deliver-queue.js';
 import type { IActivity } from '@/core/activitypub/type.js';
 import type { DeliverQueue } from '@/core/queue/queues.js';
 import { getDriveFilePublicUrl } from '@/core/drive/drive-file-public-url.js';
@@ -664,15 +664,6 @@ export function renderVote(
 			name: poll.choices[vote.choice],
 		},
 	};
-}
-
-export async function deliverSingleActivity(
-	deps: NoteApDependencies,
-	author: { id: MiUser['id'] },
-	activity: Record<string, unknown>,
-	inbox: string,
-): Promise<void> {
-	enqueueDeliverJob(deps.deliverQueue, deps.config as Config, author, activity as unknown as IActivity, inbox, false);
 }
 
 export async function deliverQuestionUpdate(deps: RelayDeliverDependencies, noteId: MiNote['id']): Promise<void> {

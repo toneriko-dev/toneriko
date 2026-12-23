@@ -52,6 +52,7 @@ export async function registerFollowAcceptanceDeliveryInDatabase(
 	db: MiDrizzleDatabase,
 	identity: FollowAcceptanceIdentity,
 	job: DeliverJobInput,
+	orderingKey: string,
 ): Promise<void> {
 	const id = followAcceptanceKey(identity.requestId, identity.followingId);
 	await db.transaction(async (transaction) => {
@@ -80,6 +81,6 @@ export async function registerFollowAcceptanceDeliveryInDatabase(
 			return;
 		}
 		// 受信済みの記録だけを保存して配送を失わないよう、outbox と同じ transaction で確定する。
-		await enqueueDeliverJobInOutbox(tx, job);
+		await enqueueDeliverJobInOutbox(tx, job, { orderingKey });
 	});
 }

@@ -255,10 +255,7 @@ describe('hono-queue-relationship', () => {
 		);
 		expect(result).toBe('rejected: blocked');
 
-		expect(direct.jobs.map((job) => ({ to: job.to, type: activityType(job.content) }))).toEqual([
-			{ to: follower.inbox, type: 'Reject' },
-		]);
-		expect(await outboxActivityTypesTo(follower.inbox!)).toEqual([]);
+		expect(await outboxActivityTypesTo(follower.inbox!)).toEqual(['Reject']);
 
 		const following = await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(deps.db, follower.id, followee.id);
 		expect(following).toBeNull();

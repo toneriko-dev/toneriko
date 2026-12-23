@@ -2823,6 +2823,8 @@ describe('Endpoints', () => {
 			expect(follow.object).toBe('https://www.w3.org/ns/activitystreams#Public');
 			assert.ok(follow['@context']);
 			await followJob.remove();
+			// この環境では queue worker が動かない。解除は登録の配送が終わるのを待つので、完了した状態にする。
+			await deleteQueueOutboxesByIds(db, [followJob.id!.slice('outbox-'.length)]);
 
 			const invalidUrl = await api('admin/relays/add', { inbox: 'http://relay-invalid.example/inbox' }, alice);
 			expect(invalidUrl.status).toBe(400);

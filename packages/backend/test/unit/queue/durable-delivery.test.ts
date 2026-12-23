@@ -33,19 +33,39 @@ import {
 } from '@/core/user/user-store.js';
 import { createNoteInDatabase, fetchNoteByIdFromDatabase } from '@/core/note/note-store.js';
 import { following } from '@/db/schema/following.js';
+import { createPollInDatabase, fetchPollByNoteIdOrFailFromDatabase } from '@/core/note/poll-store.js';
+import { listPollVotesByNoteAndUserFromDatabase } from '@/core/note/poll-vote-store.js';
+import { addRelayWithSideEffects, removeRelayWithSideEffects } from '@/core/relay/relay-logic.js';
+import type { RelaySideEffectDependencies } from '@/core/relay/relay-logic.js';
+import {
+	createRelayInDatabase,
+	deleteRelayFromDatabase,
+	fetchRelayByInboxFromDatabase,
+	listRelaysFromDatabase,
+} from '@/core/relay/relay-store.js';
+import { fetchOrCreateSystemAccountInDatabase } from '@/core/system-account/system-account-logic.js';
+import { createFollowRequestInDatabase, followRequestExistsInDatabase } from '@/core/user/follow-request-store.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import { relay } from '@/db/schema/relay.js';
 import { userKeypair } from '@/db/schema/user-keypair.js';
 import { genRsaKeyPair } from '@/misc/gen-key-pair.js';
 import { genId } from '@/misc/id/gen-id.js';
-import type { MiLocalUser, MiUser } from '@/models/User.js';
+import type { MiLocalUser, MiRemoteUser, MiUser } from '@/models/User.js';
+import { followWithSideEffects } from '@/queue/handlers/relationship.js';
 import { createQueueWorkers } from '@/queue/worker.js';
 import type { QueueShellDependencies, QueueWorkers } from '@/queue/worker.js';
-import { handleApiBlockingDelete } from '@/server/rest/account/account-blocking.js';
+import { blockUser, handleApiBlockingCreate, handleApiBlockingDelete } from '@/server/rest/account/account-blocking.js';
 import { endpointMetas as notesContracts } from '@/server/rest/contracts/notes.js';
 import { contractErrors } from '@/server/rest/endpoint-definition.js';
 import { handleApiNotesDelete } from '@/server/rest/note/notes-delete.js';
-import { handleApiFollowingDelete } from '@/server/rest/user/following.js';
+import { handleApiNotesPollsVote } from '@/server/rest/note/notes-polls-vote.js';
+import {
+	handleApiFollowingCreate,
+	handleApiFollowingDelete,
+	handleApiFollowingRequestsAccept,
+	handleApiFollowingRequestsCancel,
+	handleApiFollowingRequestsReject,
+} from '@/server/rest/user/following.js';
 
 type Received = { path: string; activity: { id: string; type: string; object: unknown } };
 
@@ -117,6 +137,8 @@ describe('durable delivery', () => {
 		await workers?.stop();
 		workers = undefined;
 		await runtime.db.delete(queueOutbox);
+		// 残ったリレーには、後のテストの投稿の削除も届く。
+		for (const { id } of await listRelaysFromDatabase(runtime.db)) await deleteRelayFromDatabase(runtime.db, id);
 		await runtime.deliverQueue.obliterate({ force: true });
 	});
 
@@ -186,7 +208,23 @@ describe('durable delivery', () => {
 		run: (deps: QueueShellDependencies) => Promise<unknown>;
 		/** DB に操作の結果が残っているか。 */
 		applied: () => Promise<boolean>;
+		/** もう一度実行すると、相手へ送り直す操作。 */
+		repeatable?: boolean;
 	};
+
+	async function createRequest(follower: MiUser, followee: MiUser): Promise<string | null> {
+		const requestId = follower.host == null ? null : `${follower.uri}/follows/${genId()}`;
+		await createFollowRequestInDatabase(runtime.db, {
+			id: genId(),
+			followerId: follower.id,
+			followeeId: followee.id,
+			requestId,
+		});
+		return requestId;
+	}
+
+	const requestExists = async (follower: MiUser, followee: MiUser) =>
+		await followRequestExistsInDatabase(runtime.db, follower.id, followee.id);
 
 	const operations: Record<string, (local: MiLocalUser, remote: MiUser) => Promise<Operation>> = {
 		投稿の削除: async (local, remote) => {
@@ -226,7 +264,96 @@ describe('durable delivery', () => {
 				applied: async () => !(await blockingExistsInDatabase(runtime.db, local.id, remote.id)),
 			};
 		},
+		フォロー: async (local, remote) => ({
+			type: 'Follow',
+			run: (deps) => handleApiFollowingCreate(deps, local, { userId: remote.id }),
+			applied: async () => await requestExists(local, remote),
+			repeatable: true,
+		}),
+		フォロー申請の取り消し: async (local, remote) => {
+			await createRequest(local, remote);
+			return {
+				type: 'Undo',
+				run: (deps) => handleApiFollowingRequestsCancel(deps, local, { userId: remote.id }),
+				applied: async () => !(await requestExists(local, remote)),
+			};
+		},
+		フォロー申請の拒否: async (local, remote) => {
+			await createRequest(remote, local);
+			return {
+				type: 'Reject',
+				run: (deps) => handleApiFollowingRequestsReject(deps, local, { userId: remote.id }),
+				applied: async () => !(await requestExists(remote, local)),
+			};
+		},
+		フォロー申請の承認: async (local, remote) => {
+			await createRequest(remote, local);
+			return {
+				type: 'Accept',
+				run: (deps) => handleApiFollowingRequestsAccept(deps, local, { userId: remote.id }),
+				applied: async () => await followingExistsInDatabase(runtime.db, remote.id, local.id),
+			};
+		},
+		ブロック: async (local, remote) => ({
+			type: 'Block',
+			run: (deps) => handleApiBlockingCreate(deps, local, { userId: remote.id }),
+			applied: async () => await blockingExistsInDatabase(runtime.db, local.id, remote.id),
+		}),
+		リモートの投稿への投票: async (local, remote) => {
+			const noteId = genId();
+			await createNoteInDatabase(runtime.db, {
+				id: noteId,
+				userId: remote.id,
+				userHost: remote.host,
+				uri: `${remote.uri}/notes/${noteId}`,
+				hasPoll: true,
+				visibility: 'public',
+			});
+			await createPollInDatabase(runtime.db, {
+				noteId,
+				choices: ['a', 'b'],
+				votes: [0, 0],
+				multiple: false,
+				noteVisibility: 'public',
+				userId: remote.id,
+				userHost: remote.host,
+			});
+			return {
+				type: 'Create',
+				run: (deps) =>
+					handleApiNotesPollsVote(
+						deps,
+						local,
+						{ noteId, choice: 1 },
+						contractErrors(notesContracts['notes/polls/vote']),
+					),
+				applied: async () =>
+					(await listPollVotesByNoteAndUserFromDatabase(runtime.db, noteId, local.id)).length === 1 &&
+					(await fetchPollByNoteIdOrFailFromDatabase(runtime.db, noteId)).votes[1] === 1,
+			};
+		},
+		リレーの登録: async (_local, remote) => ({
+			type: 'Follow',
+			run: (deps) => addRelayWithSideEffects(relayDeps(deps), remote.inbox!),
+			applied: async () => (await fetchRelayByInboxFromDatabase(runtime.db, remote.inbox!)) != null,
+		}),
+		リレーの解除: async (_local, remote) => {
+			await createRelayInDatabase(runtime.db, { id: genId(), inbox: remote.inbox!, status: 'accepted' });
+			return {
+				type: 'Undo',
+				run: (deps) => removeRelayWithSideEffects(relayDeps(deps), remote.inbox!),
+				applied: async () => (await fetchRelayByInboxFromDatabase(runtime.db, remote.inbox!)) == null,
+			};
+		},
 	};
+
+	function relayDeps(deps: QueueShellDependencies): RelaySideEffectDependencies {
+		return {
+			...deps,
+			genId,
+			fetchRelayActor: async () => await fetchOrCreateSystemAccountInDatabase({ ...deps, genId }, 'relay'),
+		};
+	}
 
 	describe.each(Object.keys(operations))('%s', (name) => {
 		async function prepare() {
@@ -263,6 +390,7 @@ describe('durable delivery', () => {
 
 		test('同時に 5 回送っても、相手へ届くのは 1 回だけ', async () => {
 			const { remote, operation } = await prepare();
+			if (operation.repeatable) return;
 			await startWorkers();
 			const results = await Promise.allSettled(Array.from({ length: 5 }, () => operation.run(deps)));
 			expect(results.some((result) => result.status === 'fulfilled')).toBe(true);
@@ -425,6 +553,104 @@ describe('durable delivery', () => {
 			expect(received.filter(({ activity }) => activity.id === id)).toHaveLength(1);
 			expect(await runtime.db.select().from(queueOutbox)).toMatchObject([{ state: 'deadLetter' }]);
 		});
+	});
+
+	/** 送信待ちの activity を、登録した順に返す。 */
+	async function pendingActivities(): Promise<{ id: string; type: string; object: { id?: string } }[]> {
+		const rows = await runtime.db.select().from(queueOutbox).orderBy(queueOutbox.orderingSequence);
+		return rows.map((row) => JSON.parse((row.data as { data: { content: string } }).data.content));
+	}
+
+	/** 届いた順に、activity の ID と、それが指す activity の ID。 */
+	const receivedReferences = () =>
+		received.map(({ activity }) => [activity.type, activity.id, (activity.object as { id?: string }).id]);
+
+	describe.each([
+		{ name: 'フォローと取り消し', does: 'フォロー', undoes: 'フォロー申請の取り消し' },
+		{ name: 'ブロックと解除', does: 'ブロック', undoes: 'ブロック解除' },
+		{ name: 'リレーの登録と解除', does: 'リレーの登録', undoes: 'リレーの解除' },
+	])('$name', ({ does, undoes }) => {
+		const run: Record<string, (deps: QueueShellDependencies, local: MiLocalUser, remote: MiUser) => Promise<unknown>> =
+			{
+				フォロー: (deps, local, { id }) => handleApiFollowingCreate(deps, local, { userId: id }),
+				フォロー申請の取り消し: (deps, local, { id }) => handleApiFollowingRequestsCancel(deps, local, { userId: id }),
+				ブロック: (deps, local, { id }) => handleApiBlockingCreate(deps, local, { userId: id }),
+				ブロック解除: (deps, local, { id }) => handleApiBlockingDelete(deps, local, { userId: id }),
+				リレーの登録: (deps, _local, { inbox }) => addRelayWithSideEffects(relayDeps(deps), inbox!),
+				リレーの解除: (deps, _local, { inbox }) => removeRelayWithSideEffects(relayDeps(deps), inbox!),
+			};
+
+		test('送る前に取り消した操作は送らず、取り消しとその後の操作を順に送る', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			for (const step of [does, undoes, does]) await run[step]!({ ...deps, ...outage }, local, remote);
+			const [first, undo, second] = await pendingActivities();
+			expect(undo!.object.id).toBe(first!.id);
+			expect(second!.id).not.toBe(first!.id);
+			await startWorkers();
+			await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
+			expect(received.map(({ activity }) => activity.id)).toEqual([undo!.id, second!.id]);
+		});
+
+		test('届いた操作の取り消しは、その後にやり直して取り消しても、元の操作を指して届く', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await run[does]!({ ...deps, ...outage }, local, remote);
+			await startWorkers();
+			await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
+			await workers!.stop();
+			for (const step of [undoes, does, undoes]) await run[step]!({ ...deps, ...outage }, local, remote);
+			const [undoFirst, second, undoSecond] = await pendingActivities();
+			await startWorkers();
+			await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
+			const firstId = received[0]!.activity.id;
+			expect(receivedReferences().slice(1)).toEqual([
+				['Undo', undoFirst!.id, firstId],
+				['Undo', undoSecond!.id, second!.id],
+			]);
+			expect(undoFirst!.id).not.toBe(undoSecond!.id);
+		});
+	});
+
+	test('同じ相手からの別のフォロー要求には、それぞれに返事が届く', async () => {
+		const local = await createLocalUser();
+		const remote = await createRemoteUser();
+		const requestIds = [1, 2].map((n) => `${remote.uri}/follows/${n}`);
+		for (const requestId of requestIds) {
+			await followWithSideEffects({ ...deps, ...outage }, remote as MiRemoteUser, local, { requestId });
+		}
+		await startWorkers();
+		await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
+		expect(receivedReferences().map(([type, , target]) => [type, target])).toEqual(
+			requestIds.map((requestId) => ['Accept', requestId]),
+		);
+	});
+
+	test('拒否が届く前に新しい申請を承認すると、拒否と承認が、それぞれの申請を指して順に届く', async () => {
+		const local = await createLocalUser();
+		const remote = await createRemoteUser();
+		const rejected = await createRequest(remote, local);
+		await handleApiFollowingRequestsReject({ ...deps, ...outage }, local, { userId: remote.id });
+		const accepted = await createRequest(remote, local);
+		await handleApiFollowingRequestsAccept({ ...deps, ...outage }, local, { userId: remote.id });
+		await startWorkers();
+		await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
+		expect(receivedReferences().map(([type, , target]) => [type, target])).toEqual([
+			['Reject', rejected],
+			['Accept', accepted],
+		]);
+	});
+
+	test('ブロックが失敗したら、フォローも申請も解除されず、何も届かない', async () => {
+		const local = await createLocalUser();
+		const remote = await createRemoteUser();
+		await operations['フォロー解除']!(local, remote);
+		await createRequest(remote, local);
+		await createBlockingInDatabase(runtime.db, { id: genId(), blockerId: local.id, blockeeId: remote.id });
+		await expect(blockUser(deps, local, remote)).rejects.toThrow();
+		expect(await followingExistsInDatabase(runtime.db, local.id, remote.id)).toBe(true);
+		expect(await requestExists(remote, local)).toBe(true);
+		expect(await pendingTypes()).toEqual([]);
 	});
 
 	describe('同じ orderingKey の配送', () => {

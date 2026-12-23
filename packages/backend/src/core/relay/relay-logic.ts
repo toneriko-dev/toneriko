@@ -3,33 +3,32 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { toPuny } from '@/misc/to-puny.js';
 import type { Config } from '@/config.js';
 import { CONTEXT } from '@/core/activitypub/misc/contexts.js';
-import type { IActivity, IFollow, IObject, IUndo } from '@/core/activitypub/type.js';
+import type { IFollow, IObject, IUndo } from '@/core/activitypub/type.js';
+import { createDeliverJob } from '@/core/queue/deliver-queue.js';
+import { commitWithDeliveries } from '@/core/queue/queue-outbox-store.js';
+import type { DeliverQueue } from '@/core/queue/queues.js';
 import {
 	createRelayInDatabase,
 	deleteRelayFromDatabase,
 	fetchRelayByInboxFromDatabase,
+	invalidateRelayCache,
 } from '@/core/relay/relay-store.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { MiRelay } from '@/models/Relay.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
 
-type RelayActivityConfig = Pick<Config, 'runtime' | 'instance'>;
+type RelayActivityConfig = Pick<Config, 'runtime' | 'instance' | 'queues'>;
 
 export type RelaySideEffectDependencies = {
 	config: RelayActivityConfig;
 	db: MiDrizzleDatabase;
 	genId: () => MiRelay['id'];
 	fetchRelayActor: () => Promise<MiLocalUser>;
-	enqueueDeliver: (
-		user: { id: MiUser['id'] },
-		content: IActivity | null,
-		to: string | null,
-		isSharedInbox: boolean,
-	) => unknown;
+	deliverQueue: DeliverQueue;
 };
 
 function genLocalUserUri(config: Pick<Config, 'instance'>, userId: MiUser['id']): string {
@@ -76,33 +75,38 @@ function addContext<T extends IObject>(config: Pick<Config, 'instance'>, x: T): 
 	return { '@context': CONTEXT, ...(x as T & { id: string }) };
 }
 
+/** 登録と解除は、同じリレーへ行った順に届ける。inbox の長さは列の上限を超えるので hash にする。 */
+function relayOrderingKey(inbox: string): string {
+	return `relay:${createHash('sha256').update(inbox).digest('hex')}`;
+}
+
 export async function addRelayWithSideEffects(deps: RelaySideEffectDependencies, inbox: string): Promise<MiRelay> {
-	const relay = await createRelayInDatabase(deps.db, {
-		id: deps.genId(),
-		inbox,
-		status: 'requesting',
-	});
-
 	const relayActor = await deps.fetchRelayActor();
-	const follow = renderFollowRelay(deps.config, relay, relayActor);
-	const activity = addContext(deps.config, follow);
-	deps.enqueueDeliver(relayActor, activity, relay.inbox, false);
-
-	return relay;
+	return await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
+		const relay = await createRelayInDatabase(db, {
+			id: deps.genId(),
+			inbox,
+			status: 'requesting',
+		});
+		const activity = addContext(deps.config, renderFollowRelay(deps.config, relay, relayActor));
+		await enqueueDelivery(createDeliverJob(deps.config, relayActor, activity, relay.inbox, false), {
+			orderingKey: relayOrderingKey(inbox),
+		});
+		return relay;
+	});
 }
 
 export async function removeRelayWithSideEffects(deps: RelaySideEffectDependencies, inbox: string): Promise<void> {
-	const relay = await fetchRelayByInboxFromDatabase(deps.db, inbox);
-
-	if (relay == null) {
-		throw new Error('relay not found');
-	}
-
 	const relayActor = await deps.fetchRelayActor();
-	const follow = renderFollowRelay(deps.config, relay, relayActor);
-	const undo = renderUndo(deps.config, follow, relayActor);
-	const activity = addContext(deps.config, undo);
-	deps.enqueueDeliver(relayActor, activity, relay.inbox, false);
-
-	await deleteRelayFromDatabase(deps.db, relay.id);
+	await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
+		const relay = await fetchRelayByInboxFromDatabase(db, inbox);
+		if (relay == null || !(await deleteRelayFromDatabase(db, relay.id))) {
+			throw new Error('relay not found');
+		}
+		const undo = renderUndo(deps.config, renderFollowRelay(deps.config, relay, relayActor), relayActor);
+		await enqueueDelivery(createDeliverJob(deps.config, relayActor, addContext(deps.config, undo), inbox, false), {
+			orderingKey: relayOrderingKey(inbox),
+		});
+	});
+	invalidateRelayCache();
 }
