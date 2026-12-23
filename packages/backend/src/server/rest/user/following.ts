@@ -391,7 +391,10 @@ async function assertFollowConditionsUnchanged(
 	/** 申請にせず承認すると判定した根拠。申請として保存するなら渡さない。 */
 	approval?: { followeeProfile: MiUserProfile; byFollowBack: boolean },
 ): Promise<void> {
-	const current = await fetchUserByIdFromDatabase(db, followee.id);
+	const [currentFollower, current] = [
+		await fetchUserByIdFromDatabase(db, follower.id),
+		await fetchUserByIdFromDatabase(db, followee.id),
+	];
 	if (
 		current == null ||
 		current.isSuspended !== followee.isSuspended ||
@@ -403,6 +406,7 @@ async function assertFollowConditionsUnchanged(
 	if (approval == null) return;
 	const profile = await fetchUserProfileByUserIdOrFailFromDatabase(db, followee.id);
 	if (
+		currentFollower?.isBot !== follower.isBot ||
 		current.isLocked !== followee.isLocked ||
 		profile.carefulBot !== approval.followeeProfile.carefulBot ||
 		profile.autoAcceptFollowed !== approval.followeeProfile.autoAcceptFollowed ||

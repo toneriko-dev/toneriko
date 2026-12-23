@@ -981,34 +981,6 @@ describe('durable delivery', () => {
 	});
 
 	describe('フォローは、保存する時点の相手の状態に従う', () => {
-		/** 2 人の行をロックした transaction が確定した後の状態で、フォローを保存させる。 */
-		async function followAfter<T>(
-			change: (db: RuntimeDependencies['db']) => Promise<unknown>,
-			[a, b]: [MiUser, MiUser],
-			follow: () => Promise<T>,
-		): Promise<PromiseSettledResult<T>> {
-			const locked = Promise.withResolvers<void>();
-			const ready = Promise.withResolvers<void>();
-			const changing = runtime.db.transaction(async (transaction) => {
-				const tx = transaction as RuntimeDependencies['db'];
-				await lockFollowingUserPairInDatabase(tx, a.id, b.id);
-				locked.resolve();
-				await ready.promise;
-				await change(tx);
-			});
-			await locked.promise;
-			const following = Promise.allSettled([follow()]);
-			await vi.waitFor(async () => {
-				const waiting = await runtime.db.execute(
-					sql`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
-				);
-				expect(waiting).toHaveLength(1);
-			});
-			ready.resolve();
-			await changing;
-			return (await following)[0];
-		}
-
 		const relations = async (follower: MiUser, followee: MiUser) => ({
 			following: await followingExistsInDatabase(runtime.db, follower.id, followee.id),
 			request: await requestExists(follower, followee),
@@ -1024,7 +996,7 @@ describe('durable delivery', () => {
 		])('フォローは成立しない: $name', async ({ blocks, code }) => {
 			const [me, target] = [await createLocalUser(), await createLocalUser()];
 			const change = blocks ? block(me, target) : block(target, me);
-			const result = await followAfter(change, [me, target], () =>
+			const result = await runWhileLocked(change, [me, target], () =>
 				handleApiFollowingCreate(deps, me, { userId: target.id }),
 			);
 			expect(result).toMatchObject({ status: 'rejected', reason: { code } });
@@ -1033,6 +1005,8 @@ describe('durable delivery', () => {
 
 		const suspend = (target: MiUser) => async (db: RuntimeDependencies['db']) =>
 			await db.update(user).set({ isSuspended: true }).where(eq(user.id, target.id));
+		const becomeBot = (follower: MiUser) => async (db: RuntimeDependencies['db']) =>
+			await db.update(user).set({ isBot: true }).where(eq(user.id, follower.id));
 		const lockAccount = (target: MiUser) => async (db: RuntimeDependencies['db']) =>
 			await db.update(user).set({ isLocked: true }).where(eq(user.id, target.id));
 
@@ -1065,9 +1039,17 @@ describe('durable delivery', () => {
 				expected: { ...none, request: true },
 				delivered: [],
 			},
+			{
+				name: 'bot のフォローを承認制にしている利用者には、bot なら申請になる',
+				change: (_local: MiUser, remote: MiUser) => becomeBot(remote),
+				value: 'ok: follow request created',
+				expected: { ...none, request: true },
+				delivered: [],
+			},
 		])('リモートからのフォローを、$name', async ({ change, value, expected, delivered }) => {
 			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
-			const result = await followAfter(change(local, remote), [local, remote], () =>
+			await runtime.db.update(userProfile).set({ carefulBot: true }).where(eq(userProfile.userId, local.id));
+			const result = await runWhileLocked(change(local, remote), [local, remote], () =>
 				followWithSideEffects(deps, remote as MiRemoteUser, local, { requestId: `${remote.uri}/follows/1` }),
 			);
 			expect(result).toEqual({ status: 'fulfilled', value });
@@ -1083,7 +1065,7 @@ describe('durable delivery', () => {
 			await runtime.db.update(userProfile).set({ autoAcceptFollowed: true }).where(eq(userProfile.userId, local.id));
 			await createFollowingInDatabase(runtime.db, { id: genId(), followerId: local.id, followeeId: remote.id });
 			const followee = (await fetchUserByIdOrFailFromDatabase(runtime.db, local.id)) as MiLocalUser;
-			const result = await followAfter(
+			const result = await runWhileLocked(
 				async (db) => await db.delete(following).where(eq(following.followerId, local.id)),
 				[local, remote],
 				() => followWithSideEffects(deps, remote as MiRemoteUser, followee, { requestId: `${remote.uri}/follows/1` }),
