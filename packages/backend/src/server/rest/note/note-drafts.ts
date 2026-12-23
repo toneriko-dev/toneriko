@@ -18,11 +18,17 @@ import {
 	deleteNoteDraftByIdFromDatabase,
 	fetchNoteDraftByIdAndUserIdFromDatabase,
 	listNoteDraftsByUserIdFromDatabase,
+	lockNoteDraftByIdInDatabase,
 	updateNoteDraftInDatabase,
 } from '@/core/note/note-draft-store.js';
 import { fetchNoteByIdFromDatabase, listNotesByIdsFromDatabase } from '@/core/note/note-store.js';
 import type { PostScheduledNoteQueue } from '@/core/queue/queues.js';
 import { queueRetentionOptions } from '@/core/queue/const.js';
+import { enqueueInlineDbJobInOutbox, runInlineDbOutboxJobs } from '@/core/queue/queue-outbox-store.js';
+import type { InlineDbOutboxJob } from '@/core/queue/queue-outbox-store.js';
+import type { DbScheduleNoteDraftJobData } from '@/core/queue/types.js';
+import type { Config } from '@/config.js';
+import type { MiDrizzleDatabase } from '@/drizzle.js';
 import { listUsersByIdsFromDatabase } from '@/core/user/user-store.js';
 import { isEntityNotFoundError } from '@/misc/db-errors.js';
 import { omitUndefined } from '@/misc/clone.js';
@@ -46,6 +52,12 @@ import { packUserLite, packUserLiteMany } from '../../../core/user/user-packing.
 import { parseApiParams } from '../validation.js';
 import type { Params } from '../validation.js';
 import { resolveDateIdPagination } from '@/misc/id-pagination.js';
+
+export type NoteDraftSchedulingDependencies = {
+	config: Pick<Config, 'queues'>;
+	db: MiDrizzleDatabase;
+	postScheduledNoteQueue: PostScheduledNoteQueue;
+};
 
 export type NoteDraftDependencies = NoteDependencies &
 	RolePolicyDependencies & {
@@ -240,25 +252,32 @@ async function validateNoteDraft(
 	}
 }
 
-function scheduledNoteJobId(draftId: string, scheduledAt: Date): string {
-	return `scheduled-${draftId}-${scheduledAt.getTime()}`;
+function scheduledNoteJobId(noteDraftId: string, scheduledAt: number): string {
+	return `scheduled-${noteDraftId}-${scheduledAt}`;
 }
 
-/** 日時の検証は保存前に済んでいる。保存中に予約日時を過ぎた下書きも、すぐ実行するジョブとして登録する。 */
-async function scheduleNoteDraft(
-	deps: NoteDraftDependencies,
-	draft: MiNoteDraft & { scheduledAt: Date },
-	jobId = scheduledNoteJobId(draft.id, draft.scheduledAt),
+/**
+ * 日時の検証は保存前に済んでいる。保存中に予約日時を過ぎた下書きも、すぐ実行するジョブとして登録する。
+ * 同じ日時の待機中のジョブは、実行時に保存済みの内容を読むので使い続ける。実行中・終了済みのジョブは更新前の内容を
+ * 読んで何もせずに終わることがあり、同じ ID では登録し直せないので、別の ID で足す。
+ * 投稿は下書きのロックと削除を伴うので、ジョブが重なっても 1 回だけになる。
+ */
+async function ensureScheduledNoteJob(
+	deps: NoteDraftSchedulingDependencies,
+	noteDraftId: string,
+	scheduledAt: number,
 ): Promise<void> {
+	const jobId = scheduledNoteJobId(noteDraftId, scheduledAt);
+	const state = await deps.postScheduledNoteQueue.getJobState(jobId);
+	if (state === 'delayed' || state === 'waiting' || state === 'prioritized') {
+		return;
+	}
 	await deps.postScheduledNoteQueue.add(
-		draft.id,
+		noteDraftId,
+		{ noteDraftId, scheduledAt },
 		{
-			noteDraftId: draft.id,
-			scheduledAt: draft.scheduledAt.getTime(),
-		},
-		{
-			jobId,
-			delay: Math.max(0, draft.scheduledAt.getTime() - Date.now()),
+			jobId: state === 'unknown' ? jobId : `${jobId}-${genId()}`,
+			delay: Math.max(0, scheduledAt - Date.now()),
 			attempts: 3,
 			backoff: {
 				type: 'exponential',
@@ -269,37 +288,67 @@ async function scheduleNoteDraft(
 	);
 }
 
-/**
- * 更新後の下書きを投稿するジョブが必ず残るようにする。保存の後に呼ぶ。
- * 同じ日時の待機中のジョブは、実行時に保存済みの内容を読むので使い続ける。実行中・終了済みのジョブは更新前の内容を
- * 読んで何もせずに終わることがあり、同じ ID では登録し直せないので、別の ID で足す。
- * 投稿は下書きのロックと削除を伴うので、ジョブが重なっても 1 回だけになる。
- */
-async function rescheduleNoteDraft(
-	deps: NoteDraftDependencies,
-	draft: MiNoteDraft & { scheduledAt: Date },
-): Promise<void> {
-	const jobId = scheduledNoteJobId(draft.id, draft.scheduledAt);
-	const state = await deps.postScheduledNoteQueue.getJobState(jobId);
-	if (state === 'delayed' || state === 'waiting' || state === 'prioritized') {
-		return;
-	}
-	await scheduleNoteDraft(deps, draft, state === 'unknown' ? jobId : `${jobId}-${genId()}`);
-}
-
 function isScheduledDraft(draft: MiNoteDraft): draft is MiNoteDraft & { scheduledAt: Date } {
 	return draft.isActuallyScheduled && draft.scheduledAt != null;
 }
 
-async function clearNoteDraftSchedule(deps: NoteDraftDependencies, draft: MiNoteDraft): Promise<void> {
-	if (draft.scheduledAt != null) {
-		const job = await deps.postScheduledNoteQueue.getJob(scheduledNoteJobId(draft.id, draft.scheduledAt));
-		if (job != null && !(await job.isActive())) {
-			await job.remove();
-		}
-	}
+/**
+ * 下書きを変える transaction で、投稿するジョブを合わせる予定も保存する。
+ * 変更の前にも後にも予約がなければ null を返す。
+ */
+async function enqueueNoteDraftScheduleSyncInOutbox(
+	db: MiDrizzleDatabase,
+	noteDraftId: MiNoteDraft['id'],
+	previous: MiNoteDraft | null,
+	current: MiNoteDraft | null,
+): Promise<NoteDraftScheduleSync | null> {
+	const wasScheduled = previous != null && isScheduledDraft(previous);
+	if (!wasScheduled && (current == null || !isScheduledDraft(current))) return null;
+	const data = { noteDraftId, previousScheduledAt: wasScheduled ? previous.scheduledAt.getTime() : null };
+	const job = await enqueueInlineDbJobInOutbox(db, 'scheduleNoteDraft', data, {
+		attempts: 12,
+		backoff: { type: 'exponential', delay: 1000 },
+		removeOnComplete: true,
+		removeOnFail: false,
+	});
+	return { job, data };
+}
 
-	// 古い revision は worker が拒否するため、リクエスト処理でキュー全体を走査しない。
+type NoteDraftScheduleSync = { job: InlineDbOutboxJob; data: DbScheduleNoteDraftJobData };
+
+/** 予定を保存した transaction の確定後に呼ぶ。失敗しても下書きの変更は確定済みなので、queue worker がやり直す。 */
+async function runNoteDraftScheduleSync(
+	deps: NoteDraftDependencies,
+	sync: NoteDraftScheduleSync | null,
+): Promise<void> {
+	if (sync == null) return;
+	try {
+		await runInlineDbOutboxJobs(
+			deps.db,
+			[sync.job],
+			async (db) => await syncNoteDraftSchedule({ ...deps, db }, sync.data),
+		);
+	} catch (error) {
+		console.error(`Failed to schedule note draft ${sync.data.noteDraftId}`, error);
+	}
+}
+
+/**
+ * 投稿するジョブを、保存されている予約日時に合わせる。transaction の中で呼ぶ。
+ * 下書きをロックして今の日時を読むので、変更が重なってどの順で実行されても、最後に保存した日時のジョブが残る。
+ */
+export async function syncNoteDraftSchedule(
+	deps: NoteDraftSchedulingDependencies,
+	{ noteDraftId, previousScheduledAt }: DbScheduleNoteDraftJobData,
+): Promise<void> {
+	const draft = await lockNoteDraftByIdInDatabase(deps.db, noteDraftId);
+	const scheduledAt = draft != null && isScheduledDraft(draft) ? draft.scheduledAt.getTime() : null;
+	// 古いジョブの削除に失敗しても予約が残るよう、新しいジョブの登録を先に済ませる。
+	if (scheduledAt != null) await ensureScheduledNoteJob(deps, noteDraftId, scheduledAt);
+	if (previousScheduledAt == null || previousScheduledAt === scheduledAt) return;
+	const job = await deps.postScheduledNoteQueue.getJob(scheduledNoteJobId(noteDraftId, previousScheduledAt));
+	// 実行中のジョブは、下書きの日時が違うので何もせずに終わる。
+	if (job != null && !(await job.isActive())) await job.remove();
 }
 
 async function packNoteDraft(
@@ -502,7 +551,7 @@ export async function handleApiNotesDraftsCreate(
 		},
 	);
 
-	const draft = await createNoteDraftInDatabase(deps.db, {
+	const values = {
 		id: genId(),
 		userId: me.id,
 		fileIds: params.fileIds ?? [],
@@ -523,11 +572,13 @@ export async function handleApiNotesDraftsCreate(
 		channelId: params.channelId ?? null,
 		scheduledAt,
 		isActuallyScheduled: params.isActuallyScheduled,
+	};
+	const { draft, sync } = await deps.db.transaction(async (transaction) => {
+		const db = transaction as MiDrizzleDatabase;
+		const draft = await createNoteDraftInDatabase(db, values);
+		return { draft, sync: await enqueueNoteDraftScheduleSyncInOutbox(db, draft.id, null, draft) };
 	});
-
-	if (isScheduledDraft(draft)) {
-		await scheduleNoteDraft(deps, draft);
-	}
+	await runNoteDraftScheduleSync(deps, sync);
 
 	return { createdDraft: await packNoteDraft(deps, draft, me) };
 }
@@ -595,7 +646,7 @@ export async function handleApiNotesDraftsUpdate(
 		},
 	);
 
-	const updatedDraft = await updateNoteDraftInDatabase(deps.db, params.draftId, {
+	const values = {
 		fileIds: params.fileIds,
 		pollChoices: params.poll?.choices,
 		pollMultiple: params.poll?.multiple,
@@ -613,15 +664,17 @@ export async function handleApiNotesDraftsUpdate(
 		channelId: params.channelId,
 		scheduledAt,
 		isActuallyScheduled,
+	};
+	const { updatedDraft, sync } = await deps.db.transaction(async (transaction) => {
+		const db = transaction as MiDrizzleDatabase;
+		const previous = await lockNoteDraftByIdInDatabase(db, params.draftId);
+		const updatedDraft = await updateNoteDraftInDatabase(db, params.draftId, values);
+		return {
+			updatedDraft,
+			sync: await enqueueNoteDraftScheduleSyncInOutbox(db, params.draftId, previous, updatedDraft),
+		};
 	});
-
-	// 古いジョブの削除に失敗しても予約が残るよう、新しいジョブの登録を先に済ませる。
-	if (isScheduledDraft(updatedDraft)) {
-		await rescheduleNoteDraft(deps, updatedDraft);
-	}
-	if (!isScheduledDraft(updatedDraft) || existing.scheduledAt?.getTime() !== updatedDraft.scheduledAt.getTime()) {
-		await clearNoteDraftSchedule(deps, existing);
-	}
+	await runNoteDraftScheduleSync(deps, sync);
 
 	return { updatedDraft: await packNoteDraft(deps, updatedDraft, me) };
 }
@@ -637,8 +690,13 @@ export async function handleApiNotesDraftsDelete(
 		throw errors.noSuchNoteDraft();
 	}
 
-	await deleteNoteDraftByIdFromDatabase(deps.db, draft.id);
-	await clearNoteDraftSchedule(deps, draft);
+	const sync = await deps.db.transaction(async (transaction) => {
+		const db = transaction as MiDrizzleDatabase;
+		const previous = await lockNoteDraftByIdInDatabase(db, draft.id);
+		await deleteNoteDraftByIdFromDatabase(db, draft.id);
+		return await enqueueNoteDraftScheduleSyncInOutbox(db, draft.id, previous, null);
+	});
+	await runNoteDraftScheduleSync(deps, sync);
 }
 
 export async function handleApiNotesDraftsList(

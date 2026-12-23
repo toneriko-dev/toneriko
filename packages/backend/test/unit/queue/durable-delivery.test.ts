@@ -15,7 +15,12 @@ import type { Config } from '@/config.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
 import { createEventPublishers } from '@/core/events.js';
-import { createDbQueue, createDeliverQueue, createUserWebhookDeliverQueue } from '@/core/queue/queues.js';
+import {
+	createDbQueue,
+	createDeliverQueue,
+	createPostScheduledNoteQueue,
+	createUserWebhookDeliverQueue,
+} from '@/core/queue/queues.js';
 import { createDeliverJob } from '@/core/queue/deliver-queue.js';
 import { retryQueueOutboxDeadLetter } from '@/core/queue/queue-admin-logic.js';
 import { enqueueDeliverJobInOutbox, publishAfterCommit } from '@/core/queue/queue-outbox-store.js';
@@ -45,6 +50,13 @@ import {
 } from '@/core/relay/relay-store.js';
 import { fetchOrCreateSystemAccountInDatabase } from '@/core/system-account/system-account-logic.js';
 import { createFollowRequestInDatabase, followRequestExistsInDatabase } from '@/core/user/follow-request-store.js';
+import { countNoteDraftsByUserIdFromDatabase, fetchNoteDraftByIdFromDatabase } from '@/core/note/note-draft-store.js';
+import {
+	createAbuseUserReportInDatabase,
+	fetchAbuseUserReportByIdFromDatabase,
+} from '@/core/abuse/abuse-user-report-store.js';
+import * as systemAccountRuntime from '@/core/system-account/system-account-runtime.js';
+import { note } from '@/db/schema/note.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import { relay } from '@/db/schema/relay.js';
 import { userKeypair } from '@/db/schema/user-keypair.js';
@@ -57,6 +69,14 @@ import type { QueueShellDependencies, QueueWorkers } from '@/queue/worker.js';
 import { blockUser, handleApiBlockingCreate, handleApiBlockingDelete } from '@/server/rest/account/account-blocking.js';
 import { endpointMetas as notesContracts } from '@/server/rest/contracts/notes.js';
 import { contractErrors } from '@/server/rest/endpoint-definition.js';
+import { handleApiAdminForwardAbuseUserReport } from '@/server/rest/admin/admin-abuse-reports.js';
+import {
+	handleApiNotesDraftsCreate,
+	handleApiNotesDraftsUpdate,
+	notesDraftsCreateParamDef,
+	notesDraftsUpdateParamDef,
+} from '@/server/rest/note/note-drafts.js';
+import { parseApiParams } from '@/server/rest/validation.js';
 import { handleApiNotesDelete } from '@/server/rest/note/notes-delete.js';
 import { handleApiNotesPollsVote } from '@/server/rest/note/notes-polls-vote.js';
 import {
@@ -85,7 +105,10 @@ describe('durable delivery', () => {
 	let runtime: RuntimeDependencies;
 	let deps: QueueShellDependencies;
 	/** キュー用の Valkey との接続だけが切れた状態。登録は接続エラーで失敗する。 */
-	let outage: Pick<RuntimeDependencies, 'deliverQueue' | 'dbQueue' | 'userWebhookDeliverQueue'>;
+	let outage: Pick<
+		RuntimeDependencies,
+		'deliverQueue' | 'dbQueue' | 'userWebhookDeliverQueue' | 'postScheduledNoteQueue'
+	>;
 	let receiver: Server;
 	let receiverPort: number;
 	let workers: QueueWorkers | undefined;
@@ -109,6 +132,7 @@ describe('durable delivery', () => {
 			deliverQueue: createDeliverQueue(config),
 			dbQueue: createDbQueue(config),
 			userWebhookDeliverQueue: createUserWebhookDeliverQueue(config),
+			postScheduledNoteQueue: createPostScheduledNoteQueue(config),
 		};
 		for (const queue of Object.values(outage)) {
 			queue.on('error', () => {});
@@ -140,6 +164,7 @@ describe('durable delivery', () => {
 		// 残ったリレーには、後のテストの投稿の削除も届く。
 		for (const { id } of await listRelaysFromDatabase(runtime.db)) await deleteRelayFromDatabase(runtime.db, id);
 		await runtime.deliverQueue.obliterate({ force: true });
+		await runtime.postScheduledNoteQueue.obliterate({ force: true });
 	});
 
 	afterAll(async () => {
@@ -332,6 +357,14 @@ describe('durable delivery', () => {
 					(await fetchPollByNoteIdOrFailFromDatabase(runtime.db, noteId)).votes[1] === 1,
 			};
 		},
+		通報の転送: async (local, remote) => {
+			const reportId = await createReport(remote);
+			return {
+				type: 'Flag',
+				run: (deps) => handleApiAdminForwardAbuseUserReport(deps, local, { reportId }),
+				applied: async () => (await isForwarded(reportId)) === true,
+			};
+		},
 		リレーの登録: async (_local, remote) => ({
 			type: 'Follow',
 			run: (deps) => addRelayWithSideEffects(relayDeps(deps), remote.inbox!),
@@ -346,6 +379,22 @@ describe('durable delivery', () => {
 			};
 		},
 	};
+
+	async function createReport(targetUser: MiUser): Promise<string> {
+		const reporter = await createLocalUser();
+		const report = await createAbuseUserReportInDatabase(runtime.db, {
+			id: genId(),
+			targetUserId: targetUser.id,
+			targetUserHost: targetUser.host,
+			reporterId: reporter.id,
+			reporterHost: null,
+			comment: 'durable',
+		});
+		return report.id;
+	}
+
+	const isForwarded = async (reportId: string) =>
+		(await fetchAbuseUserReportByIdFromDatabase(runtime.db, reportId))?.forwarded;
 
 	function relayDeps(deps: QueueShellDependencies): RelaySideEffectDependencies {
 		return {
@@ -639,6 +688,141 @@ describe('durable delivery', () => {
 			['Reject', rejected],
 			['Accept', accepted],
 		]);
+	});
+
+	test('通報の転送は、署名するアカウントを取得できなければ転送済みにならず、やり直せる', async () => {
+		const local = await createLocalUser();
+		const remote = await createRemoteUser();
+		const reportId = await createReport(remote);
+		const fetchActor = vi
+			.spyOn(systemAccountRuntime, 'fetchOrCreateSystemAccount')
+			.mockRejectedValueOnce(new Error('unavailable'));
+		try {
+			await expect(handleApiAdminForwardAbuseUserReport(deps, local, { reportId })).rejects.toThrow('unavailable');
+		} finally {
+			fetchActor.mockRestore();
+		}
+		expect(await isForwarded(reportId)).toBe(false);
+
+		await startWorkers();
+		await handleApiAdminForwardAbuseUserReport(deps, local, { reportId });
+		await expectDeliveredOnce({ path: new URL(remote.inbox).pathname, type: 'Flag' });
+	});
+
+	describe('キューが止まっている間の予約投稿', () => {
+		const create = async (deps: QueueShellDependencies, me: MiLocalUser, scheduledAt: number) =>
+			(
+				await handleApiNotesDraftsCreate(
+					deps,
+					me,
+					parseApiParams(notesDraftsCreateParamDef, { text: 'scheduled', scheduledAt, isActuallyScheduled: true }),
+					contractErrors(notesContracts['notes/drafts/create']),
+				)
+			).createdDraft;
+		const notesOf = async (me: MiLocalUser) =>
+			(await runtime.db.select().from(note).where(eq(note.userId, me.id))).map(({ text }) => text);
+
+		test('作成した予約は、再開後に 1 回だけ投稿される', async () => {
+			const me = await createLocalUser();
+			const draft = await create({ ...deps, ...outage }, me, Date.now() + 1500);
+			expect(await runtime.postScheduledNoteQueue.getJobs()).toEqual([]);
+			expect(await notesOf(me)).toEqual([]);
+
+			await startWorkers();
+			await vi.waitFor(async () => expect(await notesOf(me)).toEqual(['scheduled']), { timeout: 15_000 });
+			await delay(2200);
+			expect(await notesOf(me)).toEqual(['scheduled']);
+			expect(await fetchNoteDraftByIdFromDatabase(runtime.db, draft.id)).toBeNull();
+		});
+
+		test('ジョブの登録を予定できなければ、予約の下書きも残らない', async () => {
+			const me = await createLocalUser();
+			await runtime.db.execute(
+				sql.raw('ALTER TABLE queue_outbox ADD CONSTRAINT "reject_durable_delivery" CHECK (false) NOT VALID'),
+			);
+			try {
+				await expect(create(deps, me, Date.now() + 60_000)).rejects.toThrow();
+			} finally {
+				await runtime.db.execute(sql.raw('ALTER TABLE queue_outbox DROP CONSTRAINT "reject_durable_delivery"'));
+			}
+			expect(await countNoteDraftsByUserIdFromDatabase(runtime.db, me.id)).toBe(0);
+		});
+
+		const update = async (deps: QueueShellDependencies, me: MiLocalUser, draftId: string, scheduledAt: number) =>
+			await handleApiNotesDraftsUpdate(
+				deps,
+				me,
+				parseApiParams(notesDraftsUpdateParamDef, { draftId, scheduledAt }),
+				contractErrors(notesContracts['notes/drafts/update']),
+			);
+
+		/** 時刻を過ぎるまで待ち、投稿が 1 件だけで、下書きが残っていないことを見る。 */
+		async function expectPostedOnce(me: MiLocalUser, draftId: string, until: number): Promise<void> {
+			await vi.waitFor(async () => expect(await notesOf(me)).toEqual(['scheduled']), { timeout: 15_000 });
+			await delay(Math.max(0, until + 1500 - Date.now()));
+			expect(await notesOf(me)).toEqual(['scheduled']);
+			expect(await fetchNoteDraftByIdFromDatabase(runtime.db, draftId)).toBeNull();
+		}
+
+		test('日時を早めた予約は、再開後に新しい日時で投稿され、元の日時には投稿されない', async () => {
+			const me = await createLocalUser();
+			const first = Date.now() + 5000;
+			const draft = await create(deps, me, first);
+			const { updatedDraft } = await update({ ...deps, ...outage }, me, draft.id, first - 3500);
+			expect(updatedDraft.scheduledAt).toBe(first - 3500);
+			await startWorkers();
+			await expectPostedOnce(me, draft.id, first);
+			expect(await runtime.postScheduledNoteQueue.getJobs(['delayed', 'waiting'])).toEqual([]);
+			expect(await runtime.db.select().from(queueOutbox)).toEqual([]);
+		});
+
+		test('同時に別の日時へ変えて元に戻しても、最後に保存した日時に 1 回だけ投稿される', async () => {
+			const me = await createLocalUser();
+			const first = Date.now() + 5000;
+			const draft = await create(deps, me, first);
+			// 1 つ目の更新を、古いジョブを片付ける直前で遅らせる。
+			const getJob = runtime.postScheduledNoteQueue.getJob.bind(runtime.postScheduledNoteQueue);
+			const cleaning = Promise.withResolvers<void>();
+			const paused = vi.spyOn(runtime.postScheduledNoteQueue, 'getJob').mockImplementationOnce(async (id) => {
+				cleaning.resolve();
+				await delay(1000);
+				return await getJob(id);
+			});
+			try {
+				const away = update(deps, me, draft.id, first + 1500);
+				await cleaning.promise;
+				await Promise.all([away, update(deps, me, draft.id, first)]);
+			} finally {
+				paused.mockRestore();
+			}
+			const jobs = await runtime.postScheduledNoteQueue.getJobs(['delayed', 'waiting']);
+			expect(jobs.map((job) => job.data.scheduledAt)).toEqual([first]);
+			await startWorkers();
+			await expectPostedOnce(me, draft.id, first + 1500);
+		});
+
+		test('ジョブを登録できないまま再試行が尽きても、予定が SQL に残り、管理画面から再開できる', async () => {
+			const me = await createLocalUser();
+			const scheduledAt = Date.now() + 1500;
+			const draft = await create({ ...deps, ...outage }, me, scheduledAt);
+			await runtime.db.update(queueOutbox).set({ opts: { attempts: 1, removeOnComplete: true, removeOnFail: false } });
+			const refused = vi.spyOn(runtime.postScheduledNoteQueue, 'add').mockRejectedValue(new Error('unavailable'));
+			try {
+				await startWorkers();
+				await vi.waitFor(
+					async () =>
+						expect(await runtime.db.select().from(queueOutbox)).toMatchObject([
+							{ state: 'deadLetter', lastError: { message: 'unavailable' } },
+						]),
+					{ timeout: 8000 },
+				);
+			} finally {
+				refused.mockRestore();
+			}
+			const [row] = await runtime.db.select().from(queueOutbox);
+			expect(await retryQueueOutboxDeadLetter(runtime, row!.id, row!.revision)).toBe(true);
+			await expectPostedOnce(me, draft.id, scheduledAt);
+		});
 	});
 
 	test('ブロックが失敗したら、フォローも申請も解除されず、何も届かない', async () => {

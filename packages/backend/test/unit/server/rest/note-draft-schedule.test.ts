@@ -4,7 +4,7 @@
  */
 
 import { setTimeout as delay } from 'node:timers/promises';
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { Worker } from 'bullmq';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { loadConfig } from '@/config.js';
@@ -12,6 +12,7 @@ import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
 import { baseWorkerOptions, QUEUE } from '@/core/queue/const.js';
 import { createUserWithProfileAndPublickeyInDatabase } from '@/core/user/user-store.js';
+import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import { genId } from '@/misc/id/gen-id.js';
 import type { MiLocalUser } from '@/models/User.js';
 import {
@@ -147,16 +148,20 @@ describe('予約投稿のジョブ登録', () => {
 		expect(await pendingJobs(draft.id)).toEqual([]);
 	});
 
-	test('古いジョブの削除に失敗しても、新しい日時のジョブは登録済みになる', async () => {
+	test('古いジョブの削除に失敗しても、更新は成功し、新しい日時のジョブは登録済みで、削除の予定が残る', async () => {
 		const me = await createUser();
 		const first = Date.now() + 60 * 60 * 1000;
 		const draft = await createDraft(me, first);
 		const getJob = vi.spyOn(runtime.postScheduledNoteQueue, 'getJob').mockRejectedValue(new Error('unavailable'));
 		try {
-			await expect(updateDraft(me, { draftId: draft.id, scheduledAt: first + 1000 })).rejects.toThrow('unavailable');
+			const updated = await updateDraft(me, { draftId: draft.id, scheduledAt: first + 1000 });
+			expect(updated.scheduledAt).toBe(first + 1000);
 		} finally {
 			getJob.mockRestore();
 		}
 		expect((await pendingJobs(draft.id)).map((job) => job.data.scheduledAt)).toContain(first + 1000);
+		const rows = await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.name, 'scheduleNoteDraft'));
+		expect(rows).toMatchObject([{ state: 'ready', data: { noteDraftId: draft.id, previousScheduledAt: first } }]);
+		await runtime.db.delete(queueOutbox).where(eq(queueOutbox.id, rows[0]!.id));
 	});
 });

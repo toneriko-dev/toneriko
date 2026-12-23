@@ -108,7 +108,7 @@ schema を変えるときは `db:generate` を、特殊な DDL は `db:generate:
 2. 新しい版だけが扱える行がなくなるまで待ちます。次の SQL が 0 を返せば、なくなっています。`deadLetter` の行は待っても減らないので、管理画面のジョブキューで、再試行するか破棄します。
 
    ```sql
-   SELECT count(*) FROM queue_outbox WHERE name = 'broadcastActivity' OR "orderingKey" IS NOT NULL;
+   SELECT count(*) FROM queue_outbox WHERE name IN ('broadcastActivity', 'scheduleNoteDraft') OR "orderingKey" IS NOT NULL;
    ```
 
 3. queue worker を止め、server と queue worker を前の版で起動します。追加した列とシーケンスは残します。前の版は使いません。

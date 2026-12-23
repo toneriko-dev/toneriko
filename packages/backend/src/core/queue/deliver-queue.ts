@@ -5,8 +5,7 @@
 
 import type { Config } from '@/config.js';
 import { ApRequestCreator } from '@/core/activitypub/ap-request.js';
-import { addDeliverJob } from '@/core/queue/queues.js';
-import type { DeliverJobInput, DeliverQueue } from '@/core/queue/queues.js';
+import type { DeliverJobInput } from '@/core/queue/queues.js';
 import type { IActivity } from '@/core/activitypub/type.js';
 import type { DeliverJobData, ThinUser } from '@/core/queue/types.js';
 import { queueRetentionOptions } from '@/core/queue/const.js';
@@ -49,16 +48,4 @@ export function createDeliverJob(
 			...queueRetentionOptions(config),
 		},
 	};
-}
-
-export function enqueueDeliverJob(
-	queue: DeliverQueue,
-	config: Pick<Config, 'queues'>,
-	user: ThinUser,
-	content: IActivity | null,
-	to: string | null,
-	isSharedInbox: boolean,
-) {
-	const job = createDeliverJob(config, user, content, to, isSharedInbox);
-	return job == null ? null : addDeliverJob(queue, job);
 }

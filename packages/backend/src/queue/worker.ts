@@ -73,6 +73,8 @@ import { handleQueueAcceptAllFollowRequests } from '@/server/rest/account/accoun
 import type { AdminUserSuspensionDependencies } from '@/server/rest/admin/admin-user-suspension.js';
 import { handleQueueBroadcastActivity } from '@/core/activitypub/notes-ap.js';
 import { handleQueueNotePostCreate } from '@/core/note/note-creation-service.js';
+import { syncNoteDraftSchedule } from '@/server/rest/note/note-drafts.js';
+import type { NoteDraftSchedulingDependencies } from '@/server/rest/note/note-drafts.js';
 
 export type QueueShellDependencies = QueueWebhookDeliverDependencies &
 	QueueRelationshipDependencies &
@@ -87,6 +89,7 @@ export type QueueShellDependencies = QueueWebhookDeliverDependencies &
 	QueueEmojisDependencies &
 	QueueDeleteAccountDependencies &
 	QueueCheckModeratorsActivityDependencies &
+	NoteDraftSchedulingDependencies &
 	AdminUserSuspensionDependencies & {
 		config: Config;
 		logger: Logger;
@@ -566,6 +569,13 @@ export function createQueueWorkers(
 				deps.db,
 				job.id!,
 				(db, data) => handleQueueBroadcastActivity({ ...deps, db }, job.id!, data),
+				job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
+			),
+		scheduleNoteDraft: (job) =>
+			runQueuedDbOutboxJob(
+				deps.db,
+				job.id!,
+				(db) => syncNoteDraftSchedule({ ...deps, db }, job.data),
 				job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
 			),
 		notePostCreate: (job) => {
