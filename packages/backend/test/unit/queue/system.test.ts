@@ -44,6 +44,7 @@ import {
 } from '@/queue/handlers/system.js';
 import type { QueueSystemDependencies } from '@/queue/handlers/system.js';
 import type { Config } from '@/config.js';
+import { resolveDatabasePoolSize } from '@/misc/process-topology.js';
 
 describe('hono-queue-system', () => {
 	let pool: NativeSqlClient;
@@ -59,7 +60,13 @@ describe('hono-queue-system', () => {
 		db = createBunSqlDatabase(pool, config);
 		redis = new Redis.Redis(config.valkey.primary);
 		const meta = await fetchMetaFromDatabase(db);
-		chartWriters = createChartWriters({ db, redis, meta, logger: createLogger('test-chart') });
+		chartWriters = createChartWriters({
+			db,
+			redis,
+			meta,
+			logger: createLogger('test-chart'),
+			databasePoolSize: resolveDatabasePoolSize(config),
+		});
 		deps = { config, db, chartWriters };
 	});
 

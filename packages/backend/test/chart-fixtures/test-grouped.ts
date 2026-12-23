@@ -7,15 +7,23 @@ import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type * as Redis from 'ioredis';
 import type { Logger } from '@/logger.js';
 import { acquireChartInsertLock } from '@/misc/distributed-lock.js';
+import { promiseLimit } from '@/misc/promise-limit.js';
 import { createChart } from '@/core/chart/core.js';
+import type { ChartSaveLimiter } from '@/core/chart/core.js';
 import { name, schema } from './entities/test-grouped.js';
 
-export function createTestGroupedChart(db: MiDrizzleDatabase, redisClient: Redis.Redis, logger: Logger) {
+export function createTestGroupedChart(
+	db: MiDrizzleDatabase,
+	redisClient: Redis.Redis,
+	logger: Logger,
+	limitSave: ChartSaveLimiter = promiseLimit<void>(4),
+) {
 	const totals = {} as Record<string, number>;
 
 	const { commit, ...chart } = createChart({
 		db,
 		lock: (k) => acquireChartInsertLock(redisClient, k),
+		limitSave,
 		logger,
 		name,
 		schema,

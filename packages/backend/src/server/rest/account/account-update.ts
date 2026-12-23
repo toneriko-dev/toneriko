@@ -27,14 +27,15 @@ import { createMfmService } from '@/core/mfm/mfm-service.js';
 import { fetchPageByIdFromDatabase } from '@/core/page/page-store.js';
 import { listRolesFromDatabase } from '@/core/role/role-store.js';
 import {
-	appendVerifiedLinkToUserProfileInDatabase,
 	fetchUserProfileByUserIdOrFailFromDatabase,
+	lockUserProfileByUserIdInDatabase,
 	updateUserProfileInDatabase,
 } from '@/core/user/user-profile-store.js';
 import type { UserProfileUpdate } from '@/core/user/user-profile-store.js';
 import {
 	fetchUserByIdFromDatabase,
 	fetchUserByIdOrFailFromDatabase,
+	lockUserByIdInDatabase,
 	updateUserInDatabase,
 } from '@/core/user/user-store.js';
 import type { UserUpdate } from '@/core/user/user-store.js';
@@ -63,6 +64,8 @@ import type { MiMeta } from '@/models/entities.js';
 import type { MiAccessToken } from '@/models/AccessToken.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
 import type { MiUserKeypair } from '@/models/UserKeypair.js';
+import type { MiUserProfile } from '@/models/UserProfile.js';
+import { createLogger } from '@/logger.js';
 import { acceptAllFollowRequests, enqueueAcceptAllFollowRequestsInOutbox, genLocalUserUri } from '../user/following.js';
 import type { DbJobMap } from '@/core/queue/types.js';
 import { publishDbOutboxRowEagerly } from '@/core/queue/queue-outbox-store.js';
@@ -89,12 +92,14 @@ import { parseApiParams } from '../validation.js';
 import { resolveUser } from '../activitypub/ap-person.js';
 import type { ApPersonDependencies } from '../activitypub/ap-person.js';
 
+const accountUpdateLogger = createLogger('account-update', 'yellow');
+
 export type AccountUpdateDependencies = RolePolicyDependencies &
 	FollowingDependencies &
 	UserPackingDependencies &
 	NoteApDependencies & {
 		httpRequestService: Pick<HttpRequestService, 'getHtml'>;
-		/** hashtag ランキング (updateHashtagsRankings) 用。 */
+		/** hashtag ランキング (updateHashtagsRankings) と、プロフィールのリンク確認の世代管理用。 */
 		redis: Redis.Redis;
 	};
 
@@ -287,6 +292,7 @@ export function renderKey(
 export async function renderPerson(
 	deps: AccountUpdateDependencies,
 	user: MiLocalUser,
+	knownProfile?: MiUserProfile,
 ): Promise<Record<string, unknown>> {
 	const id = genLocalUserUri(deps.config, user.id);
 	const isSystem = user.username.includes('.');
@@ -294,7 +300,7 @@ export async function renderPerson(
 	const [avatar, banner, profile, keypair] = await Promise.all([
 		user.avatarId ? fetchDriveFileByIdFromDatabase(deps.db, user.avatarId) : Promise.resolve(undefined),
 		user.bannerId ? fetchDriveFileByIdFromDatabase(deps.db, user.bannerId) : Promise.resolve(undefined),
-		fetchUserProfileByUserIdOrFailFromDatabase(deps.db, user.id),
+		knownProfile ?? fetchUserProfileByUserIdOrFailFromDatabase(deps.db, user.id),
 		fetchUserKeypairFromDatabaseCached(deps.db, user.id),
 	]);
 
@@ -415,6 +421,47 @@ async function publishAccountUpdateToFollowers(deps: AccountUpdateDependencies, 
 	await deliverNoteActivity(deps, localUser, content, { directRecipients: [], deliverToFollowers: true });
 }
 
+type AccountSnapshot = { user: MiLocalUser; profile: MiUserProfile };
+
+/** 相手のサーバーが Update を受けて読み直す内容を、比較できる文字列にする。 */
+async function serializePublicAccount(
+	deps: AccountUpdateDependencies,
+	{ user, profile }: AccountSnapshot,
+): Promise<string> {
+	const person = await renderPerson(deps, user, profile);
+	return JSON.stringify({
+		person: {
+			...person,
+			// 絵文字の updated は、更新日時が無いと組み立てた時刻になる。保存で変わる値ではないので比べない。
+			tag: (person['tag'] as Record<string, unknown>[]).map(({ updated: _, ...tag }) => tag),
+		},
+		// Actor には載らないが、相手は Update を受けたときに一覧の URL を取得し、公開か非公開かを決め直す。
+		// 届けないと、非公開にした後も相手のサーバーで一覧が公開のまま残る。
+		isFollowingPublic: profile.followingVisibility === 'public',
+		isFollowersPublic: profile.followersVisibility === 'public',
+	});
+}
+
+async function publishAccountUpdateIfPublicAccountChanged(
+	deps: AccountUpdateDependencies,
+	before: AccountSnapshot,
+	after: AccountSnapshot,
+): Promise<void> {
+	let changed: boolean;
+	try {
+		const [serializedBefore, serializedAfter] = await Promise.all([
+			serializePublicAccount(deps, before),
+			serializePublicAccount(deps, after),
+		]);
+		changed = serializedBefore !== serializedAfter;
+	} catch (error) {
+		// 比べられないときは、必要な更新を落とさないよう配送する。
+		accountUpdateLogger.warn('Failed to compare the account before and after the update', { e: error });
+		changed = true;
+	}
+	if (changed) await publishAccountUpdateToFollowers(deps, after.user.id);
+}
+
 export async function handleQueueAcceptAllFollowRequests(
 	deps: AccountUpdateDependencies,
 	data: DbJobMap['acceptAllFollowRequests'],
@@ -478,11 +525,19 @@ export async function updateUsertags(deps: AccountUpdateDependencies, user: MiUs
 	});
 }
 
-export async function verifyLink(deps: AccountUpdateDependencies, url: string, user: MiLocalUser): Promise<void> {
-	if (!URL.canParse(url)) {
-		return;
-	}
+// 確認は 1 件 5 秒で打ち切る HTTP 取得 1 回なので、期限が切れるのは確認が途絶えた後だけになる。
+const LINK_VERIFICATION_TTL_SECONDS = 60 * 60;
 
+function linkVerificationKey(userId: MiUser['id']): string {
+	return `profileLinkVerification:${userId}`;
+}
+
+/** 相手のページに自分へのリンクがあるかを返す。ページを読めなかったときは null。 */
+async function pageLinksToUser(
+	deps: AccountUpdateDependencies,
+	url: string,
+	user: MiLocalUser,
+): Promise<boolean | null> {
 	try {
 		const html = await deps.httpRequestService.getHtml(url);
 		const doc = parseUntrustedHtml(html);
@@ -496,12 +551,39 @@ export async function verifyLink(deps: AccountUpdateDependencies, url: string, u
 			(link) => link.attributes['rel']?.split(/\s+/).includes('me') && link.attributes['href'] === myLink,
 		);
 
-		if (includesMyLink || includesRelMeLinks) {
-			await appendVerifiedLinkToUserProfileInDatabase(deps.db, user.id, url);
-		}
+		return includesMyLink || includesRelMeLinks;
 	} catch {
-		// 検証失敗時はリンクを追加しない。
+		return null;
 	}
+}
+
+async function verifyLink(
+	deps: AccountUpdateDependencies,
+	url: string,
+	user: MiLocalUser,
+	verificationId: string,
+): Promise<void> {
+	if (!URL.canParse(url)) {
+		return;
+	}
+
+	const linksToUser = await pageLinksToUser(deps, url, user);
+	if (linksToUser == null) {
+		return;
+	}
+
+	await deps.db.transaction(async (tx) => {
+		const profile = await lockUserProfileByUserIdInDatabase(tx as MiDrizzleDatabase, user.id);
+		// 確認中に欄が保存し直されていたら、結果は新しい確認に任せる。
+		// 欄の保存も同じ行のロック中に世代を進めるので、照合から書き込みまでの間に世代は変わらない。
+		if ((await deps.redis.get(linkVerificationKey(user.id))) !== verificationId) return;
+		if (profile.verifiedLinks.includes(url) === linksToUser) return;
+		await updateUserProfileInDatabase(tx as MiDrizzleDatabase, user.id, {
+			verifiedLinks: linksToUser
+				? [...profile.verifiedLinks, url]
+				: profile.verifiedLinks.filter((verified) => verified !== url),
+		});
+	});
 }
 
 export async function handleApiIUpdate(
@@ -811,24 +893,35 @@ export async function handleApiIUpdate(
 
 	void updateUsertags(deps, user, tags).catch(() => {});
 
-	const unlocking = user.isLocked && ps.isLocked === false;
-	let acceptAllOutboxId: string | null = null;
-	if (unlocking) {
-		// 鍵の解除と一括承認ジョブは同じ transaction で確定し、どちらか一方だけが残らないようにする。
-		acceptAllOutboxId = await deps.db.transaction(async (tx) => {
-			await updateUserInDatabase(tx as MiDrizzleDatabase, user.id, updates);
-			return await enqueueAcceptAllFollowRequestsInOutbox(tx as MiDrizzleDatabase, deps.config, user);
-		});
-		deps.publishInternalEvent?.('localUserUpdated', { id: user.id });
-	} else if (Object.keys(updates).length > 0) {
-		await updateUserInDatabase(deps.db, user.id, updates);
-		deps.publishInternalEvent?.('localUserUpdated', { id: user.id });
-	}
+	const linkVerificationId = profileUpdates.fields === undefined ? null : genId();
+	// 並行する保存と順に処理し、それぞれの保存が変えた内容を、直前の状態との差として確かめられるようにする。
+	const { before, acceptAllOutboxId } = await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		const lockedUser = (await lockUserByIdInDatabase(tx, user.id)) as MiLocalUser;
+		const lockedProfile = await lockUserProfileByUserIdInDatabase(tx, user.id);
 
-	await updateUserProfileInDatabase(deps.db, user.id, {
-		...profileUpdates,
-		verifiedLinks: [],
+		await updateUserInDatabase(tx, user.id, updates);
+
+		if (linkVerificationId != null) {
+			// 欄に残る URL の印は、確認し直した結果が出るまで残す。
+			const urls = new Set(newFields.map((field) => field.value));
+			profileUpdates.verifiedLinks = lockedProfile.verifiedLinks.filter((url) => urls.has(url));
+			await deps.redis.set(linkVerificationKey(user.id), linkVerificationId, 'EX', LINK_VERIFICATION_TTL_SECONDS);
+		}
+		if (Object.keys(profileUpdates).length > 0) {
+			await updateUserProfileInDatabase(tx, user.id, profileUpdates);
+		}
+
+		return {
+			before: { user: lockedUser, profile: lockedProfile },
+			// 鍵の解除と一括承認ジョブは同じ transaction で確定し、どちらか一方だけが残らないようにする。
+			acceptAllOutboxId:
+				user.isLocked && ps.isLocked === false
+					? await enqueueAcceptAllFollowRequestsInOutbox(tx, deps.config, user)
+					: null,
+		};
 	});
+	deps.publishInternalEvent?.('localUserUpdated', { id: user.id });
 
 	const freshUser = (await fetchUserByIdOrFailFromDatabase(deps.db, user.id)) as MiLocalUser;
 	const iObj = await packMeDetailed(deps, freshUser, { includeSecrets: isSecure });
@@ -840,11 +933,19 @@ export async function handleApiIUpdate(
 
 	if (acceptAllOutboxId != null) await publishDbOutboxRowEagerly(deps.db, deps.dbQueue, acceptAllOutboxId);
 
-	void publishAccountUpdateToFollowers(deps, user.id).catch(() => {});
+	void publishAccountUpdateIfPublicAccountChanged(deps, before, { user: freshUser, profile: updatedProfile }).catch(
+		(error: unknown) => {
+			accountUpdateLogger.error('Failed to enqueue the account update for followers', { e: error });
+		},
+	);
 
-	const urls = updatedProfile.fields.filter((x) => x.value.startsWith('https://'));
-	for (const url of urls) {
-		void verifyLink(deps, url.value, user);
+	if (linkVerificationId != null) {
+		const urls = new Set(newFields.map((field) => field.value).filter((value) => value.startsWith('https://')));
+		for (const url of urls) {
+			void verifyLink(deps, url, user, linkVerificationId).catch((error: unknown) => {
+				accountUpdateLogger.error('Failed to save the result of the profile link verification', { e: error });
+			});
+		}
 	}
 
 	return iObj;

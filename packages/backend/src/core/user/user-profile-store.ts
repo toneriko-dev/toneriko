@@ -114,25 +114,26 @@ export async function listUserProfilesByUserIdsFromDatabase(
 	return rows.map((row) => deserializeUserProfile(row));
 }
 
+/** transaction の終わりまで、同じプロフィールの他の更新を待たせる。 */
+export async function lockUserProfileByUserIdInDatabase(
+	tx: MiDrizzleDatabase,
+	userId: MiUser['id'],
+): Promise<MiUserProfile> {
+	const [row] = await tx.select().from(userProfile).where(eq(userProfile.userId, userId)).for('no key update');
+
+	if (row == null) {
+		throw new EntityNotFoundError(MiUserProfile, { userId });
+	}
+
+	return deserializeUserProfile(row);
+}
+
 export async function updateUserProfileInDatabase(
 	db: MiDrizzleDatabase,
 	userId: MiUser['id'],
 	data: UserProfileUpdate,
 ): Promise<void> {
 	await db.update(userProfile).set(data).where(eq(userProfile.userId, userId));
-}
-
-export async function appendVerifiedLinkToUserProfileInDatabase(
-	db: MiDrizzleDatabase,
-	userId: MiUser['id'],
-	url: string,
-): Promise<void> {
-	await db
-		.update(userProfile)
-		.set({
-			verifiedLinks: sql`array_append(${userProfile.verifiedLinks}, ${url})`,
-		})
-		.where(eq(userProfile.userId, userId));
 }
 
 type BirthdayDateCondition = { type: 'single'; value: number } | { type: 'range'; begin: number; end: number };
