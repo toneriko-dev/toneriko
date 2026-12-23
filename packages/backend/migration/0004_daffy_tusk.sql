@@ -1,2 +1,0 @@
-ALTER TABLE "queue_outbox" ADD COLUMN "orderingKey" varchar(128);--> statement-breakpoint
-CREATE INDEX "IDX_QUEUE_OUTBOX_ORDERING_KEY" ON "queue_outbox" USING btree ("orderingKey") WHERE "queue_outbox"."orderingKey" is not null;

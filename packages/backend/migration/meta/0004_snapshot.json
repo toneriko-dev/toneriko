@@ -1,5 +1,5 @@
 {
-  "id": "5035fcba-2db8-4e52-a8a7-cefa050ff031",
+  "id": "415a17fc-82eb-4165-a37d-cb407440937a",
   "prevId": "c237a435-11e1-4406-9a38-a07fbdadaa8d",
   "version": "7",
   "dialect": "postgresql",
@@ -8376,6 +8376,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "orderingSequence": {
+          "name": "orderingSequence",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "orderingSubject": {
+          "name": "orderingSubject",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "data": {
           "name": "data",
           "type": "jsonb",
@@ -8502,6 +8514,12 @@
           "columns": [
             {
               "expression": "orderingKey",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "orderingSequence",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -11762,7 +11780,18 @@
     }
   },
   "schemas": {},
-  "sequences": {},
+  "sequences": {
+    "public.queue_outbox_ordering_seq": {
+      "name": "queue_outbox_ordering_seq",
+      "schema": "public",
+      "increment": "1",
+      "startWith": "1",
+      "minValue": "1",
+      "maxValue": "9223372036854775807",
+      "cache": "1",
+      "cycle": false
+    }
+  },
   "roles": {},
   "policies": {},
   "views": {},

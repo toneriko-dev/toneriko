@@ -21,11 +21,14 @@ const MAX_BACKOFF_MS = 30_000;
 export async function enqueueDeliveryQueueCleanupInDatabase(
 	db: MiDrizzleDatabase,
 	jobIds: readonly string[],
+	/** ジョブがまだ終わっていないときに、最初の削除までに待つ時間。 */
+	delayMs = 0,
 ): Promise<void> {
+	const availableAt = sql`CURRENT_TIMESTAMP + (${delayMs} * interval '1 millisecond')`;
 	for (let offset = 0; offset < jobIds.length; offset += BATCH_SIZE) {
 		await db
 			.insert(deliveryQueueCleanup)
-			.values(jobIds.slice(offset, offset + BATCH_SIZE).map((jobId) => ({ jobId })))
+			.values(jobIds.slice(offset, offset + BATCH_SIZE).map((jobId) => ({ jobId, availableAt })))
 			.onConflictDoNothing();
 	}
 }

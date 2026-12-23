@@ -5,7 +5,7 @@
 
 import { isNotNull } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
-import { index, integer, jsonb, pgTable, timestamp, varchar } from 'drizzle-orm/pg-core';
+import { bigint, index, integer, jsonb, pgSequence, pgTable, text, timestamp, varchar } from 'drizzle-orm/pg-core';
 
 export const queueOutboxStates = [
 	'ready',
@@ -29,6 +29,9 @@ export type QueueOutboxLastError = {
 	stacktrace?: string[];
 };
 
+// 操作の順番。時計は巻き戻ることも同時刻になることもあるので使わない。
+export const queueOutboxOrderingSequence = pgSequence('queue_outbox_ordering_seq');
+
 export const queueOutbox = pgTable(
 	'queue_outbox',
 	{
@@ -39,8 +42,11 @@ export const queueOutbox = pgTable(
 		kind: varchar({ length: 32 }).default('job').notNull().$type<QueueOutboxKind>(),
 		state: varchar({ length: 32 }).default('ready').notNull().$type<QueueOutboxState>(),
 		coordinatorId: varchar({ length: 32 }).references((): AnyPgColumn => queueOutbox.id, { onDelete: 'restrict' }),
-		// 同じ相手への打ち消し合う操作に共通の値。持つ行は、同じ値の行が他に無いときだけ発行する。
+		// 同じ相手への順番を守る操作に共通の値。持つ行は、同じ値の行を 1 つずつ、orderingSequence の順に発行する。
 		orderingKey: varchar({ length: 128 }),
+		orderingSequence: bigint({ mode: 'number' }),
+		// 操作の対象になる元の活動の ID。同じ値の新しい操作があれば、送っていない古い操作は要らない。
+		orderingSubject: text(),
 		data: jsonb().notNull(),
 		opts: jsonb().notNull(),
 		externalJobId: varchar({ length: 128 }),
@@ -57,7 +63,9 @@ export const queueOutbox = pgTable(
 	(table) => [
 		index('IDX_QUEUE_OUTBOX_STATE_AVAILABLE_AT').on(table.state, table.availableAt, table.createdAt),
 		index('IDX_QUEUE_OUTBOX_COORDINATOR_ID').on(table.coordinatorId),
-		index('IDX_QUEUE_OUTBOX_ORDERING_KEY').on(table.orderingKey).where(isNotNull(table.orderingKey)),
+		index('IDX_QUEUE_OUTBOX_ORDERING_KEY')
+			.on(table.orderingKey, table.orderingSequence)
+			.where(isNotNull(table.orderingKey)),
 		// デッドレター一覧の `state = 'deadLetter' AND id < :cursor ORDER BY id DESC` 用。
 		// updatedAt 順は retry/abandon で並びが変わり、ページングできない。
 		index('IDX_QUEUE_OUTBOX_STATE_ID').on(table.state, table.id),

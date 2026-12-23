@@ -65,7 +65,7 @@ import type { QueueEmojisDependencies } from './handlers/emojis.js';
 import { handleQueueDeleteAccount } from './handlers/delete-account.js';
 import type { QueueDeleteAccountDependencies } from './handlers/delete-account.js';
 import type { SystemJobName } from './system-job-schedulers.js';
-import { dispatchQueueOutbox, runQueuedDbOutboxJob } from '@/core/queue/queue-outbox-store.js';
+import { dispatchQueueOutbox, runOutboxDelivery, runQueuedDbOutboxJob } from '@/core/queue/queue-outbox-store.js';
 import { runDeliveryQueueCleanup } from '@/core/queue/delivery-queue-cleanup-store.js';
 import type { DbJobData, DbJobName } from '@/core/queue/types.js';
 import { handleQueueUserSuspensionPostEffects } from '@/server/rest/admin/admin-user-suspension.js';
@@ -395,7 +395,23 @@ export function createQueueWorkers(
 
 	const deliverQueueWorker = new Bull.Worker(
 		QUEUE.DELIVER,
-		(job) => runInBackgroundScope(() => handleQueueDeliver(deps, job.data)),
+		(job) =>
+			runInBackgroundScope(() =>
+				runOutboxDelivery(
+					deps.db,
+					{
+						id: job.id!,
+						attempt: job.attemptsMade + 1,
+						isFinalError: (error) =>
+							error instanceof Bull.UnrecoverableError || job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
+					},
+					() => handleQueueDeliver(deps, job.data),
+					(error) =>
+						outboxLogger.error(`Failed to record the outcome of delivery ${job.id}`, {
+							e: renderError(error instanceof Error ? error : new Error(String(error))),
+						}),
+				),
+			),
 		{
 			...baseWorkerOptions(deps.config, QUEUE.DELIVER),
 			autorun: false,
@@ -545,7 +561,13 @@ export function createQueueWorkers(
 		deleteAccount: (job) => handleQueueDeleteAccount(deps, job.data),
 		userSuspensionPostEffects: (job) => handleQueueUserSuspensionPostEffects(deps, job.data),
 		acceptAllFollowRequests: (job) => handleQueueAcceptAllFollowRequests(deps, job.data),
-		broadcastActivity: (job) => handleQueueBroadcastActivity(deps, job.data),
+		broadcastActivity: (job) =>
+			runQueuedDbOutboxJob(
+				deps.db,
+				job.id!,
+				(db, data) => handleQueueBroadcastActivity({ ...deps, db }, job.id!, data),
+				job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
+			),
 		notePostCreate: (job) => {
 			if (job.id?.startsWith('outbox-') && (job.data.stage === 'fanout' || job.data.stage === 'antennas')) {
 				return runQueuedDbOutboxJob(

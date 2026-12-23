@@ -86,7 +86,7 @@ export type DbJobMap = {
 	deleteAccount: DbUserDeleteJobData;
 	userSuspensionPostEffects: DbUserSuspensionPostEffectsJobData;
 	acceptAllFollowRequests: DbJobDataWithUser;
-	broadcastActivity: DbBroadcastActivityJobData;
+	broadcastActivity: Record<never, never>;
 	notePostCreate: DbNotePostCreateJobData;
 };
 
@@ -96,13 +96,13 @@ export type DbJobDataWithUser = {
 	user: ThinUser;
 };
 
-/** 組み立て済みの activity を、フォロワー・リレー・個別の宛先へ配る。元の投稿が消えた後でも実行できる。 */
-export type DbBroadcastActivityJobData = {
-	/** 宛先ごとのジョブ ID の元。再実行で同じ宛先へ二重に登録しない。 */
-	deliveryId: string;
+/** 組み立て済みの activity を、保存した時点の宛先へ配る。SQL の行だけが持ち、ジョブは持たない。 */
+export type DbBroadcastActivityData = {
 	user: ThinUser;
 	activity: Record<string, unknown>;
-	directInboxes: Pick<MiUser, 'inbox' | 'sharedInbox'>[];
+	inboxes: string[];
+	sharedInboxes: string[];
+	relayInboxes: string[];
 };
 
 export type DbExportFollowingData = {

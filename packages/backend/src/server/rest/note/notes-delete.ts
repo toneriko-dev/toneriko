@@ -60,11 +60,7 @@ export async function deleteNote(
 			? await Promise.all([
 					renderNoteDeleteOrUndoAnnounceActivity(deps, note, user),
 					resolveMentionedAndInvolvedRemoteUsers(deps, note),
-				]).then(([activity, recipients]) => ({
-					user: { id: user.id },
-					activity,
-					directInboxes: recipients.map(({ inbox, sharedInbox }) => ({ inbox, sharedInbox })),
-				}))
+				]).then(([activity, directRecipients]) => ({ user: { id: user.id }, activity, directRecipients }))
 			: null;
 
 	void deps.chartWriters.notesChart.update(note, false);
@@ -83,12 +79,12 @@ export async function deleteNote(
 			.catch(() => {});
 	}
 
-	const broadcastJob = await deps.db.transaction(async (transaction) => {
+	const broadcastId = await deps.db.transaction(async (transaction) => {
 		const tx = transaction as MiDrizzleDatabase;
 		const deleted = await deleteNoteAndDecrementParentRepliesCountFromDatabase(tx, note.id, user.id);
 		return deleted && broadcast != null ? await enqueueActivityBroadcastInOutbox(tx, broadcast) : null;
 	});
-	if (broadcastJob != null) publishActivityBroadcastAfterCommit(deps, broadcastJob);
+	if (broadcastId != null) publishActivityBroadcastAfterCommit(deps, broadcastId);
 
 	if (deleter && note.userId !== deleter.id) {
 		const noteOwner = await fetchUserByIdOrFailFromDatabase(deps.db, note.userId);

@@ -10,7 +10,7 @@ import type * as Redis from 'ioredis';
 import { addDbJobs, addDeliverJobs } from '@/core/queue/queues.js';
 import { enqueueDeliveryQueueCleanupInDatabase } from '@/core/queue/delivery-queue-cleanup-store.js';
 import type { DbJobBulkInput, DbQueue, DeliverJobInput, DeliverQueue } from '@/core/queue/queues.js';
-import { queueOutbox } from '@/db/schema/queue-outbox.js';
+import { queueOutbox, queueOutboxOrderingSequence } from '@/db/schema/queue-outbox.js';
 import type {
 	QueueOutboxDeadLetterReason,
 	QueueOutboxInsert,
@@ -19,13 +19,14 @@ import type {
 } from '@/db/schema/queue-outbox.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import { genId } from '@/misc/id/gen-id.js';
-import { promiseLimit } from '@/misc/promise-limit.js';
 import { trackPromise } from '@/misc/promise-tracker.js';
 import { QUEUE } from '@/core/queue/const.js';
-import type { DbJobMap, DeliverJobBulkInput, DeliverJobData } from '@/core/queue/types.js';
+import type { DbBroadcastActivityData, DbJobMap, DeliverJobBulkInput, DeliverJobData } from '@/core/queue/types.js';
 
 const CLAIM_LEASE_MS = 30_000;
 const MAX_POLL_INTERVAL_MS = 30_000;
+// 完了の記録は、ジョブが終わる直前に行う。
+const ACTIVE_JOB_CLEANUP_DELAY_MS = 2000;
 const READY_BATCH_SIZE = 500;
 const RECONCILE_BATCH_SIZE = 500;
 // 待機元が終了した場合も実行結果を蓄積し続けない。期限切れは成功ではなく結果不明とする。
@@ -43,13 +44,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function awaitsDbExecution(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>): boolean {
+/** SQL に保存する data。queue へ渡すジョブの data より多くを持つものがある。 */
+type OutboxDbDataMap = Omit<DbJobMap, 'broadcastActivity'> & { broadcastActivity: DbBroadcastActivityData };
+
+/** 実行の成功を応答が待つ段。実行後も、待つ側が読むまで結果の行を残す。 */
+function hasExecutionWaiter(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>): boolean {
 	return (
 		row.queue === QUEUE.DB &&
 		row.name === 'notePostCreate' &&
 		isRecord(row.data) &&
 		(row.data['stage'] === 'fanout' || row.data['stage'] === 'antennas')
 	);
+}
+
+/** queue の受理ではなく、実行の成功を SQL に記録するまで行を保持するジョブ。 */
+function awaitsDbExecution(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>): boolean {
+	return (row.queue === QUEUE.DB && row.name === 'broadcastActivity') || hasExecutionWaiter(row);
 }
 
 type SerializedKeepJobs = Record<string, unknown> & {
@@ -127,6 +137,22 @@ function parseKeepJobs(value: unknown): KeepJobsOption | undefined | typeof inva
 	};
 }
 
+function isInboxList(value: unknown): boolean {
+	return Array.isArray(value) && value.every((inbox) => typeof inbox === 'string');
+}
+
+export function parseBroadcastActivityData(value: unknown): DbBroadcastActivityData | null {
+	return isRecord(value) &&
+		isRecord(value['user']) &&
+		typeof value['user']['id'] === 'string' &&
+		isRecord(value['activity']) &&
+		isInboxList(value['inboxes']) &&
+		isInboxList(value['sharedInboxes']) &&
+		isInboxList(value['relayInboxes'])
+		? (value as DbBroadcastActivityData)
+		: null;
+}
+
 function parseDbJobData(name: OutboxDbJobName, value: SerializedDbJobData): DbJobMap[OutboxDbJobName] | null {
 	switch (name) {
 		case 'deleteAccount': {
@@ -178,22 +204,9 @@ function parseDbJobData(name: OutboxDbJobName, value: SerializedDbJobData): DbJo
 			return isRecord(value['user']) && typeof value['user']['id'] === 'string'
 				? (value as DbJobMap['acceptAllFollowRequests'])
 				: null;
-		case 'broadcastActivity': {
-			const directInboxes = value['directInboxes'];
-			return typeof value['deliveryId'] === 'string' &&
-				isRecord(value['user']) &&
-				typeof value['user']['id'] === 'string' &&
-				isRecord(value['activity']) &&
-				Array.isArray(directInboxes) &&
-				directInboxes.every(
-					(recipient) =>
-						isRecord(recipient) &&
-						(recipient['inbox'] === null || typeof recipient['inbox'] === 'string') &&
-						(recipient['sharedInbox'] === null || typeof recipient['sharedInbox'] === 'string'),
-				)
-				? (value as DbJobMap['broadcastActivity'])
-				: null;
-		}
+		case 'broadcastActivity':
+			// 本文と宛先は、実行時に SQL の行から読む。
+			return parseBroadcastActivityData(value) == null ? null : {};
 		case 'notePostCreate':
 			return typeof value['noteId'] === 'string' &&
 				typeof value['silent'] === 'boolean' &&
@@ -473,7 +486,7 @@ async function resolveDeliverJobStates(
 export async function enqueueDbJobInOutbox<K extends OutboxDbJobName>(
 	db: MiDrizzleDatabase,
 	name: K,
-	data: DbJobMap[K],
+	data: OutboxDbDataMap[K],
 	opts: Bull.BulkJobOptions,
 ): Promise<string> {
 	const id = genId();
@@ -710,7 +723,7 @@ export async function waitForDbOutboxJob(db: MiDrizzleDatabase, dbQueue: DbQueue
 export async function runQueuedDbOutboxJob(
 	db: MiDrizzleDatabase,
 	jobId: string,
-	task: (db: MiDrizzleDatabase) => Promise<void>,
+	task: (db: MiDrizzleDatabase, data: unknown) => Promise<void>,
 	finalAttempt: boolean,
 ): Promise<void> {
 	const outboxId = jobId.slice('outbox-'.length);
@@ -721,7 +734,11 @@ export async function runQueuedDbOutboxJob(
 			if (row == null || row.state === 'completed') return;
 			if (!awaitsDbExecution(row)) throw new Error('Queue outbox execution payload does not match');
 			if (row.state === 'deadLetter') throw new Error(row.lastError?.message ?? 'Queue outbox job is dead-lettered');
-			await task(tx);
+			await task(tx, row.data);
+			if (!hasExecutionWaiter(row)) {
+				await tx.delete(queueOutbox).where(eq(queueOutbox.id, outboxId));
+				return;
+			}
 			await tx
 				.update(queueOutbox)
 				.set({
@@ -767,7 +784,7 @@ export async function enqueueDeliverJobInOutbox(
 	options: {
 		coordinatorId?: string;
 		/**
-		 * 同じ相手への打ち消し合う操作 (フォローと解除など) に共通の値。最後の操作だけを、前の送信が終わってから送る。
+		 * 同じ相手への順番を守る操作 (フォローと解除など) に共通の値。前の操作の配送が終わってから次を送る。
 		 * 状態を変える transaction で、対象の行をロックした後に登録する。
 		 */
 		orderingKey?: string;
@@ -780,14 +797,26 @@ export async function enqueueDeliverJobInOutbox(
 		name: 'deliver',
 		kind: 'job',
 		coordinatorId: options.coordinatorId,
-		orderingKey: options.orderingKey,
-		// 既定値の CURRENT_TIMESTAMP は transaction の開始時刻で、ロックを待つと操作の順と逆になる。
-		...(options.orderingKey == null ? {} : { createdAt: sql`clock_timestamp()` }),
+		...(options.orderingKey == null
+			? {}
+			: {
+					orderingKey: options.orderingKey,
+					orderingSequence: sql`nextval(${queueOutboxOrderingSequence.seqName}::regclass)`,
+					orderingSubject: orderingSubjectOf(job.data.content),
+				}),
 		data: { name: job.name, data: job.data },
 		opts: job.opts ?? {},
 		externalJobId: `outbox-${id}`,
 	});
 	return id;
+}
+
+/** 操作の対象になる元の活動の ID。Follow と、それを指す Undo・Accept・Reject は同じ値になる。 */
+function orderingSubjectOf(content: string): string | null {
+	const activity: unknown = JSON.parse(content);
+	if (!isRecord(activity)) return null;
+	const target = isRecord(activity['object']) ? activity['object'] : activity;
+	return typeof target['id'] === 'string' ? target['id'] : null;
 }
 
 export async function enqueueDeliverJobsInOutbox(
@@ -833,18 +862,26 @@ export async function enqueueAccountDeleteCoordinatorInOutbox(
 }
 
 // 即時発行は接続を 1 本ずつ使うので、キューの応答が遅いときに接続を使い切らない数に抑える。
-// 待つ間にリースが切れた行は、ポーリングが引き継ぐ。
-const EAGER_PUBLICATION_CONCURRENCY = 4;
-const limitEagerPublication = promiseLimit<void>(EAGER_PUBLICATION_CONCURRENCY);
+const MAX_EAGER_PUBLICATIONS = 4;
+let eagerPublications = 0;
 
-/** 確定済みの行の発行を、応答を待たせずに始める。失敗した行は SQL に残り、ポーリングで回復する。 */
+/**
+ * 確定済みの行の発行を、応答を待たせずに始める。枠が空いていなければ何もしない (待たせると、キューの応答が
+ * 遅い間に際限なくたまる)。発行しなかった行と失敗した行は SQL に残り、ポーリングが発行する。
+ */
 export function publishAfterCommit(label: string, publish: () => Promise<unknown>): void {
+	if (eagerPublications >= MAX_EAGER_PUBLICATIONS) return;
+	eagerPublications++;
 	trackPromise(
-		limitEagerPublication(async () => {
-			await publish();
-		}).catch((error) => {
-			console.error(`Failed to eagerly publish ${label}`, error);
-		}),
+		(async () => {
+			try {
+				await publish();
+			} catch (error) {
+				console.error(`Failed to eagerly publish ${label}`, error);
+			} finally {
+				eagerPublications--;
+			}
+		})(),
 	);
 }
 
@@ -874,6 +911,18 @@ export async function commitWithDeliveries<T>(
 		});
 	}
 	return result;
+}
+
+/** 保存済みの DB ジョブを、queue を通さずこのプロセスで実行する。他が先に取得していれば何もしない。 */
+export async function runDbOutboxJobEagerly(
+	db: MiDrizzleDatabase,
+	outboxId: string,
+	task: (db: MiDrizzleDatabase, data: unknown) => Promise<void>,
+): Promise<void> {
+	const { rows, leaseToken } = await claimReadyRows(db, outboxId);
+	const [row] = rows;
+	if (row == null) return;
+	await runInlineDbOutboxJobs(db, [{ outboxId, leaseToken }], async (tx) => await task(tx, row.data));
 }
 
 export async function publishDbOutboxRowEagerly(
@@ -919,7 +968,10 @@ async function claimReadyRows(db: MiDrizzleDatabase, outboxId?: string): Promise
 			${queueOutbox.orderingKey} IS NULL
 			OR NOT EXISTS (
 				SELECT 1 FROM "queue_outbox" AS sibling
-				WHERE sibling."orderingKey" = ${queueOutbox.orderingKey} AND sibling."id" <> ${queueOutbox.id}
+				WHERE sibling."orderingKey" = ${queueOutbox.orderingKey}
+					AND sibling."id" <> ${queueOutbox.id}
+					AND sibling."state" <> 'deadLetter'
+					AND (sibling."orderingSequence" < ${queueOutbox.orderingSequence} OR sibling."state" <> 'ready')
 			)
 		)`,
 				),
@@ -1058,7 +1110,7 @@ async function publishClaimedDbRows(
 			});
 			if (jobs.length === 0) return;
 			await addDbJobs(dbQueue, jobs);
-			// 通常の DB job は受理まで。応答が待つステージだけは実行確認まで SQL を保持する。
+			// 通常の DB job は受理まで。awaitsDbExecution のジョブは実行確認まで SQL を保持する。
 			if (validIds.length > 0) await tx.delete(queueOutbox).where(claimedWhere(validIds, 'publishing', leaseToken));
 			if (executionIds.length > 0) {
 				await tx
@@ -1158,9 +1210,9 @@ async function publishClaimedDeliverRows(
 }
 
 /**
- * 同じ orderingKey の新しい操作に置き換わった配送を取り除く。
- * 再試行待ちの古い操作が、新しい操作の後に相手へ届くのを防ぐ。送信中のジョブはキューのロックで削除できないので、
- * その試行が終わるまで残り、新しい操作の発行も待つ (claimReadyRows)。
+ * 同じ対象への新しい操作 (フォローの解除など) に置き換わった、送っていない配送を取り除く。
+ * 古い操作の再試行を待たずに新しい操作を送れる。対象が違う操作は、相手がそれぞれの返事や解除を待つので残す。
+ * 送信中のジョブはキューのロックで削除できないので、その試行が終わるまで残り、新しい操作の発行も待つ (claimReadyRows)。
  */
 async function removeSupersededDeliveries(db: MiDrizzleDatabase, deliverQueue: DeliverQueue): Promise<void> {
 	// 新しい操作は発行されるまで ready に留まるので、件数の少ない ready の行から探す。
@@ -1173,7 +1225,8 @@ async function removeSupersededDeliveries(db: MiDrizzleDatabase, deliverQueue: D
 			and(
 				eq(queueOutbox.state, 'ready'),
 				isNotNull(queueOutbox.orderingKey),
-				sql`(${older.createdAt}, ${older.id}) < (${queueOutbox.createdAt}, ${queueOutbox.id})`,
+				eq(older.orderingSubject, queueOutbox.orderingSubject),
+				lt(older.orderingSequence, queueOutbox.orderingSequence),
 			),
 		)
 		.limit(READY_BATCH_SIZE);
@@ -1277,6 +1330,96 @@ async function restorePublishedRows(db: MiDrizzleDatabase, rows: QueueOutboxRow[
 	}
 }
 
+/**
+ * 終わった配送の行を消し、ジョブの清掃を登録する。同じ orderingKey の、管理者が再試行できる古い失敗も消す。
+ * 新しい操作が届いた後に送ると、相手の状態を古い操作へ戻してしまう。
+ */
+async function acknowledgeDeliveries(db: MiDrizzleDatabase, ids: string[], cleanupDelayMs = 0): Promise<void> {
+	if (ids.length === 0) return;
+	const completed = await db
+		.delete(queueOutbox)
+		.where(and(inArray(queueOutbox.id, ids), eq(queueOutbox.queue, QUEUE.DELIVER)))
+		.returning();
+	await enqueueDeliveryQueueCleanupInDatabase(db, completed.map(outboxJobId), cleanupDelayMs);
+	for (const { orderingKey, orderingSequence } of completed) {
+		if (orderingKey == null || orderingSequence == null) continue;
+		await db
+			.delete(queueOutbox)
+			.where(
+				and(
+					eq(queueOutbox.orderingKey, orderingKey),
+					lt(queueOutbox.orderingSequence, orderingSequence),
+					inArray(queueOutbox.state, ['ready', 'deadLetter']),
+				),
+			);
+	}
+}
+
+/**
+ * outbox から発行した配送を実行し、終了をジョブの終了より先に SQL へ記録する。
+ * 通常の配送の件数制限はキュー全体の終了記録を消すので、キューに残る記録だけでは終わった配送を見分けられない。
+ * SQL に記録できなければ、キューの記録から照合する。
+ */
+export async function runOutboxDelivery(
+	db: MiDrizzleDatabase,
+	job: { id: string; attempt: number; isFinalError: (error: unknown) => boolean },
+	deliver: () => Promise<string>,
+	onRecordError: (error: unknown) => void,
+): Promise<string> {
+	if (!job.id.startsWith('outbox-')) return await deliver();
+	const outboxId = job.id.slice('outbox-'.length);
+	const record = async (write: () => Promise<unknown>) => {
+		try {
+			await write();
+		} catch (error) {
+			onRecordError(error);
+		}
+	};
+	const row = await fetchQueueOutboxByIdFromDatabase(db, outboxId);
+	// 記録の後、ジョブが終わる前に止まると、キューが同じジョブをもう一度渡す。後の操作を追い越さないよう送らない。
+	if (row == null || row.state === 'deadLetter') return 'skip (already settled)';
+	let result: string;
+	try {
+		result = await deliver();
+	} catch (error) {
+		if (job.isFinalError(error)) {
+			await record(
+				async () =>
+					await db
+						.update(queueOutbox)
+						.set({
+							state: 'deadLetter',
+							deadLetterReason: 'deliveryFailed',
+							lastError: {
+								...errorDetails(error),
+								attemptsMade: job.attempt,
+								...(error instanceof Error && error.stack != null ? { stacktrace: [error.stack] } : {}),
+							},
+							leaseToken: null,
+							leaseExpiresAt: null,
+							updatedAt: new Date(),
+							revision: sql`${queueOutbox.revision} + 1`,
+						})
+						.where(
+							and(
+								eq(queueOutbox.id, outboxId),
+								eq(queueOutbox.queue, QUEUE.DELIVER),
+								inArray(queueOutbox.state, ['ready', 'publishing', 'published', 'reconciling']),
+							),
+						),
+			);
+		}
+		throw error;
+	}
+	await record(
+		async () =>
+			await db.transaction(async (transaction) => {
+				await acknowledgeDeliveries(transaction as MiDrizzleDatabase, [outboxId], ACTIVE_JOB_CLEANUP_DELAY_MS);
+			}),
+	);
+	return result;
+}
+
 async function reconcilePublishedDeliveries(
 	db: MiDrizzleDatabase,
 	deliverQueue: DeliverQueue,
@@ -1329,16 +1472,10 @@ async function reconcilePublishedDeliveries(
 				}
 			}
 
-			if (completed.length > 0) {
-				await enqueueDeliveryQueueCleanupInDatabase(db, completed.map(outboxJobId));
-				await db.delete(queueOutbox).where(
-					claimedWhere(
-						completed.map((row) => row.id),
-						'reconciling',
-						leaseToken,
-					),
-				);
-			}
+			await acknowledgeDeliveries(
+				db,
+				completed.map((row) => row.id),
+			);
 
 			for (const row of failed) {
 				const job = await deliverQueue.getJob(outboxJobId(row));

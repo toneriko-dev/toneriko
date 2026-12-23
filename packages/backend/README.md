@@ -92,6 +92,27 @@ DB 保存、キュー受理、相手サーバーへの反映は別の完了条�
 
 schema を変えるときは `db:generate` を、特殊な DDL は `db:generate:custom` を使います。適用済みの SQL は書き換えません。`migration/_legacy/` は、drizzle-kit に移る前の手書きの migration の記録で、実行には使いません。判断の細部は [`.claude/skills/working-on-backend`](../../.claude/skills/working-on-backend/references/tasks/creating-migration.md) にあります。
 
+### 配送の予定を変える版への更新と、戻し方
+
+`queue_outbox` に行の種類や順番の列を足した版 (migration `0004` 以降) では、新旧の worker を同時に動かさないでください。古い worker は新しい種類の行を不正な行として扱い、同じ相手への操作の順番も守りません。
+
+更新:
+
+1. 古い server と queue worker を、すべて止めます。worker は SIGTERM で止め、実行中のジョブが終わるのを待ちます。キューと `queue_outbox` に残っている仕事は、そのままで構いません。新しい worker が引き継ぎます。
+2. `bun run migrate` で migration を適用します。
+3. すべての server と queue worker を新しい版で起動します。
+
+前の版に戻す:
+
+1. 新しい server をすべて止めます。queue worker は、新しい版のまま動かします。
+2. 新しい版だけが扱える行がなくなるまで待ちます。次の SQL が 0 を返せば、なくなっています。`deadLetter` の行は待っても減らないので、管理画面のジョブキューで、再試行するか破棄します。
+
+   ```sql
+   SELECT count(*) FROM queue_outbox WHERE name = 'broadcastActivity' OR "orderingKey" IS NOT NULL;
+   ```
+
+3. queue worker を止め、server と queue worker を前の版で起動します。追加した列とシーケンスは残します。前の版は使いません。
+
 ## テスト
 
 | 種類 | 場所 | コマンド |
