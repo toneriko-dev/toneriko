@@ -94,6 +94,8 @@ import type { FeaturedNoteTarget } from '@/core/featured/featured-ranking.js';
 import {
 	deliverNoteActivity,
 	deliverToRelays,
+	isDeliveredToFollowers,
+	isDeliveredToRelays,
 	renderNoteOrRenoteActivity,
 	renderOnce,
 	resolveRemoteRecipient,
@@ -1237,11 +1239,11 @@ async function postNoteCreated(
 
 		await deliverNoteActivity(deps, user, activity, {
 			directRecipients,
-			deliverToFollowers: ['public', 'home', 'followers'].includes(note.visibility),
+			deliverToFollowers: isDeliveredToFollowers(note.visibility),
 			jobIdPrefix: `note-create-${note.id}`,
 		});
 
-		if (note.visibility === 'public') {
+		if (isDeliveredToRelays(note.visibility)) {
 			await deliverToRelays(deps, { id: user.id, host: null }, activity, `note-relay-${note.id}`);
 		}
 	}

@@ -445,20 +445,33 @@ async function enqueueActivityToInboxes(
 	);
 }
 
+/** 投稿をフォロワーに配る公開範囲か。 */
+export function isDeliveredToFollowers(visibility: MiNote['visibility']): boolean {
+	return visibility === 'public' || visibility === 'home' || visibility === 'followers';
+}
+
+/** 投稿をリレーに配る公開範囲か。 */
+export function isDeliveredToRelays(visibility: MiNote['visibility']): boolean {
+	return visibility === 'public';
+}
+
 /**
- * 元の投稿などを消す transaction で、組み立て済みの activity を配る予定を、その時点の宛先と一緒に保存する。
- * 配るまでにフォロワーやリレーが変わっても、投稿を受け取った相手に届く。
+ * 元の投稿を消す transaction で、組み立て済みの activity を配る予定を、その時点の宛先と一緒に保存する。
+ * 配るまでにフォロワーやリレーが変わっても、投稿を受け取った相手に届く。宛先は、投稿を配ったときと同じ公開範囲で決める。
  */
 export async function enqueueActivityBroadcastInOutbox(
 	db: MiDrizzleDatabase,
 	broadcast: {
 		user: { id: MiUser['id'] };
 		activity: Record<string, unknown>;
+		visibility: MiNote['visibility'];
 		directRecipients: Pick<MiUser, 'inbox' | 'sharedInbox'>[];
 	},
 ): Promise<string> {
-	const followers = await listRemoteFollowerInboxesFromDatabase(db, broadcast.user.id);
-	const relays = await listRelaysByStatusFromDatabase(db, 'accepted');
+	const followers = isDeliveredToFollowers(broadcast.visibility)
+		? await listRemoteFollowerInboxesFromDatabase(db, broadcast.user.id)
+		: [];
+	const relays = isDeliveredToRelays(broadcast.visibility) ? await listRelaysByStatusFromDatabase(db, 'accepted') : [];
 	const inboxes = Array.from(collectInboxes(followers, broadcast.directRecipients));
 	const data: DbBroadcastActivityData = {
 		user: { id: broadcast.user.id },
@@ -607,6 +620,10 @@ export async function renderNoteDeleteOrUndoAnnounceActivity(
 	return addActivityContext(deps.config, content);
 }
 
+/**
+ * フォロワーかどうかによらず投稿を配った相手と、返信・リノートした相手。
+ * 指定投稿の宛先は、本文でメンションされているとは限らない。
+ */
 export async function resolveMentionedAndInvolvedRemoteUsers(
 	deps: NoteApDependencies,
 	note: MiNote,
@@ -614,7 +631,7 @@ export async function resolveMentionedAndInvolvedRemoteUsers(
 	const mentionUris = (JSON.parse(note.mentionedRemoteUsers) as IMentionedRemoteUsers).map((x) => x.uri);
 	const byUriOrId = await listUsersByUrisOrIdsFromDatabase(deps.db, {
 		uris: mentionUris,
-		ids: note.renoteUserId ? [note.renoteUserId] : [],
+		ids: [...note.visibleUserIds, note.replyUserId, note.renoteUserId].filter((id) => id != null),
 	});
 	const renotedOrReplied = await listRemoteUsersWhoRenotedOrRepliedNoteFromDatabase(deps.db, note.id);
 
