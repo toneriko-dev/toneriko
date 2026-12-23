@@ -55,8 +55,6 @@ import { ref } from 'vue';
 import * as Misskey from 'misskey-js';
 import { instanceName } from '@/shared/utility/config.js';
 import type { MenuItem } from '@/types/menu.js';
-import XSigninDialog from '@/features/auth/components/MkSigninDialog.vue';
-import XSignupDialog from '@/features/auth/components/MkSignupDialog.vue';
 import MkButton from '@/components/form/MkButton.vue';
 import MkStreamingNotesTimeline from '@/features/note/components/MkStreamingNotesTimeline.vue';
 import MkInfo from '@/components/display/MkInfo.vue';
@@ -76,16 +74,16 @@ if (instance.clientOptions.showActivitiesForVisitor !== false) {
 	});
 }
 
-function signin() {
-	const { dispose } = os.popup(XSigninDialog, {
+async function signin() {
+	const { dispose } = await os.popupAsyncWithDialog(import('@/features/auth/components/MkSigninDialog.vue').then((x) => x.default), {
 		autoSet: true,
 	}, {
 		closed: () => dispose(),
 	});
 }
 
-function signup() {
-	const { dispose } = os.popup(XSignupDialog, {
+async function signup() {
+	const { dispose } = await os.popupAsyncWithDialog(import('@/features/auth/components/MkSignupDialog.vue').then((x) => x.default), {
 		autoSet: true,
 	}, {
 		closed: () => dispose(),
