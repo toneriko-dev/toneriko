@@ -31,7 +31,7 @@ import {
 	publishAfterCommit,
 } from '@/core/queue/queue-outbox-store.js';
 import { enqueueActivityBroadcastInOutbox, handleQueueBroadcastActivity } from '@/core/activitypub/notes-ap.js';
-import type { IAccept, IActivity, IReject } from '@/core/activitypub/type.js';
+import type { IAccept, IActivity, ICreate, IReject } from '@/core/activitypub/type.js';
 import { createBlockingInDatabase, blockingExistsInDatabase } from '@/core/user/blocking-store.js';
 import {
 	createFollowingInDatabase,
@@ -67,6 +67,7 @@ import { deleteAccountWithSideEffects } from '@/core/account/delete-account-logi
 import { fetchUserProfileByUserIdOrFailFromDatabase } from '@/core/user/user-profile-store.js';
 import * as systemAccountRuntime from '@/core/system-account/system-account-runtime.js';
 import { note } from '@/db/schema/note.js';
+import { userNotePining } from '@/db/schema/user-note-pining.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import { relay } from '@/db/schema/relay.js';
 import { userKeypair } from '@/db/schema/user-keypair.js';
@@ -81,6 +82,7 @@ import { createQueueWorkers } from '@/queue/worker.js';
 import type { QueueShellDependencies, QueueWorkers } from '@/queue/worker.js';
 import { blockUser, handleApiBlockingCreate, handleApiBlockingDelete } from '@/server/rest/account/account-blocking.js';
 import { handleApiIMove } from '@/server/rest/account/account-move.js';
+import { handleApiIPin, handleApiIUnpin } from '@/server/rest/account/account-pin.js';
 import { handleApiIUpdate, iUpdateParamDef } from '@/server/rest/account/account-update.js';
 import { endpointMetas as iContracts } from '@/server/rest/contracts/i.js';
 import { endpointMetas as notesContracts } from '@/server/rest/contracts/notes.js';
@@ -234,7 +236,7 @@ describe('durable delivery', () => {
 	async function pendingTypes(): Promise<string[]> {
 		const rows = await runtime.db.select().from(queueOutbox).orderBy(queueOutbox.createdAt);
 		return rows.map((row) => {
-			if (row.name === 'deliverAccountUpdate') return 'Update';
+			if (row.name === 'deliverAccountUpdate' || row.name === 'deliverQuestionUpdate') return 'Update';
 			const data = row.data as { activity?: { type: string }; data?: { content: string } };
 			return data.activity?.type ?? (JSON.parse(data.data!.content) as { type: string }).type;
 		});
@@ -293,6 +295,58 @@ describe('durable delivery', () => {
 
 	const requestExists = async (follower: MiUser, followee: MiUser) =>
 		await followRequestExistsInDatabase(runtime.db, follower.id, followee.id);
+
+	const isPinned = async (noteId: string) =>
+		(await runtime.db.select().from(userNotePining).where(eq(userNotePining.noteId, noteId))).length > 0;
+
+	const savedVotes = async (noteId: string) => (await fetchPollByNoteIdOrFailFromDatabase(runtime.db, noteId)).votes;
+
+	async function createLocalPoll(author: MiLocalUser, attributes: Partial<typeof note.$inferInsert> = {}) {
+		const id = genId();
+		await createNoteInDatabase(runtime.db, {
+			id,
+			userId: author.id,
+			text: 'poll',
+			hasPoll: true,
+			visibility: 'public',
+			...attributes,
+		});
+		await createPollInDatabase(runtime.db, {
+			noteId: id,
+			choices: ['a', 'b'],
+			votes: [0, 0],
+			multiple: false,
+			noteVisibility: 'public',
+			userId: author.id,
+			userHost: null,
+		});
+		return id;
+	}
+
+	const vote = async (deps: QueueShellDependencies, voter: MiLocalUser, noteId: string, choice: number) =>
+		await handleApiNotesPollsVote(deps, voter, { noteId, choice }, contractErrors(notesContracts['notes/polls/vote']));
+
+	async function receiveVote(deps: QueueShellDependencies, voter: MiUser, noteId: string, name: string): Promise<void> {
+		const id = `${voter.uri}#votes/${genId()}`;
+		await performOneActivity(
+			deps,
+			voter as MiRemoteUser,
+			{
+				type: 'Create',
+				id: `${id}/activity`,
+				actor: voter.uri!,
+				object: {
+					id,
+					type: 'Note',
+					attributedTo: voter.uri!,
+					to: [`${config.instance.url}/users/owner`],
+					inReplyTo: `${config.instance.url}/notes/${noteId}`,
+					name,
+				},
+			} as unknown as ICreate,
+			new Set(),
+		);
+	}
 
 	const operations: Record<string, (local: MiLocalUser, remote: MiUser) => Promise<Operation>> = {
 		投稿の削除: async (local, remote) => {
@@ -406,6 +460,44 @@ describe('durable delivery', () => {
 				applied: async () =>
 					(await listPollVotesByNoteAndUserFromDatabase(runtime.db, noteId, local.id)).length === 1 &&
 					(await fetchPollByNoteIdOrFailFromDatabase(runtime.db, noteId)).votes[1] === 1,
+			};
+		},
+		ピン留め: async (local, remote) => {
+			await addFollower(local, remote);
+			const noteId = await createLocalNote(local);
+			return {
+				type: 'Add',
+				run: (deps) => handleApiIPin(deps, local, { noteId }),
+				applied: async () => await isPinned(noteId),
+			};
+		},
+		ピン留めの解除: async (local, remote) => {
+			await addFollower(local, remote);
+			const noteId = await createLocalNote(local);
+			await runtime.db.insert(userNotePining).values({ id: genId(), userId: local.id, noteId });
+			return {
+				type: 'Remove',
+				run: (deps) => handleApiIUnpin(deps, local, { noteId }),
+				applied: async () => !(await isPinned(noteId)),
+				repeatable: true,
+			};
+		},
+		ローカルの投稿への投票: async (local, remote) => {
+			await addFollower(local, remote);
+			const [noteId, voter] = [await createLocalPoll(local), await createLocalUser()];
+			return {
+				type: 'Update',
+				run: (deps) => vote(deps, voter, noteId, 1),
+				applied: async () => (await savedVotes(noteId))[1] === 1,
+			};
+		},
+		相手のサーバーから届いた投票: async (local, remote) => {
+			await addFollower(local, remote);
+			const [noteId, voter] = [await createLocalPoll(local), await createRemoteUser()];
+			return {
+				type: 'Update',
+				run: (deps) => receiveVote(deps, voter, noteId, 'b'),
+				applied: async () => (await savedVotes(noteId))[1] === 1,
 			};
 		},
 		通報の転送: async (local, remote) => {
@@ -670,6 +762,228 @@ describe('durable delivery', () => {
 				movedTo: destination.uri,
 				'vcard:Address': 'Osaka',
 			});
+		});
+	});
+
+	describe('ピン留め', () => {
+		type PinActivity = { type: string; object: string; signature?: unknown };
+		const pathOf = (url: string) => new URL(url).pathname;
+		/** 新しい配送が来なくなるまで待ち、届いた操作を、宛先ごとに届いた順で返す。 */
+		async function receivedPins(count: number): Promise<Record<string, string[]>> {
+			await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(count), { timeout: 30_000 });
+			await delay(2500);
+			const pins: Record<string, string[]> = {};
+			for (const { path, activity } of received) {
+				const { type, object } = activity as unknown as PinActivity;
+				(pins[path] ??= []).push(`${type} ${object.split('/').at(-1)}`);
+			}
+			return pins;
+		}
+
+		test('キューが止まっている間の追加と解除は、再開後に、フォロワーとリレーへ操作した順に届く', async () => {
+			const local = await createLocalUser();
+			const [first, second] = [await createRemoteUser(), await createRemoteUser()];
+			await addFollower(local, first);
+			await addFollower(local, second);
+			const relayInbox = `http://127.0.0.1:${receiverPort}/relay-${genId()}`;
+			await createRelayInDatabase(runtime.db, { id: genId(), inbox: relayInbox, status: 'accepted' });
+			const [a, b] = [await createLocalNote(local), await createLocalNote(local)];
+			const stopped = { ...deps, ...outage };
+			await handleApiIPin(stopped, local, { noteId: a });
+			await handleApiIUnpin(stopped, local, { noteId: a });
+			await handleApiIPin(stopped, local, { noteId: b });
+			await handleApiIPin(stopped, local, { noteId: a });
+			expect(received).toEqual([]);
+
+			// 応答の速さが違っても、宛先の中の順番は変わらない。
+			respond = async () => {
+				await delay(Math.random() * 200);
+				return 202;
+			};
+			await startWorkers();
+			const expected = [`Add ${a}`, `Remove ${a}`, `Add ${b}`, `Add ${a}`];
+			expect(await receivedPins(12)).toEqual({
+				[pathOf(first.inbox)]: expected,
+				[pathOf(second.inbox)]: expected,
+				[pathOf(relayInbox)]: expected,
+			});
+			for (const { path, activity } of received) {
+				expect((activity as unknown as PinActivity).signature != null).toBe(path === pathOf(relayInbox));
+			}
+			expect(await runtime.db.select().from(queueOutbox)).toEqual([]);
+		}, 60_000);
+
+		test('解除の再試行を待つ間に別の投稿をピン留めしても、解除が先に届く', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const [a, b] = [await createLocalNote(local), await createLocalNote(local)];
+			await runtime.db.insert(userNotePining).values({ id: genId(), userId: local.id, noteId: a });
+			respond = async () => (received.length === 0 ? 503 : 202);
+			await startWorkers();
+			await handleApiIUnpin(deps, local, { noteId: a });
+			await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
+			await handleApiIPin(deps, local, { noteId: b });
+			expect(await receivedPins(3)).toEqual({ [pathOf(remote.inbox)]: [`Remove ${a}`, `Remove ${a}`, `Add ${b}`] });
+		}, 40_000);
+
+		test('失敗が確定した追加は、同じ投稿の解除が届いた後に再試行できない', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const [a, b] = [await createLocalNote(local), await createLocalNote(local)];
+			respond = async () => 400;
+			await startWorkers();
+			await handleApiIPin(deps, local, { noteId: a });
+			await handleApiIPin(deps, local, { noteId: b });
+			await vi.waitFor(
+				async () =>
+					expect(await runtime.db.select().from(queueOutbox)).toMatchObject([
+						{ state: 'deadLetter' },
+						{ state: 'deadLetter' },
+					]),
+				{ timeout: 15_000 },
+			);
+			respond = async () => 202;
+			await handleApiIUnpin(deps, local, { noteId: a });
+			await receivedPins(3);
+			// 関係のない投稿の失敗は残り、後から再試行できる。
+			const rows = await runtime.db.select().from(queueOutbox);
+			expect(rows).toHaveLength(1);
+			expect(JSON.stringify(rows[0]!.data)).toContain(b);
+		}, 40_000);
+
+		test('同じ投稿の追加と解除が同時に来ても、最後に届く操作は保存した状態と一致する', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const noteIds = await Promise.all(Array.from({ length: 4 }, async () => await createLocalNote(local)));
+			await Promise.allSettled(
+				noteIds.flatMap((noteId) =>
+					Array.from({ length: 6 }, (_, i) => (i % 2 === 0 ? handleApiIPin : handleApiIUnpin)(deps, local, { noteId })),
+				),
+			);
+			await startWorkers();
+			await vi.waitFor(async () => expect(await runtime.db.select().from(queueOutbox)).toEqual([]), {
+				timeout: 60_000,
+			});
+			const pins = (await receivedPins(1))[pathOf(remote.inbox)]!;
+			for (const noteId of noteIds) {
+				const last = pins.filter((pin) => pin.endsWith(noteId)).at(-1);
+				expect(last).toBe(`${(await isPinned(noteId)) ? 'Add' : 'Remove'} ${noteId}`);
+			}
+		}, 90_000);
+
+		test('連合しない投稿のピン留めは、相手に送る予定を作らない', async () => {
+			const local = await createLocalUser();
+			await addFollower(local, await createRemoteUser());
+			for (const attributes of [{ localOnly: true }, { visibility: 'followers' as const }]) {
+				const noteId = genId();
+				await createNoteInDatabase(runtime.db, {
+					id: noteId,
+					userId: local.id,
+					text: 'local',
+					visibility: 'public',
+					...attributes,
+				});
+				await handleApiIPin({ ...deps, ...outage }, local, { noteId });
+				expect(await isPinned(noteId)).toBe(true);
+			}
+			expect(await runtime.db.select().from(queueOutbox)).toEqual([]);
+		});
+	});
+
+	describe('アンケートの結果', () => {
+		type Question = { type: string; oneOf: { replies: { totalItems: number } }[] };
+		async function receivedResults(count: number): Promise<Record<string, number[][]>> {
+			await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(count), { timeout: 30_000 });
+			await delay(3200);
+			const results: Record<string, number[][]> = {};
+			for (const { path, activity } of received) {
+				const question = activity.object as Question;
+				expect({ activity: activity.type, object: question.type }).toEqual({ activity: 'Update', object: 'Question' });
+				(results[path] ??= []).push(question.oneOf.map(({ replies }) => replies.totalItems));
+			}
+			return results;
+		}
+
+		test('キューが止まっている間の投票は、再開後に、最新の結果が宛先ごとに 1 回だけ届く', async () => {
+			const local = await createLocalUser();
+			const [follower, mentioned] = [await createRemoteUser(), await createRemoteUser()];
+			await addFollower(local, follower);
+			const relayInbox = `http://127.0.0.1:${receiverPort}/relay-${genId()}`;
+			await createRelayInDatabase(runtime.db, { id: genId(), inbox: relayInbox, status: 'accepted' });
+			const noteId = await createLocalPoll(local, { mentions: [mentioned.id] });
+			const stopped = { ...deps, ...outage };
+			await vote(stopped, await createLocalUser(), noteId, 0);
+			await vote(stopped, await createLocalUser(), noteId, 1);
+			await receiveVote(stopped, follower, noteId, 'b');
+			expect(received).toEqual([]);
+
+			await startWorkers();
+			expect(await receivedResults(3)).toEqual(
+				Object.fromEntries([follower.inbox, mentioned.inbox, relayInbox].map((to) => [new URL(to).pathname, [[1, 2]]])),
+			);
+			expect(await runtime.db.select().from(queueOutbox)).toEqual([]);
+		}, 40_000);
+
+		test('同時に投票しても、最後に届くのは最後の結果になる', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const noteId = await createLocalPoll(local);
+			const voters = await Promise.all(Array.from({ length: 10 }, async () => await createLocalUser()));
+			respond = async () => {
+				await delay(Math.random() * 300);
+				return 202;
+			};
+			await startWorkers();
+			await Promise.all(voters.map((voter, i) => vote(deps, voter, noteId, i % 2)));
+			expect(await savedVotes(noteId)).toEqual([5, 5]);
+			const results = (await receivedResults(1))[new URL(remote.inbox).pathname]!;
+			expect(results.at(-1)).toEqual([5, 5]);
+		}, 40_000);
+
+		test('再試行を待っている古い結果は、次の投票の後には届かない', async () => {
+			config.queues.backoff.initialDelayMs = 4000;
+			try {
+				const local = await createLocalUser();
+				const remote = await createRemoteUser();
+				await addFollower(local, remote);
+				const noteId = await createLocalPoll(local);
+				respond = async () => 503;
+				await startWorkers();
+				await vote(deps, await createLocalUser(), noteId, 0);
+				await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
+				respond = async () => 202;
+				received = [];
+				await vote(deps, await createLocalUser(), noteId, 0);
+				await receivedResults(1);
+				await delay(5000);
+				expect(await receivedResults(1)).toEqual({ [new URL(remote.inbox).pathname]: [[2, 0]] });
+			} finally {
+				config.queues.backoff.initialDelayMs = 1000;
+			}
+		}, 40_000);
+
+		test('連合しない投稿への投票は、相手に送る予定を作らない', async () => {
+			const local = await createLocalUser();
+			await addFollower(local, await createRemoteUser());
+			const noteId = await createLocalPoll(local, { localOnly: true });
+			await vote({ ...deps, ...outage }, await createLocalUser(), noteId, 0);
+			expect(await runtime.db.select().from(queueOutbox)).toEqual([]);
+		});
+
+		test('結果を届ける前に投稿を消したら、結果は送らない', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const noteId = await createLocalPoll(local);
+			const stopped = { ...deps, ...outage };
+			await vote(stopped, await createLocalUser(), noteId, 0);
+			await handleApiNotesDelete(stopped, local, { noteId }, contractErrors(notesContracts['notes/delete']));
+			await startWorkers();
+			await expectDeliveredOnce({ path: new URL(remote.inbox).pathname, type: 'Delete' });
 		});
 	});
 

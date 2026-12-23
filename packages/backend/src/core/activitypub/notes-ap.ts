@@ -10,14 +10,16 @@ import { shouldOmitOutgoingReplyReference } from '@/core/activitypub/interop/rep
 import { queueRetentionOptions } from '@/core/queue/const.js';
 import {
 	enqueueDbJobInOutbox,
+	enqueueOrderedDeliverJobsInOutbox,
 	parseBroadcastActivityData,
 	publishAfterCommit,
+	publishDbOutboxRowEagerly,
 	runDbOutboxJobEagerly,
 } from '@/core/queue/queue-outbox-store.js';
 import { createJsonLd } from '@/core/activitypub/json-ld.js';
 import { createDeliverJob } from '@/core/queue/deliver-queue.js';
 import type { IActivity } from '@/core/activitypub/type.js';
-import type { DeliverQueue } from '@/core/queue/queues.js';
+import type { DbQueue, DeliverJobInput, DeliverQueue } from '@/core/queue/queues.js';
 import { getDriveFilePublicUrl } from '@/core/drive/drive-file-public-url.js';
 import {
 	fetchEmojiByNameAndHostFromDatabaseCached,
@@ -53,7 +55,7 @@ import type { IMentionedRemoteUsers, MiNote } from '@/models/Note.js';
 import { parseMfmCached } from '@/misc/mfm-parse-cache.js';
 import type { MiFollowing } from '@/models/Following.js';
 import type { MiUser } from '@/models/User.js';
-import type { DbBroadcastActivityData, DeliverJobData } from '@/core/queue/types.js';
+import type { DbBroadcastActivityData, DbDeliverQuestionUpdateData } from '@/core/queue/types.js';
 
 export type NoteApDependencies = {
 	config: Pick<Config, 'instance' | 'queues' | 'media'>;
@@ -405,6 +407,39 @@ export function collectInboxes(
 	return inboxes;
 }
 
+/** 本文の JSON 化と digest の計算は宛先によらないため、一度だけ行う。 */
+function createInboxJobs(
+	config: Pick<Config, 'queues'>,
+	author: { id: MiUser['id'] },
+	activity: Record<string, unknown>,
+	inboxes: Map<string, boolean>,
+): DeliverJobInput[] {
+	const contentBody = JSON.stringify(activity);
+	const digest = ApRequestCreator.createDigest(contentBody);
+	const opts = {
+		attempts: config.queues.deliver.maximumAttempts ?? 12,
+		backoff: { type: 'custom' as const },
+		...queueRetentionOptions(config),
+	};
+	return Array.from(inboxes.entries(), ([to, isSharedInbox]) => ({
+		name: to.replace('https://', '').replace('/inbox', ''),
+		data: { user: { id: author.id }, content: contentBody, digest, to, isSharedInbox },
+		opts,
+	}));
+}
+
+/** 再実行しても二重に登録しないよう、宛先ごとに決まるジョブ ID を付ける。 */
+function withJobIds(jobs: DeliverJobInput[], jobIdPrefix: string | undefined): DeliverJobInput[] {
+	if (jobIdPrefix == null) return jobs;
+	return jobs.map((job) => ({
+		...job,
+		opts: {
+			...job.opts,
+			jobId: `${jobIdPrefix}-${createHash('sha256').update(job.data.to).digest('hex').slice(0, 24)}`,
+		},
+	}));
+}
+
 async function enqueueActivityToInboxes(
 	deps: NoteApDependencies,
 	author: { id: MiUser['id'] },
@@ -419,29 +454,25 @@ async function enqueueActivityToInboxes(
 	if (activity == null) {
 		return;
 	}
+	await deps.deliverQueue.addBulk(withJobIds(createInboxJobs(deps.config, author, activity, inboxes), jobIdPrefix));
+}
 
-	// 本文の JSON 化と digest の計算は宛先によらないため一度だけ行い、ジョブは addBulk で一括投入する。
-	const contentBody = JSON.stringify(activity);
-	const digest = ApRequestCreator.createDigest(contentBody);
-	const opts = {
-		attempts: deps.config.queues.deliver.maximumAttempts ?? 12,
-		backoff: { type: 'custom' as const },
-		...queueRetentionOptions(deps.config),
-	};
-
-	await deps.deliverQueue.addBulk(
-		Array.from(inboxes.entries(), ([to, isSharedInbox]) => ({
-			name: to.replace('https://', '').replace('/inbox', ''),
-			data: { user: { id: author.id }, content: contentBody, digest, to, isSharedInbox } as DeliverJobData,
-			opts: {
-				...opts,
-				...(jobIdPrefix == null
-					? {}
-					: {
-							jobId: `${jobIdPrefix}-${createHash('sha256').update(to).digest('hex').slice(0, 24)}`,
-						}),
-			},
-		})),
+/** 同じ orderingGroup の活動を宛先ごとに登録した順で送る配送として、フォロワーなどの inbox とリレーの分を登録する。 */
+async function enqueueOrderedActivityInOutbox(
+	deps: RelayDeliverDependencies,
+	user: { id: MiUser['id'] },
+	activity: Record<string, unknown>,
+	recipients: { inboxes: Map<string, boolean>; relayInboxes: string[] },
+	orderingGroup: string,
+): Promise<void> {
+	const jobs = [
+		...createInboxJobs(deps.config, user, activity, recipients.inboxes),
+		...(await createRelayJobs(deps, user, activity, recipients.relayInboxes)),
+	];
+	await enqueueOrderedDeliverJobsInOutbox(
+		deps.db,
+		jobs.map((job) => ({ ...job, data: { ...job.data, skipIfSenderDeleted: true } })),
+		orderingGroup,
 	);
 }
 
@@ -466,6 +497,8 @@ export async function enqueueActivityBroadcastInOutbox(
 		activity: Record<string, unknown>;
 		visibility: MiNote['visibility'];
 		directRecipients: Pick<MiUser, 'inbox' | 'sharedInbox'>[];
+		/** 指定すると、値が同じ活動を、宛先ごとに登録した順で届ける。 */
+		orderingGroup?: string;
 	},
 ): Promise<string> {
 	const followers = isDeliveredToFollowers(broadcast.visibility)
@@ -479,13 +512,20 @@ export async function enqueueActivityBroadcastInOutbox(
 		inboxes: inboxes.filter(([, isShared]) => !isShared).map(([inbox]) => inbox),
 		sharedInboxes: inboxes.filter(([, isShared]) => isShared).map(([inbox]) => inbox),
 		relayInboxes: relays.map((relay) => relay.inbox),
+		...(broadcast.orderingGroup == null ? {} : { orderingGroup: broadcast.orderingGroup }),
 	};
-	return await enqueueDbJobInOutbox(db, 'broadcastActivity', data, {
-		attempts: 12,
-		backoff: { type: 'exponential', delay: 1000 },
-		removeOnComplete: true,
-		removeOnFail: false,
-	});
+	return await enqueueDbJobInOutbox(
+		db,
+		'broadcastActivity',
+		data,
+		{
+			attempts: 12,
+			backoff: { type: 'exponential', delay: 1000 },
+			removeOnComplete: true,
+			removeOnFail: false,
+		},
+		broadcast.orderingGroup == null ? undefined : { key: broadcast.orderingGroup, subject: null },
+	);
 }
 
 /** 予定を保存した transaction の確定後に呼ぶ。 */
@@ -509,11 +549,16 @@ export async function handleQueueBroadcastActivity(
 	const user = await fetchUserByIdFromDatabase(deps.db, data.user.id);
 	if (user == null || user.host != null) return;
 
-	const activity = renderOnce(() => data.activity);
 	const inboxes = new Map([
 		...data.inboxes.map((inbox) => [inbox, false] as const),
 		...data.sharedInboxes.map((inbox) => [inbox, true] as const),
 	]);
+	if (data.orderingGroup != null) {
+		const { relayInboxes, orderingGroup } = data;
+		await enqueueOrderedActivityInOutbox(deps, user, data.activity, { inboxes, relayInboxes }, orderingGroup);
+		return;
+	}
+	const activity = renderOnce(() => data.activity);
 	await enqueueActivityToInboxes(deps, user, activity, inboxes, `broadcast-${jobId}`);
 	await enqueueActivityToRelays(
 		deps,
@@ -686,48 +731,86 @@ export function renderVote(
 	};
 }
 
-export async function deliverQuestionUpdate(deps: RelayDeliverDependencies, noteId: MiNote['id']): Promise<void> {
-	const note = await fetchNoteByIdFromDatabase(deps.db, noteId);
-	if (note == null) {
-		throw new Error('note not found');
-	}
-	if (note.localOnly) {
-		return;
-	}
+/**
+ * アンケートの結果を相手のサーバーに届ける予定を、投票と同じ transaction で保存する。連合しない投稿なら null。
+ * 票数と宛先は実行するときに読むので、実行前に続けて投票されても、最新の結果を 1 回だけ送る。
+ */
+export async function enqueueQuestionUpdateInOutbox(
+	db: MiDrizzleDatabase,
+	config: Pick<Config, 'instance'>,
+	note: Pick<MiNote, 'id' | 'userHost' | 'localOnly'>,
+): Promise<string | null> {
+	if (note.userHost != null || note.localOnly) return null;
+	return await enqueueDbJobInOutbox(
+		db,
+		'deliverQuestionUpdate',
+		{ noteId: note.id },
+		{
+			attempts: 12,
+			backoff: { type: 'exponential', delay: 1000 },
+			removeOnComplete: true,
+			removeOnFail: false,
+		},
+		{ key: `questionUpdate:${note.id}`, subject: `${config.instance.url}/notes/${note.id}` },
+	);
+}
 
+/** 予定を保存した transaction の確定後に呼ぶ。 */
+export function publishQuestionUpdateAfterCommit(
+	deps: { db: MiDrizzleDatabase; dbQueue: DbQueue },
+	outboxId: string,
+): void {
+	publishAfterCommit(
+		`question update ${outboxId}`,
+		async () => await publishDbOutboxRowEagerly(deps.db, deps.dbQueue, outboxId),
+	);
+}
+
+/**
+ * その時点のアンケートの結果を、投稿を配った相手への配送として登録する。`deps.db` には、予定の行を消す transaction を渡す。
+ * 相手は Update に入っている票数をそのまま保存するので、古い結果が後から届かないよう、宛先ごとに順番を守る。
+ */
+export async function handleQueueDeliverQuestionUpdate(
+	deps: RelayDeliverDependencies,
+	data: DbDeliverQuestionUpdateData,
+): Promise<void> {
+	const note = await fetchNoteByIdFromDatabase(deps.db, data.noteId);
+	if (note == null || note.localOnly) return;
 	const user = await fetchUserByIdFromDatabase(deps.db, note.userId);
-	if (user == null) {
-		throw new Error('note not found');
-	}
+	if (user == null || isRemoteUser(user) || user.isDeleted) return;
 
-	if (!isRemoteUser(user)) {
-		const content = renderOnce(async () => {
-			const object = await renderNote(deps, note, false);
-			return addActivityContext(deps.config, {
-				...renderUpdate(deps.config, object, user),
-				to: object['to'],
-				cc: object['cc'],
-			});
-		});
-		const recipientIds =
-			note.visibility === 'specified'
-				? note.visibleUserIds
-				: [...note.mentions, ...[note.replyUserId, note.renoteUserId].filter((id) => id != null)];
-		const directRecipients = await listUsersByIdsFromDatabase(deps.db, recipientIds, { includeSuspended: true });
-		await deliverNoteActivity(deps, user, content, {
-			directRecipients,
-			deliverToFollowers: ['public', 'home', 'followers'].includes(note.visibility),
-		});
-		if (note.visibility === 'public') {
-			void deliverToRelays(deps, { id: user.id, host: null }, content).catch(() => {});
-		}
-	}
+	const recipientIds =
+		note.visibility === 'specified'
+			? note.visibleUserIds
+			: [...note.mentions, ...[note.replyUserId, note.renoteUserId].filter((id) => id != null)];
+	const directRecipients = await listUsersByIdsFromDatabase(deps.db, recipientIds, { includeSuspended: true });
+	const followers = isDeliveredToFollowers(note.visibility)
+		? await listRemoteFollowerInboxesFromDatabase(deps.db, user.id)
+		: [];
+	const relays = isDeliveredToRelays(note.visibility) ? await listRelaysByStatusFromDatabase(deps.db, 'accepted') : [];
+	const inboxes = collectInboxes(followers, directRecipients);
+	if (inboxes.size === 0 && relays.length === 0) return;
+
+	const object = await renderNote(deps, note, false);
+	const activity = addActivityContext(deps.config, {
+		...renderUpdate(deps.config, object, user),
+		to: object['to'],
+		cc: object['cc'],
+	});
+	const relayInboxes = relays.map((relay) => relay.inbox);
+	await enqueueOrderedActivityInOutbox(
+		deps,
+		user,
+		activity,
+		{ inboxes, relayInboxes },
+		`questionUpdateDelivery:${note.id}`,
+	);
 }
 
 async function attachLdSignature(
 	deps: Pick<RelayDeliverDependencies, 'db' | 'config' | 'httpRequestService'>,
 	activity: Record<string, unknown>,
-	user: { id: MiUser['id']; host: null },
+	user: { id: MiUser['id'] },
 ): Promise<Record<string, unknown>> {
 	const keypair = await fetchUserKeypairFromDatabaseCached(deps.db, user.id);
 
@@ -756,6 +839,21 @@ export async function deliverToRelays(
 	);
 }
 
+async function createRelayJobs(
+	deps: RelayDeliverDependencies,
+	user: { id: MiUser['id'] },
+	activity: Record<string, unknown>,
+	relayInboxes: string[],
+): Promise<DeliverJobInput[]> {
+	if (relayInboxes.length === 0) return [];
+	const copy = deepClone(activity as Parameters<typeof deepClone>[0]) as Record<string, unknown> & { to?: unknown };
+	if (!copy.to) {
+		copy.to = ['https://www.w3.org/ns/activitystreams#Public'];
+	}
+	const signed = await attachLdSignature(deps, copy, user);
+	return createInboxJobs(deps.config, user, signed, new Map(relayInboxes.map((inbox) => [inbox, false])));
+}
+
 async function enqueueActivityToRelays(
 	deps: RelayDeliverDependencies,
 	user: { id: MiUser['id']; host: null },
@@ -770,24 +868,5 @@ async function enqueueActivityToRelays(
 	if (activity == null) {
 		return;
 	}
-
-	const copy = deepClone(activity as Parameters<typeof deepClone>[0]) as Record<string, unknown> & { to?: unknown };
-	if (!copy.to) {
-		copy.to = ['https://www.w3.org/ns/activitystreams#Public'];
-	}
-
-	const signed = await attachLdSignature(deps, copy, user);
-
-	const firstJob = createDeliverJob(deps.config, user, signed as unknown as IActivity, relayInboxes[0]!, false)!;
-	const jobs = relayInboxes.map((inbox) => ({
-		name: inbox.replace('https://', '').replace('/inbox', ''),
-		data: { ...firstJob.data, to: inbox },
-		opts: {
-			...firstJob.opts,
-			...(jobIdPrefix == null
-				? {}
-				: { jobId: `${jobIdPrefix}-${createHash('sha256').update(inbox).digest('hex').slice(0, 24)}` }),
-		},
-	}));
-	await deps.deliverQueue.addBulk(jobs);
+	await deps.deliverQueue.addBulk(withJobIds(await createRelayJobs(deps, user, activity, relayInboxes), jobIdPrefix));
 }

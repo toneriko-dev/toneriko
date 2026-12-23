@@ -74,7 +74,7 @@ import {
 	handleQueueDeliverAccountUpdate,
 } from '@/server/rest/account/account-update.js';
 import type { AdminUserSuspensionDependencies } from '@/server/rest/admin/admin-user-suspension.js';
-import { handleQueueBroadcastActivity } from '@/core/activitypub/notes-ap.js';
+import { handleQueueBroadcastActivity, handleQueueDeliverQuestionUpdate } from '@/core/activitypub/notes-ap.js';
 import { handleQueueNotePostCreate } from '@/core/note/note-creation-service.js';
 import { syncNoteDraftSchedule } from '@/server/rest/note/note-drafts.js';
 import type { NoteDraftSchedulingDependencies } from '@/server/rest/note/note-drafts.js';
@@ -579,6 +579,13 @@ export function createQueueWorkers(
 				deps.db,
 				job.id!,
 				(db) => handleQueueDeliverAccountUpdate({ ...deps, db }, job.data),
+				job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
+			),
+		deliverQuestionUpdate: (job) =>
+			runQueuedDbOutboxJob(
+				deps.db,
+				job.id!,
+				(db) => handleQueueDeliverQuestionUpdate({ ...deps, db }, job.data),
 				job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
 			),
 		scheduleNoteDraft: (job) =>

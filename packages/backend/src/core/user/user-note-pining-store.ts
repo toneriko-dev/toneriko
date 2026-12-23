@@ -107,6 +107,7 @@ export async function createUserNotePiningWithinLimitInDatabase(
 	});
 }
 
+/** 確定する前の追加を見落とさないよう、追加と同じロックを取る。ロックは transaction の終わりまで持つ。 */
 export async function deleteUserNotePiningFromDatabase(
 	db: MiDrizzleDatabase,
 	data: {
@@ -114,5 +115,6 @@ export async function deleteUserNotePiningFromDatabase(
 		noteId: MiNote['id'];
 	},
 ): Promise<void> {
+	await acquireAdvisoryTransactionLockInDatabase(db, 'account-pin-limit', data.userId);
 	await db.delete(userNotePining).where(userNotePiningCondition(data.userId, data.noteId));
 }

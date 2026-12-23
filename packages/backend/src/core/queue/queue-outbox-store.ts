@@ -42,6 +42,7 @@ type OutboxDbJobName =
 	| 'acceptAllFollowRequests'
 	| 'broadcastActivity'
 	| 'deliverAccountUpdate'
+	| 'deliverQuestionUpdate'
 	| 'scheduleNoteDraft'
 	| 'notePostCreate';
 
@@ -65,7 +66,8 @@ function hasExecutionWaiter(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>
 /** queue の受理ではなく、実行の成功を SQL に記録するまで行を保持するジョブ。 */
 function awaitsDbExecution(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>): boolean {
 	return (
-		(row.queue === QUEUE.DB && ['broadcastActivity', 'deliverAccountUpdate', 'scheduleNoteDraft'].includes(row.name)) ||
+		(row.queue === QUEUE.DB &&
+			['broadcastActivity', 'deliverAccountUpdate', 'deliverQuestionUpdate', 'scheduleNoteDraft'].includes(row.name)) ||
 		hasExecutionWaiter(row)
 	);
 }
@@ -157,7 +159,8 @@ export function parseBroadcastActivityData(value: unknown): DbBroadcastActivityD
 		isRecord(value['activity']) &&
 		isInboxList(value['inboxes']) &&
 		isInboxList(value['sharedInboxes']) &&
-		isInboxList(value['relayInboxes'])
+		isInboxList(value['relayInboxes']) &&
+		(value['orderingGroup'] === undefined || typeof value['orderingGroup'] === 'string')
 		? (value as DbBroadcastActivityData)
 		: null;
 }
@@ -217,6 +220,8 @@ function parseDbJobData(name: OutboxDbJobName, value: SerializedDbJobData): DbJo
 			return isRecord(value['user']) && typeof value['user']['id'] === 'string'
 				? (value as DbJobMap['deliverAccountUpdate'])
 				: null;
+		case 'deliverQuestionUpdate':
+			return typeof value['noteId'] === 'string' ? (value as DbJobMap['deliverQuestionUpdate']) : null;
 		case 'broadcastActivity':
 			// 本文と宛先は、実行時に SQL の行から読む。
 			return parseBroadcastActivityData(value) == null ? null : {};
@@ -271,6 +276,7 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			'acceptAllFollowRequests',
 			'broadcastActivity',
 			'deliverAccountUpdate',
+			'deliverQuestionUpdate',
 			'scheduleNoteDraft',
 			'notePostCreate',
 		].includes(row.name)
@@ -341,6 +347,8 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			return { name, data: parsedData as DbJobMap['broadcastActivity'], opts };
 		case 'deliverAccountUpdate':
 			return { name, data: parsedData as DbJobMap['deliverAccountUpdate'], opts };
+		case 'deliverQuestionUpdate':
+			return { name, data: parsedData as DbJobMap['deliverQuestionUpdate'], opts };
 		case 'scheduleNoteDraft':
 			return { name, data: parsedData as DbJobMap['scheduleNoteDraft'], opts };
 		case 'notePostCreate':
@@ -515,7 +523,7 @@ export async function enqueueDbJobInOutbox<K extends OutboxDbJobName>(
 	data: OutboxDbDataMap[K],
 	opts: Bull.BulkJobOptions,
 	/** 同じ key の仕事を 1 つずつ順に実行する。subject も同じなら、まだ実行していない古い仕事は新しい仕事に置き換わる。 */
-	ordering?: { key: string; subject: string },
+	ordering?: { key: string; subject: string | null },
 ): Promise<string> {
 	const id = genId();
 	if (ordering != null) await lockOrderingKey(db, ordering.key);
@@ -864,8 +872,23 @@ async function lockOrderingKey(db: MiDrizzleDatabase, orderingKey: string): Prom
 function isOutdatedBy(older: QueueOutboxRow, newer: QueueOutboxRow): boolean {
 	return (
 		(older.orderingSubject != null && older.orderingSubject === newer.orderingSubject) ||
-		cancelsRelation(older) !== cancelsRelation(newer)
+		cancelsRelation(older) !== cancelsRelation(newer) ||
+		(pinnedNoteOf(older) != null && pinnedNoteOf(older) === pinnedNoteOf(newer))
 	);
+}
+
+/**
+ * ピン留めの追加 (Add) と解除 (Remove) の対象の投稿。ほかの活動なら null。
+ * 相手のピン留めには上限があり、途中の解除を省くと次の追加が入らないので、対象を orderingSubject にして
+ * 古い操作を省くことはせず、失敗が確定した操作の再試行だけを、同じ投稿の新しい操作と比べて断る。
+ */
+function pinnedNoteOf(row: QueueOutboxRow): string | null {
+	const activity: unknown = JSON.parse(parseDeliverOutboxJob(row)?.data.content ?? 'null');
+	return isRecord(activity) &&
+		(activity['type'] === 'Add' || activity['type'] === 'Remove') &&
+		typeof activity['object'] === 'string'
+		? activity['object']
+		: null;
 }
 
 /** 関係を取り消す活動 (Undo、Reject) の配送か。そうでなければ、関係を作る活動 (Follow、Accept、Block)。 */

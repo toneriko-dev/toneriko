@@ -13,14 +13,15 @@ import { fetchNoteByIdAndUserIdFromDatabase } from '@/core/note/note-store.js';
 import type { Config } from '@/config.js';
 import { misskeyId } from '@/misc/zod-params.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
+import type { MiNote } from '@/models/Note.js';
+import type { MiDrizzleDatabase } from '@/drizzle.js';
 import { genId } from '@/misc/id/gen-id.js';
 import { ApiError } from '../error.js';
 import { genLocalUserUri } from '../user/following.js';
 import {
 	addActivityContext,
-	deliverNoteActivity,
-	deliverToRelays,
-	renderOnce,
+	enqueueActivityBroadcastInOutbox,
+	publishActivityBroadcastAfterCommit,
 } from '../../../core/activitypub/notes-ap.js';
 import type { RelayDeliverDependencies } from '../../../core/activitypub/notes-ap.js';
 import { fetchRolePolicies } from '../../../core/role/role-policy.js';
@@ -87,24 +88,31 @@ function renderRemove(
 	return { type: 'Remove', actor: genLocalUserUri(config, user.id), target, object };
 }
 
-async function deliverPinnedChange(
-	deps: AccountPinDependencies,
-	user: MiLocalUser,
-	noteId: string,
+/**
+ * ピン留めの変更をフォロワーとリレーに届ける予定を、変更と同じ transaction で保存する。連合しない投稿なら null。
+ * 相手のピン留めには上限があり、順番が変わると追加が入らないことがあるので、利用者ごとに変更した順で届ける。
+ */
+async function enqueuePinnedChangeInOutbox(
+	db: MiDrizzleDatabase,
+	config: Pick<Config, 'instance'>,
+	user: { id: MiUser['id']; host: MiUser['host'] },
+	note: MiNote,
 	isAddition: boolean,
-): Promise<void> {
-	const target = `${deps.config.instance.url}/users/${user.id}/collections/featured`;
-	const item = `${deps.config.instance.url}/notes/${noteId}`;
-	const content = renderOnce(() =>
-		addActivityContext(
-			deps.config,
-			isAddition ? renderAdd(deps.config, user, target, item) : renderRemove(deps.config, user, target, item),
+): Promise<string | null> {
+	if (user.host != null || note.localOnly || (note.visibility !== 'public' && note.visibility !== 'home')) return null;
+	const target = `${config.instance.url}/users/${user.id}/collections/featured`;
+	const item = `${config.instance.url}/notes/${note.id}`;
+	return await enqueueActivityBroadcastInOutbox(db, {
+		user,
+		activity: addActivityContext(
+			config,
+			isAddition ? renderAdd(config, user, target, item) : renderRemove(config, user, target, item),
 		),
-	);
-
-	await deliverNoteActivity(deps, user, content, { directRecipients: [], deliverToFollowers: true });
-	// リレー配信は fire-and-forget とし、ピン留め処理の完了を待たせない。
-	void deliverToRelays(deps, { id: user.id, host: null }, content).catch(() => {});
+		// home の投稿でも、ピン留めの一覧は公開なので、リレーにも届ける。
+		visibility: 'public',
+		directRecipients: [],
+		orderingGroup: `pinning:${user.id}`,
+	});
 }
 
 export async function addPinned(deps: AccountPinDependencies, user: MiUser, noteId: string): Promise<void> {
@@ -114,25 +122,26 @@ export async function addPinned(deps: AccountPinDependencies, user: MiUser, note
 	}
 
 	const policies = await fetchRolePolicies(deps, user);
-	const result = await createUserNotePiningWithinLimitInDatabase(
-		deps.db,
-		{
-			id: genId(),
-			userId: user.id,
-			noteId: note.id,
-		},
-		policies.pinLimit,
-	);
-	if (result === 'limitExceeded') {
-		throw iPinLimitExceededError();
-	}
-	if (result === 'alreadyPinned') {
-		throw iPinAlreadyPinnedError();
-	}
-
-	if (user.host == null && !note.localOnly && (note.visibility === 'public' || note.visibility === 'home')) {
-		void deliverPinnedChange(deps, user as MiLocalUser, note.id, true).catch(() => {});
-	}
+	const outboxId = await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		const result = await createUserNotePiningWithinLimitInDatabase(
+			tx,
+			{
+				id: genId(),
+				userId: user.id,
+				noteId: note.id,
+			},
+			policies.pinLimit,
+		);
+		if (result === 'limitExceeded') {
+			throw iPinLimitExceededError();
+		}
+		if (result === 'alreadyPinned') {
+			throw iPinAlreadyPinnedError();
+		}
+		return await enqueuePinnedChangeInOutbox(tx, deps.config, user, note, true);
+	});
+	if (outboxId != null) publishActivityBroadcastAfterCommit(deps, outboxId);
 }
 
 export async function removePinned(
@@ -145,11 +154,12 @@ export async function removePinned(
 		throw iUnpinNoSuchNoteError();
 	}
 
-	await deleteUserNotePiningFromDatabase(deps.db, { userId: user.id, noteId: note.id });
-
-	if (user.host == null && !note.localOnly && (note.visibility === 'public' || note.visibility === 'home')) {
-		void deliverPinnedChange(deps, user as MiLocalUser, note.id, false).catch(() => {});
-	}
+	const outboxId = await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		await deleteUserNotePiningFromDatabase(tx, { userId: user.id, noteId: note.id });
+		return await enqueuePinnedChangeInOutbox(tx, deps.config, user, note, false);
+	});
+	if (outboxId != null) publishActivityBroadcastAfterCommit(deps, outboxId);
 }
 
 export async function handleApiIPin(

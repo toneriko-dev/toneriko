@@ -57,7 +57,7 @@ import {
 import type { ApResolveDependencies } from './ap-resolve.js';
 import { extractEmojis, fetchPerson, resolveImage, resolvePerson } from './ap-person.js';
 import type { ApPersonDependencies } from './ap-person.js';
-import { deliverQuestionUpdate } from '../../../core/activitypub/notes-ap.js';
+import { enqueueQuestionUpdateInOutbox, publishQuestionUpdateAfterCommit } from '../../../core/activitypub/notes-ap.js';
 import { createNote, prepareRemoteNoteEdit, updateHashtagsRankings } from '@/core/note/note-creation-service.js';
 import { recordHashtagUsagesInDatabase } from '@/core/hashtag/hashtag-store.js';
 import { updateDriveFileInDatabase } from '@/core/drive/drive-file-store.js';
@@ -302,7 +302,7 @@ export async function updateQuestionFromAp(
 }
 
 /**
- * AP由来の投票。配送は呼び出し元で行う。
+ * AP由来の投票。結果を届ける予定も、投票と同じ transaction で保存する。
  * REST の notes/polls/vote と同じく、ブロック・公開範囲を見てから、投票者とノートの組でロックして
  * 既存の票を読み直す。投票ノートの URI ごとの inbox ロックだけでは、別々の URI で同時に届いた
  * 単一選択の票が両方とも入る。
@@ -315,7 +315,7 @@ export async function voteFromAp(deps: ApNoteDependencies, actor: MiUser, note: 
 		throw new Error('poll is not visible to the voter');
 	}
 
-	await deps.db.transaction(async (transaction) => {
+	const questionUpdateOutboxId = await deps.db.transaction(async (transaction) => {
 		const db = transaction as typeof deps.db;
 		await db.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${note.id}), hashtext(${actor.id}))`);
 		const poll = await fetchPollByNoteIdOrFailFromDatabase(db, note.id);
@@ -340,9 +340,11 @@ export async function voteFromAp(deps: ApNoteDependencies, actor: MiUser, note: 
 		});
 
 		await incrementPollVoteInDatabase(db, poll.noteId, choice);
+		return await enqueueQuestionUpdateInOutbox(db, deps.config, note);
 	});
 
 	deps.publishNoteStream?.(note, 'pollVoted', { choice, userId: actor.id });
+	if (questionUpdateOutboxId != null) publishQuestionUpdateAfterCommit(deps, questionUpdateOutboxId);
 }
 
 /** ノートの本文を MFM で取り出す。Misskey 系の元の MFM があればそれを、無ければ HTML から変換する。 */
@@ -513,7 +515,6 @@ export async function createNoteFromAp(
 				return null;
 			} else if (index !== -1) {
 				await voteFromAp(deps, actor, reply, index);
-				void deliverQuestionUpdate(deps, reply.id).catch(() => {});
 			}
 			return null;
 		}

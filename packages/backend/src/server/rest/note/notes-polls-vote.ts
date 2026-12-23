@@ -14,6 +14,7 @@ import { createPollVoteInDatabase, listPollVotesByNoteAndUserFromDatabase } from
 import { fetchUserByIdOrFailFromDatabase } from '@/core/user/user-store.js';
 import { createDeliverJob } from '@/core/queue/deliver-queue.js';
 import { commitWithDeliveries } from '@/core/queue/queue-outbox-store.js';
+import type { DbQueue } from '@/core/queue/queues.js';
 import type { IActivity } from '@/core/activitypub/type.js';
 import { genId } from '@/misc/id/gen-id.js';
 import { misskeyId } from '@/misc/zod-params.js';
@@ -21,7 +22,12 @@ import type { MiLocalUser } from '@/models/User.js';
 import { ApiError } from '../error.js';
 import { isNoteContentVisibleForMe } from './note.js';
 import type { NoteDependencies } from '../../../core/note/note-packing.js';
-import { addActivityContext, deliverQuestionUpdate, renderVote } from '../../../core/activitypub/notes-ap.js';
+import {
+	addActivityContext,
+	enqueueQuestionUpdateInOutbox,
+	publishQuestionUpdateAfterCommit,
+	renderVote,
+} from '../../../core/activitypub/notes-ap.js';
 import type { NoteApDependencies, RelayDeliverDependencies } from '../../../core/activitypub/notes-ap.js';
 import type { NoteStreamPublisher } from '../../../core/events.js';
 import { parseApiParams } from '../validation.js';
@@ -30,6 +36,7 @@ import type { Params } from '../validation.js';
 export type NotesPollsVoteDependencies = RelayDeliverDependencies &
 	NoteDependencies & {
 		config: NoteApDependencies['config'];
+		dbQueue: DbQueue;
 		publishNoteStream?: NoteStreamPublisher;
 	};
 
@@ -64,7 +71,7 @@ export async function handleApiNotesPollsVote(
 	}
 
 	const pollOwner = note.userHost == null ? null : await fetchUserByIdOrFailFromDatabase(deps.db, note.userId);
-	await commitWithDeliveries(deps, async (transaction, enqueueDelivery) => {
+	const questionUpdateOutboxId = await commitWithDeliveries(deps, async (transaction, enqueueDelivery) => {
 		await transaction.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${note.id}), hashtext(${me.id}))`);
 		const poll = await fetchPollByNoteIdOrFailFromDatabase(transaction, note.id);
 		const createdAt = new Date();
@@ -96,6 +103,7 @@ export async function handleApiNotesPollsVote(
 				createDeliverJob(deps.config, me, activity as unknown as IActivity, pollOwner.inbox, false),
 			);
 		}
+		return await enqueueQuestionUpdateInOutbox(transaction, deps.config, note);
 	});
 
 	deps.publishNoteStream?.(note, 'pollVoted', {
@@ -103,5 +111,5 @@ export async function handleApiNotesPollsVote(
 		userId: me.id,
 	});
 
-	void deliverQuestionUpdate(deps, note.id).catch(() => {});
+	if (questionUpdateOutboxId != null) publishQuestionUpdateAfterCommit(deps, questionUpdateOutboxId);
 }

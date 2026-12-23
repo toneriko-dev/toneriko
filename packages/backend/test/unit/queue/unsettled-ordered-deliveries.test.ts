@@ -66,7 +66,7 @@ describe('終わっていないフォローやブロックの配送の確認', (
 
 	test('順番を記録していない行と、ほかの版では実行できない仕事も数える', async () => {
 		await enqueueDeliverJobInOutbox(runtime.db, createJob('Accept'));
-		for (const name of ['broadcastActivity', 'deliverAccountUpdate', 'scheduleNoteDraft']) {
+		for (const name of ['broadcastActivity', 'deliverAccountUpdate', 'deliverQuestionUpdate', 'scheduleNoteDraft']) {
 			const id = genId();
 			await runtime.db
 				.insert(queueOutbox)
@@ -76,6 +76,7 @@ describe('終わっていないフォローやブロックの配送の確認', (
 			{ place: 'outbox', state: 'ready', type: 'Accept', count: 1 },
 			{ place: 'outbox', state: 'ready', type: 'broadcastActivity', count: 1 },
 			{ place: 'outbox', state: 'ready', type: 'deliverAccountUpdate', count: 1 },
+			{ place: 'outbox', state: 'ready', type: 'deliverQuestionUpdate', count: 1 },
 			{ place: 'outbox', state: 'ready', type: 'scheduleNoteDraft', count: 1 },
 		]);
 	});
@@ -93,6 +94,14 @@ describe('終わっていないフォローやブロックの配送の確認', (
 	test('遅延中のプロフィールの配送も数える', async () => {
 		await addDelayed([createJob('Update', { type: 'Person' }), createJob('Update', { type: 'Service' })]);
 		expect(await list()).toEqual([{ place: 'queue', state: 'delayed', type: 'Update (プロフィール)', count: 2 }]);
+	});
+
+	test('遅延中のピン留めの追加と解除も数える', async () => {
+		await addDelayed([createJob('Add'), createJob('Remove')]);
+		expect((await list()).sort((a, b) => a.type.localeCompare(b.type))).toEqual([
+			{ place: 'queue', state: 'delayed', type: 'Add', count: 1 },
+			{ place: 'queue', state: 'delayed', type: 'Remove', count: 1 },
+		]);
 	});
 
 	test('すぐに実行を待つ配送と、解除の配送も数える', async () => {
