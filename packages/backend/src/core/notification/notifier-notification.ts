@@ -17,7 +17,11 @@ import { deliverNotification, xaddNotification } from './notification.js';
 import { packNotification } from './notification-packing.js';
 import type { NotificationsListDependencies } from './notification-packing.js';
 
-type NotifierNotificationType = 'follow' | 'receiveFollowRequest' | 'followRequestAccepted';
+type NotifierNotificationType =
+	| 'follow'
+	| 'receiveFollowRequest'
+	| 'followRequestAccepted'
+	| 'chatRoomInvitationReceived';
 
 type NotifierNotification = Extract<MiNotification, { type: NotifierNotificationType }>;
 
