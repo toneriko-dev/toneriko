@@ -111,11 +111,10 @@ import type { MiNotification } from '@/models/Notification.js';
 import { fetchRolePolicies, fetchUserRoles, ROLES_VERSION_MEMO_KEY } from '@/core/role/role-policy.js';
 import type { RolePolicyDependencies } from '@/core/role/role-policy.js';
 import { memoizeInRequest } from '@/misc/request-scope.js';
-import { pushSwNotification } from '@/core/notification/push-notification.js';
 import type { PushNotificationDependencies } from '@/core/notification/push-notification.js';
 import { packNotification } from '@/core/notification/notification-packing.js';
 import type { NotificationsListDependencies } from '@/core/notification/notification-packing.js';
-import { scheduleUnreadNotification, toXListId, xaddNotifications } from '@/core/notification/notification.js';
+import { deliverNotification, toXListId, xaddNotifications } from '@/core/notification/notification.js';
 import type { NotificationDependencies } from '@/core/notification/notification.js';
 import { packUserLite } from '@/core/user/user-packing.js';
 import type {
@@ -514,10 +513,10 @@ async function createNoteNotifications(
 					},
 				);
 				if (packed != null) {
-					deps.publishMainStream?.(item.request.notifieeId, 'notification', packed);
-					void pushSwNotification(pushDeps, item.request.notifieeId, 'notification', packed);
 					// 保存は通知の ID から決まるストリーム ID で行う (xaddNotifications)。
-					scheduleUnreadNotification(deps, item.request.notifieeId, toXListId(item.notification.id), packed);
+					await deliverNotification(deps, item.request.notifieeId, toXListId(item.notification.id), packed, {
+						pushDeps,
+					});
 				}
 			}),
 		);

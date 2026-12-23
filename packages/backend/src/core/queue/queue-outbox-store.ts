@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { aliasedTable, and, desc, eq, getTableName, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
+import { aliasedTable, and, desc, eq, getTableName, gt, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
 import { defineQueryPlan } from '@/db/prepared.js';
+import { UnrecoverableError } from 'bullmq';
 import type * as Bull from 'bullmq';
 import type * as Redis from 'ioredis';
 import { addDbJobs, addDeliverJobs } from '@/core/queue/queues.js';
@@ -18,6 +19,7 @@ import type {
 	QueueOutboxRow,
 } from '@/db/schema/queue-outbox.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
+import { acquireAdvisoryTransactionLockInDatabase } from '@/misc/db-advisory-lock.js';
 import { genId } from '@/misc/id/gen-id.js';
 import { trackPromise } from '@/misc/promise-tracker.js';
 import { QUEUE } from '@/core/queue/const.js';
@@ -803,6 +805,7 @@ export async function enqueueDeliverJobInOutbox(
 	} = {},
 ): Promise<string> {
 	const id = genId();
+	if (options.orderingKey != null) await lockOrderingKey(db, options.orderingKey);
 	await db.insert(queueOutbox).values({
 		id,
 		queue: QUEUE.DELIVER,
@@ -813,7 +816,7 @@ export async function enqueueDeliverJobInOutbox(
 			? {}
 			: {
 					orderingKey: options.orderingKey,
-					orderingSequence: sql`nextval(${queueOutboxOrderingSequence.seqName}::regclass)`,
+					orderingSequence: nextOrderingSequence,
 					orderingSubject: orderingSubjectOf(job.data.content),
 				}),
 		data: { name: job.name, data: job.data },
@@ -821,6 +824,33 @@ export async function enqueueDeliverJobInOutbox(
 		externalJobId: `outbox-${id}`,
 	});
 	return id;
+}
+
+/*
+ * 同じ orderingKey の配送は、次の規則で送る。
+ * 1. 番号は、キーをロックして末尾に付ける。古い番号の行は減るだけなので、先頭かどうかの判定は後から覆らない。
+ * 2. 発行するのは、失敗が確定した行を除いて先頭の行だけ。
+ * 3. 対象が同じ新しい行があれば、古い行は発行も再試行もせず、キューから外せたら消す。
+ * 4. 失敗が確定した行の再試行は、末尾に並び直す。新しい行と食い違うなら再試行しない。
+ */
+const nextOrderingSequence = sql`nextval(${queueOutboxOrderingSequence.seqName}::regclass)`;
+
+async function lockOrderingKey(db: MiDrizzleDatabase, orderingKey: string): Promise<void> {
+	await acquireAdvisoryTransactionLockInDatabase(db, 'queue-outbox-ordering', orderingKey);
+}
+
+/** 古い配送を今から送ると、新しい配送が相手に伝える結果を変えてしまうか。 */
+function isOutdatedBy(older: QueueOutboxRow, newer: QueueOutboxRow): boolean {
+	return (
+		(older.orderingSubject != null && older.orderingSubject === newer.orderingSubject) ||
+		cancelsRelation(older) !== cancelsRelation(newer)
+	);
+}
+
+/** 関係を取り消す活動 (Undo、Reject) の配送か。そうでなければ、関係を作る活動 (Follow、Accept、Block)。 */
+function cancelsRelation(row: QueueOutboxRow): boolean {
+	const activity: unknown = JSON.parse(parseDeliverOutboxJob(row)?.data.content ?? 'null');
+	return isRecord(activity) && (activity['type'] === 'Undo' || activity['type'] === 'Reject');
 }
 
 /** 操作の対象になる元の活動の ID。Follow と、それを指す Undo・Accept・Reject は同じ値になる。 */
@@ -980,10 +1010,13 @@ async function claimReadyRows(db: MiDrizzleDatabase, outboxId?: string): Promise
 			${queueOutbox.orderingKey} IS NULL
 			OR NOT EXISTS (
 				SELECT 1 FROM "queue_outbox" AS sibling
-				WHERE sibling."orderingKey" = ${queueOutbox.orderingKey}
-					AND sibling."id" <> ${queueOutbox.id}
-					AND sibling."state" <> 'deadLetter'
-					AND (sibling."orderingSequence" < ${queueOutbox.orderingSequence} OR sibling."state" <> 'ready')
+				WHERE sibling."orderingKey" = ${queueOutbox.orderingKey} AND (
+					(sibling."orderingSequence" < ${queueOutbox.orderingSequence} AND sibling."state" <> 'deadLetter')
+					OR (
+						sibling."orderingSequence" > ${queueOutbox.orderingSequence}
+						AND sibling."orderingSubject" = ${queueOutbox.orderingSubject}
+					)
+				)
 			)
 		)`,
 				),
@@ -1222,9 +1255,8 @@ async function publishClaimedDeliverRows(
 }
 
 /**
- * 同じ対象への新しい操作 (フォローの解除など) に置き換わった、送っていない配送を取り除く。
- * 古い操作の再試行を待たずに新しい操作を送れる。対象が違う操作は、相手がそれぞれの返事や解除を待つので残す。
- * 送信中のジョブはキューのロックで削除できないので、その試行が終わるまで残り、新しい操作の発行も待つ (claimReadyRows)。
+ * 同じ対象への新しい操作 (フォローの解除など) に置き換わった配送を取り除き、再試行を待たずに新しい操作を送る。
+ * 送信中のジョブはキューのロックで削除できないので、その試行が終わるまで残り、新しい操作の発行も待つ。
  */
 async function removeSupersededDeliveries(db: MiDrizzleDatabase, deliverQueue: DeliverQueue): Promise<void> {
 	// 新しい操作は発行されるまで ready に留まるので、件数の少ない ready の行から探す。
@@ -1239,6 +1271,7 @@ async function removeSupersededDeliveries(db: MiDrizzleDatabase, deliverQueue: D
 				isNotNull(queueOutbox.orderingKey),
 				eq(older.orderingSubject, queueOutbox.orderingSubject),
 				lt(older.orderingSequence, queueOutbox.orderingSequence),
+				sql`(${older.leaseExpiresAt} IS NULL OR ${older.leaseExpiresAt} <= CURRENT_TIMESTAMP)`,
 			),
 		)
 		.limit(READY_BATCH_SIZE);
@@ -1343,28 +1376,37 @@ async function restorePublishedRows(db: MiDrizzleDatabase, rows: QueueOutboxRow[
 }
 
 /**
- * 終わった配送の行を消し、ジョブの清掃を登録する。同じ orderingKey の、管理者が再試行できる古い失敗も消す。
- * 新しい操作が届いた後に送ると、相手の状態を古い操作へ戻してしまう。
+ * 終わった配送 (届いた、または管理者が破棄した) の行を消し、ジョブの清掃を登録する。
+ * それより古い失敗のうち、今から送ると終わった配送と食い違うものも、再試行できないように一緒に消す。
  */
-async function acknowledgeDeliveries(db: MiDrizzleDatabase, ids: string[], cleanupDelayMs = 0): Promise<void> {
+export async function settleDeliveries(db: MiDrizzleDatabase, ids: string[], cleanupDelayMs = 0): Promise<void> {
 	if (ids.length === 0) return;
-	const completed = await db
+	const settled = await db
 		.delete(queueOutbox)
 		.where(and(inArray(queueOutbox.id, ids), eq(queueOutbox.queue, QUEUE.DELIVER)))
 		.returning();
-	await enqueueDeliveryQueueCleanupInDatabase(db, completed.map(outboxJobId), cleanupDelayMs);
-	for (const { orderingKey, orderingSequence } of completed) {
-		if (orderingKey == null || orderingSequence == null) continue;
-		await db
-			.delete(queueOutbox)
+	const outdated: QueueOutboxRow[] = [];
+	for (const row of settled) {
+		if (row.orderingKey == null || row.orderingSequence == null) continue;
+		const failures = await db
+			.select()
+			.from(queueOutbox)
 			.where(
 				and(
-					eq(queueOutbox.orderingKey, orderingKey),
-					lt(queueOutbox.orderingSequence, orderingSequence),
-					inArray(queueOutbox.state, ['ready', 'deadLetter']),
+					eq(queueOutbox.orderingKey, row.orderingKey),
+					lt(queueOutbox.orderingSequence, row.orderingSequence),
+					eq(queueOutbox.state, 'deadLetter'),
 				),
-			);
+			)
+			// 終わった行もこの行も新しい順にロックし、同じ相手の別の行を同時に終わらせてもデッドロックさせない。
+			.orderBy(desc(queueOutbox.orderingSequence))
+			.for('update');
+		outdated.push(...failures.filter((failure) => isOutdatedBy(failure, row)));
 	}
+	const outdatedIds = outdated.map((row) => row.id);
+	if (outdatedIds.length > 0) await db.delete(queueOutbox).where(inArray(queueOutbox.id, outdatedIds));
+	await enqueueDeliveryQueueCleanupInDatabase(db, settled.map(outboxJobId), cleanupDelayMs);
+	await enqueueDeliveryQueueCleanupInDatabase(db, outdated.map(outboxJobId));
 }
 
 /**
@@ -1388,8 +1430,9 @@ export async function runOutboxDelivery(
 		}
 	};
 	const row = await fetchQueueOutboxByIdFromDatabase(db, outboxId);
-	// 記録の後、ジョブが終わる前に止まると、キューが同じジョブをもう一度渡す。後の操作を追い越さないよう送らない。
-	if (row == null || row.state === 'deadLetter') return 'skip (already settled)';
+	// 記録の後、ジョブが終わる前に止まると、キューが同じジョブをもう一度渡す。送らずに、記録と同じ結果で終える。
+	if (row == null) return 'skip (already settled)';
+	if (row.state === 'deadLetter') throw new UnrecoverableError(row.lastError?.message ?? 'Delivery failed');
 	let result: string;
 	try {
 		result = await deliver();
@@ -1426,7 +1469,7 @@ export async function runOutboxDelivery(
 	await record(
 		async () =>
 			await db.transaction(async (transaction) => {
-				await acknowledgeDeliveries(transaction as MiDrizzleDatabase, [outboxId], ACTIVE_JOB_CLEANUP_DELAY_MS);
+				await settleDeliveries(transaction as MiDrizzleDatabase, [outboxId], ACTIVE_JOB_CLEANUP_DELAY_MS);
 			}),
 	);
 	return result;
@@ -1484,7 +1527,7 @@ async function reconcilePublishedDeliveries(
 				}
 			}
 
-			await acknowledgeDeliveries(
+			await settleDeliveries(
 				db,
 				completed.map((row) => row.id),
 			);
@@ -1618,27 +1661,47 @@ export async function fetchQueueOutboxStats(db: MiDrizzleDatabase): Promise<{
 	};
 }
 
+/** 失敗が確定した仕事を、もう一度発行できるようにする。後の操作と食い違う配送なら、何もせず false を返す。 */
 export async function retryDeadLetterOutboxInDatabase(
 	db: MiDrizzleDatabase,
 	id: string,
 	revision: number,
 ): Promise<boolean> {
-	const rows = await db
-		.update(queueOutbox)
-		.set({
-			state: 'ready',
-			availableAt: new Date(),
-			pollIntervalMs: 1000,
-			deadLetterReason: null,
-			lastError: null,
-			leaseToken: null,
-			leaseExpiresAt: null,
-			updatedAt: new Date(),
-			revision: sql`${queueOutbox.revision} + 1`,
-		})
-		.where(and(eq(queueOutbox.id, id), eq(queueOutbox.state, 'deadLetter'), eq(queueOutbox.revision, revision)))
-		.returning({ id: queueOutbox.id });
-	return rows.length > 0;
+	return await db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		const [row] = await tx
+			.select()
+			.from(queueOutbox)
+			.where(and(eq(queueOutbox.id, id), eq(queueOutbox.state, 'deadLetter'), eq(queueOutbox.revision, revision)))
+			.for('update');
+		if (row == null) return false;
+		if (row.orderingKey != null && row.orderingSequence != null) {
+			await lockOrderingKey(tx, row.orderingKey);
+			const newer = await tx
+				.select()
+				.from(queueOutbox)
+				.where(
+					and(eq(queueOutbox.orderingKey, row.orderingKey), gt(queueOutbox.orderingSequence, row.orderingSequence)),
+				);
+			if (newer.some((other) => isOutdatedBy(row, other))) return false;
+		}
+		await tx
+			.update(queueOutbox)
+			.set({
+				state: 'ready',
+				availableAt: new Date(),
+				pollIntervalMs: 1000,
+				deadLetterReason: null,
+				lastError: null,
+				leaseToken: null,
+				leaseExpiresAt: null,
+				updatedAt: new Date(),
+				revision: sql`${queueOutbox.revision} + 1`,
+				...(row.orderingKey == null ? {} : { orderingSequence: nextOrderingSequence }),
+			})
+			.where(eq(queueOutbox.id, id));
+		return true;
+	});
 }
 
 export async function abandonDeadLetterOutboxInDatabase(
