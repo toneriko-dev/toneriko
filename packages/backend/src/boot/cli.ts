@@ -9,6 +9,8 @@ import { createBunSqlDatabase, createBunSqlClient } from '@/db/bun-sql.js';
 import { updateMetaInDatabase } from '@/core/meta/meta-store.js';
 import { createRedisForPub } from '@/runtime-dependencies.js';
 import { createEventPublishers } from '@/core/events.js';
+import { createDeliverQueue } from '@/core/queue/queues.js';
+import { listUnsettledOrderedDeliveries } from '@/core/queue/unsettled-ordered-deliveries.js';
 
 process.title = 'Toneriko CLI';
 
@@ -85,6 +87,23 @@ async function resetCaptcha(): Promise<void> {
 	}
 }
 
+/** 残っていれば false を返す。 */
+async function checkUnsettledDeliveries(): Promise<boolean> {
+	const config = loadConfig();
+	const pool = createBunSqlClient(config);
+	const deliverQueue = createDeliverQueue(config);
+	try {
+		await deliverQueue.waitUntilReady();
+		const unsettled = await listUnsettledOrderedDeliveries(createBunSqlDatabase(pool, config), deliverQueue);
+		for (const { place, state, type, count } of unsettled) console.log(`${place} ${state} ${type}: ${count}`);
+		console.log(unsettled.length === 0 ? 'No unsettled deliveries.' : 'Unsettled deliveries remain.');
+		return unsettled.length === 0;
+	} finally {
+		await deliverQueue.close();
+		await pool.close();
+	}
+}
+
 const command = process.argv[2] ?? 'help';
 
 switch (command) {
@@ -95,6 +114,7 @@ switch (command) {
 		console.log('  config validate - Validates the effective server configuration');
 		console.log('  config show - Prints the effective configuration with secrets redacted');
 		console.log('  config doctor - Checks PostgreSQL and Valkey connectivity');
+		console.log('  queue unsettled - Counts unfinished follow and block deliveries, and fails if any remain');
 		break;
 	}
 	case 'ping': {
@@ -121,6 +141,14 @@ switch (command) {
 				console.error('Use config validate, config show, or config doctor.');
 				process.exit(1);
 		}
+		break;
+	}
+	case 'queue': {
+		if (process.argv[3] !== 'unsettled') {
+			console.error('Use queue unsettled.');
+			process.exit(1);
+		}
+		if (!(await checkUnsettledDeliveries())) process.exit(1);
 		break;
 	}
 	default: {

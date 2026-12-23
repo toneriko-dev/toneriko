@@ -818,7 +818,7 @@ export async function enqueueDeliverJobInOutbox(
  * 同じ orderingKey の配送は、次の規則で送る。
  * 1. 番号は、キーをロックして末尾に付ける。古い番号の行は減るだけなので、先頭かどうかの判定は後から覆らない。
  * 2. 発行するのは、失敗が確定した行を除いて先頭の行だけ。
- * 3. 対象が同じ新しい行があれば、古い行は発行も再試行もせず、キューから外せたら消す。
+ * 3. 対象が同じ新しい行があれば、古い行は発行も再試行もせずに消す。発行済みのジョブも、送信を始める前に確かめる。
  * 4. 失敗が確定した行の再試行は、末尾に並び直す。新しい行と食い違うなら再試行しない。
  */
 const nextOrderingSequence = sql`nextval(${queueOutboxOrderingSequence.seqName}::regclass)`;
@@ -1398,6 +1398,32 @@ export async function settleDeliveries(db: MiDrizzleDatabase, ids: string[], cle
 }
 
 /**
+ * 対象が同じ新しい操作があれば、送っていない古い行を消し、ジョブの清掃を登録する。
+ * 相手には何も伝えていないので、settleDeliveries とは違って、ほかの対象の失敗は残す。
+ */
+async function discardSupersededDelivery(db: MiDrizzleDatabase, id: string): Promise<boolean> {
+	return await db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		const discarded = await tx
+			.delete(queueOutbox)
+			.where(
+				and(
+					eq(queueOutbox.id, id),
+					sql`EXISTS (
+						SELECT 1 FROM "queue_outbox" AS newer
+						WHERE newer."orderingKey" = ${queueOutbox.orderingKey}
+							AND newer."orderingSubject" = ${queueOutbox.orderingSubject}
+							AND newer."orderingSequence" > ${queueOutbox.orderingSequence}
+					)`,
+				),
+			)
+			.returning();
+		await enqueueDeliveryQueueCleanupInDatabase(tx, discarded.map(outboxJobId), ACTIVE_JOB_CLEANUP_DELAY_MS);
+		return discarded.length > 0;
+	});
+}
+
+/**
  * outbox から発行した配送を実行し、終了をジョブの終了より先に SQL へ記録する。
  * 通常の配送の件数制限はキュー全体の終了記録を消すので、キューに残る記録だけでは終わった配送を見分けられない。
  * SQL に記録できなければ、キューの記録から照合する。
@@ -1421,6 +1447,7 @@ export async function runOutboxDelivery(
 	// 記録の後、ジョブが終わる前に止まると、キューが同じジョブをもう一度渡す。送らずに、記録と同じ結果で終える。
 	if (row == null) return 'skip (already settled)';
 	if (row.state === 'deadLetter') throw new UnrecoverableError(row.lastError?.message ?? 'Delivery failed');
+	if (row.orderingKey != null && (await discardSupersededDelivery(db, row.id))) return 'skip (superseded)';
 	let result: string;
 	try {
 		result = await deliver();
