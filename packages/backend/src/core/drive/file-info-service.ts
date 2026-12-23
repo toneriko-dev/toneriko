@@ -326,8 +326,9 @@ export function createFileInfoService(aiService: AiService, loggerService: Logge
 						if (index !== targetIndex) {
 							continue;
 						}
+						// 0, 1, 2, 3, 5, 8, … とフィボナッチ数の番号だけを選び、長い動画でも判定する枚数を抑える。
 						targetIndex = nextIndex;
-						nextIndex += index; // fibonacci sequence によってフレーム数制限を掛ける
+						nextIndex += Math.max(index, 1);
 						frameBuffers.push(await fs.promises.readFile(path));
 					} finally {
 						fs.promises.unlink(path);

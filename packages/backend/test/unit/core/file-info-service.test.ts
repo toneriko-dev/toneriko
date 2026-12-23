@@ -4,12 +4,15 @@
  */
 
 import { fileURLToPath } from 'node:url';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
+import sharp from 'sharp';
 import { beforeAll, describe, expect, test } from 'vitest';
 import { createFileInfoService } from '@/core/drive/file-info-service.js';
 import type { FileInfo, FileInfoService } from '@/core/drive/file-info-service.js';
 import type { AiService } from '@/core/ai/ai-service.js';
 import { createLoggerService } from '@/core/logger-service.js';
+import { createTempDir } from '@/misc/create-temp.js';
+import { runFfmpeg } from '@/misc/ffmpeg.js';
 
 const _filename = fileURLToPath(import.meta.url);
 const _dirname = dirname(_filename);
@@ -173,6 +176,53 @@ describe('FileInfoService', () => {
 				height: 256,
 				orientation: 8,
 			});
+		});
+	});
+
+	describe('VIDEO', () => {
+		test('動画の判定に、3 枚目以降の候補もフィボナッチ数の番号で選ぶ', async () => {
+			const [directory, dispose] = await createTempDir();
+			try {
+				const path = join(directory, 'frames.avi');
+				// 全フレームが I フレームで、輝度 (60 + 番号 * 12) から番号が分かる動画。輝度 16〜235 は画像では 0〜255 になる。
+				await runFfmpeg([
+					'-f',
+					'lavfi',
+					'-i',
+					"color=gray:s=128x128:r=10:d=1.2,geq=lum='60+N*12':cb=128:cr=128",
+					'-c:v',
+					'mjpeg',
+					'-q:v',
+					'2',
+					path,
+				]);
+				const selected: number[] = [];
+				const service = createFileInfoService(
+					{
+						detectSensitive: async () => null,
+						detectSensitiveMany: async (sources: Buffer[]) => {
+							for (const source of sources) {
+								const { channels } = await sharp(source).stats();
+								const luminance = (channels[0]!.mean * 219) / 255 + 16;
+								selected.push(Math.round(luminance / 12) - 5);
+							}
+							// 後半の候補だけをセンシティブと判定する。
+							return selected.map((index) => [{ className: 'Porn', probability: index >= 2 ? 1 : 0 }]);
+						},
+					} as unknown as AiService,
+					createLoggerService(),
+				);
+
+				const info = await service.fetchFileInfo(path, {
+					skipSensitiveDetection: false,
+					enableSensitiveMediaDetectionForVideos: true,
+				});
+
+				expect(selected).toEqual([0, 1, 2, 3, 5, 8]);
+				expect(info.sensitive).toBe(true);
+			} finally {
+				dispose();
+			}
 		});
 	});
 
