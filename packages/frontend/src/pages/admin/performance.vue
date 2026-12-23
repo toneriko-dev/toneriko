@@ -108,12 +108,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 										<template #label><SearchLabel>{{ i18n.ts._controlPanel.perUserHomeTimelineCacheMax }}</SearchLabel><span v-if="fttForm.modifiedStates.perUserHomeTimelineCacheMax" class="_modified">{{ i18n.ts.modified }}</span></template>
 									</MkInput>
 								</SearchMarker>
-
-								<SearchMarker>
-									<MkInput v-model="fttForm.state.perUserListTimelineCacheMax" type="number">
-										<template #label><SearchLabel>{{ i18n.ts._controlPanel.perUserListTimelineCacheMax }}</SearchLabel><span v-if="fttForm.modifiedStates.perUserListTimelineCacheMax" class="_modified">{{ i18n.ts.modified }}</span></template>
-									</MkInput>
-								</SearchMarker>
 							</template>
 						</div>
 					</MkFolder>
@@ -238,7 +232,6 @@ const fttForm = useForm({
 	perLocalUserUserTimelineCacheMax: meta.perLocalUserUserTimelineCacheMax,
 	perRemoteUserUserTimelineCacheMax: meta.perRemoteUserUserTimelineCacheMax,
 	perUserHomeTimelineCacheMax: meta.perUserHomeTimelineCacheMax,
-	perUserListTimelineCacheMax: meta.perUserListTimelineCacheMax,
 }, async (state) => {
 	await os.apiWithDialog('admin/update-meta', {
 		enableFanoutTimeline: state.enableFanoutTimeline,
@@ -246,7 +239,6 @@ const fttForm = useForm({
 		perLocalUserUserTimelineCacheMax: state.perLocalUserUserTimelineCacheMax,
 		perRemoteUserUserTimelineCacheMax: state.perRemoteUserUserTimelineCacheMax,
 		perUserHomeTimelineCacheMax: state.perUserHomeTimelineCacheMax,
-		perUserListTimelineCacheMax: state.perUserListTimelineCacheMax,
 	});
 	fetchInstance(true);
 });
