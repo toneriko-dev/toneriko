@@ -442,4 +442,99 @@ describe('Streaming', () => {
 			server.close();
 		}
 	});
+
+	test('配信中に共有接続を解除しても、残りの受け手へ同じイベントを1回ずつ配送する', async () => {
+		const server = new WS('wss://misskey.test/streaming', { jsonProtocol: true });
+		const stream = new Stream('https://misskey.test', { token: 'TOKEN' });
+		const received: string[] = [];
+		const first = stream.useChannel('main');
+		const second = stream.useChannel('main');
+		const third = stream.useChannel('main');
+		first.on('meUpdated', () => {
+			received.push('first');
+			first.dispose();
+			first.dispose();
+		});
+		second.on('meUpdated', () => received.push('second'));
+		third.on('meUpdated', () => received.push('third'));
+
+		try {
+			await server.connected;
+			const connect = (await server.nextMessage) as { body: { id: string } };
+			const event = { type: 'channel', body: { id: connect.body.id, type: 'meUpdated', body: { id: 'foo' } } };
+
+			server.send(event);
+			expect(received).toEqual(['first', 'second', 'third']);
+
+			server.send(event);
+			expect(received).toEqual(['first', 'second', 'third', 'second', 'third']);
+		} finally {
+			second.dispose();
+			third.dispose();
+			stream.close();
+			server.close();
+		}
+	});
+
+	test('配信中に別の共有接続を解除すると、解除した受け手だけに届かない', async () => {
+		const server = new WS('wss://misskey.test/streaming', { jsonProtocol: true });
+		const stream = new Stream('https://misskey.test', { token: 'TOKEN' });
+		const received: string[] = [];
+		const first = stream.useChannel('main');
+		const second = stream.useChannel('main');
+		const third = stream.useChannel('main');
+		first.on('meUpdated', () => {
+			received.push('first');
+			second.dispose();
+		});
+		second.on('meUpdated', () => received.push('second'));
+		third.on('meUpdated', () => received.push('third'));
+
+		try {
+			await server.connected;
+			const connect = (await server.nextMessage) as { body: { id: string } };
+			server.send({ type: 'channel', body: { id: connect.body.id, type: 'meUpdated', body: { id: 'foo' } } });
+			expect(received).toEqual(['first', 'third']);
+		} finally {
+			first.dispose();
+			third.dispose();
+			stream.close();
+			server.close();
+		}
+	});
+
+	test('接続完了の通知中に共有接続を解除しても、残りの受け手へ通知する', async () => {
+		const server = new WS('wss://misskey.test/streaming', { jsonProtocol: true });
+		const stream = new Stream('https://misskey.test', { token: 'TOKEN' });
+		const notified: string[] = [];
+		const first = stream.useChannel('main');
+		const second = stream.useChannel('main');
+		const onConnected = () => {
+			notified.push('stream:first');
+			stream.off('_connected_', onConnected);
+			first.dispose();
+		};
+		stream.on('_connected_', onConnected);
+		stream.on('_connected_', () => notified.push('stream:second'));
+
+		try {
+			await server.connected;
+			const connect = (await server.nextMessage) as { body: { id: string } };
+			await vi.waitFor(() => expect(notified).toEqual(['stream:first', 'stream:second']));
+
+			const third = stream.useChannel('main');
+			void second.ready.then(() => {
+				notified.push('ready:second');
+				second.dispose();
+			});
+			void third.ready.then(() => notified.push('ready:third'));
+			server.send({ type: 'connected', body: { id: connect.body.id } });
+			await third.ready;
+			expect(notified).toEqual(['stream:first', 'stream:second', 'ready:second', 'ready:third']);
+			third.dispose();
+		} finally {
+			stream.close();
+			server.close();
+		}
+	});
 });
