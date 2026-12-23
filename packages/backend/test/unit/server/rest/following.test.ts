@@ -20,8 +20,15 @@ import {
 	fetchFollowRequestFromDatabase,
 } from '@/core/user/follow-request-store.js';
 import { fetchFollowingByFollowerIdAndFolloweeIdFromDatabase } from '@/core/user/following-store.js';
+import { blocking } from '@/db/schema/blocking.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import { userKeypair } from '@/db/schema/user-keypair.js';
+import {
+	clearAccountUpdates,
+	countScheduledAccountUpdates,
+	listAccountUpdateDeliveries,
+	runScheduledAccountUpdates,
+} from './account-update-delivery.js';
 import { endpointMetas } from '@/server/rest/contracts/i.js';
 import {
 	handleApiIUpdate,
@@ -127,11 +134,8 @@ test('一括承認は通知の保存待ちを含めて並行数を制限し、�
 });
 
 async function updatesFor(followeeId: string) {
-	const jobs = await runtime.deliverQueue.getJobs(['waiting', 'prioritized', 'delayed']);
-	return jobs
-		.filter((deliver) => deliver.data.user.id === followeeId)
-		.map((deliver) => JSON.parse(deliver.data.content))
-		.filter((activity) => activity.type === 'Update');
+	await runScheduledAccountUpdates(runtime, followeeId);
+	return (await listAccountUpdateDeliveries(runtime.db, followeeId)).map(({ content }) => JSON.parse(content));
 }
 
 async function takeAcceptAllJob(followeeId: string) {
@@ -199,8 +203,9 @@ test('鍵の解除は保存して即応答し、一括承認ジョブの失敗�
 		).not.toBeNull();
 		expect((await fetchUserByIdOrFailFromDatabase(runtime.db, followee.id)).followersCount).toBe(1);
 
-		await vi.waitFor(async () => expect(await updatesFor(followee.id)).toHaveLength(1));
-		expect((await updatesFor(followee.id))[0]).toMatchObject({
+		const updates = await updatesFor(followee.id);
+		expect(updates).toHaveLength(1);
+		expect(updates[0]).toMatchObject({
 			object: { name: 'Saved before approval', manuallyApprovesFollowers: false },
 		});
 
@@ -209,14 +214,12 @@ test('鍵の解除は保存して即応答し、一括承認ジョブの失敗�
 			handleQueueAcceptAllFollowRequests(runtime, job!.data as DbJobMap['acceptAllFollowRequests']),
 		).resolves.toBe('ok');
 		// 承認したリモートのフォロワーへ、鍵を外した actor の Update を送る (一部失敗した 1 回目と成功した 2 回目の両方)。
-		await vi.waitFor(async () => expect(await updatesFor(followee.id)).toHaveLength(2));
+		expect(await updatesFor(followee.id)).toHaveLength(2);
 	} finally {
 		await runtime.db.execute(sql.raw(`ALTER TABLE queue_outbox DROP CONSTRAINT IF EXISTS "${constraint}"`));
 		await takeAcceptAllJob(followee.id);
-		const jobs = await runtime.deliverQueue.getJobs(['waiting', 'prioritized', 'delayed']);
-		await Promise.all(
-			jobs.filter((deliver) => deliver.data.user.id === followee.id).map((deliver) => deliver.remove()),
-		);
+		const jobs = await runtime.dbQueue.getJobs(['waiting', 'prioritized', 'delayed']);
+		await Promise.all(jobs.filter((job) => job.name === 'deliverAccountUpdate').map((job) => job.remove()));
 	}
 	expect(await fetchFollowRequestFromDatabase(runtime.db, failedFollower!.id, followee.id)).toBeNull();
 	expect((await fetchUserByIdOrFailFromDatabase(runtime.db, followee.id)).followersCount).toBe(2);
@@ -226,6 +229,69 @@ test('鍵の解除は保存して即応答し、一括承認ジョブの失敗�
 		return activity.type === 'Accept' && activity.actor === `${runtime.config.instance.url}/users/${followee.id}`;
 	});
 	expect(accepts).toHaveLength(2);
+});
+
+test('一括承認は、承認と同じ transaction で、鍵を外した actor をフォロワーに届ける予定を保存する', async () => {
+	const followee = (await createUser()) as MiLocalUser;
+	const follower = (await createUser(true))!;
+	await request(follower, followee);
+	const scheduledAtCommit: Promise<number>[] = [];
+	try {
+		await handleQueueAcceptAllFollowRequests(
+			{
+				...runtime,
+				// 承認の確定の直後に止まったときに、残っている予定。
+				publishInternalEvent: (type) => {
+					if (type === 'follow') scheduledAtCommit.push(countScheduledAccountUpdates(runtime.db, followee.id));
+				},
+			},
+			{ user: { id: followee.id } },
+		);
+		expect(await Promise.all(scheduledAtCommit)).toEqual([1]);
+	} finally {
+		await clearAccountUpdates(runtime.db, followee.id);
+	}
+});
+
+test.each([
+	{ title: '鍵を掛け直す', values: { isLocked: true }, blocks: false },
+	{ title: '凍結する', values: { isSuspended: true }, blocks: false },
+	{ title: 'アカウントの削除を始める', values: { isDeleted: true }, blocks: false },
+	{ title: '申請した相手をブロックする', values: { isLocked: false }, blocks: true },
+])('一括承認の途中で $title と、残りの申請は承認しない', async ({ values, blocks }) => {
+	const followee = (await createUser()) as MiLocalUser;
+	const followers = [(await createUser(true))!, (await createUser())!];
+	for (const follower of followers) await request(follower, followee);
+	const locked = Promise.withResolvers<number>();
+	const release = Promise.withResolvers<void>();
+	const relocking = runtime.db.transaction(async (transaction) => {
+		await updateUserInDatabase(transaction as typeof runtime.db, followee.id, values);
+		if (blocks) {
+			await transaction
+				.insert(blocking)
+				.values(followers.map((follower) => ({ id: genId(), blockerId: followee.id, blockeeId: follower.id })));
+		}
+		const { rows } = await transaction.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+		locked.resolve(rows[0]!.pid);
+		await release.promise;
+	});
+	const pid = await locked.promise;
+	const accepting = handleQueueAcceptAllFollowRequests(runtime, { user: { id: followee.id } });
+	// 一括承認が申請の一覧を読み、利用者の行のロックを待つまで進める。
+	await vi.waitFor(async () => {
+		const { rows } = await runtime.db.execute<{ waiting: number }>(
+			sql`SELECT count(*)::integer AS waiting FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))`,
+		);
+		expect(rows[0]!.waiting).toBeGreaterThan(0);
+	});
+	release.resolve();
+	await relocking;
+	await expect(accepting).resolves.toBe('ok');
+	for (const follower of followers) {
+		expect(await fetchFollowRequestFromDatabase(runtime.db, follower.id, followee.id)).not.toBeNull();
+		expect(await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(runtime.db, follower.id, followee.id)).toBeNull();
+	}
+	expect(await countScheduledAccountUpdates(runtime.db, followee.id)).toBe(0);
 });
 
 test('一括承認ジョブは削除処理中のユーザーの申請を承認しない', async () => {

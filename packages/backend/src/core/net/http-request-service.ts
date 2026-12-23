@@ -266,7 +266,13 @@ export function createHttpRequestService(config: Config, useAgent = false) {
 	 */
 	async function fetchFollowingRedirects(
 		initialUrl: string,
-		baseInit: { method: string; headers: Record<string, string>; body: RequestInit['body']; signal: AbortSignal },
+		baseInit: {
+			method: string;
+			headers: Record<string, string>;
+			body: RequestInit['body'];
+			signal: AbortSignal;
+			beforeRequest?: (() => Promise<void>) | undefined;
+		},
 		isLocalAddressAllowed: boolean,
 		followRedirects = true,
 	): Promise<Response> {
@@ -309,6 +315,7 @@ export function createHttpRequestService(config: Config, useAgent = false) {
 				init.proxy = proxyUrl;
 			}
 
+			await baseInit.beforeRequest?.();
 			const res = agentClient
 				? await agentClient.request(pinned?.url ?? currentUrl, init, useProxy)
 				: await fetch(pinned?.url ?? currentUrl, init);
@@ -361,6 +368,10 @@ export function createHttpRequestService(config: Config, useAgent = false) {
 			size?: number;
 			isLocalAddressAllowed?: boolean;
 			followRedirects?: boolean;
+			/** 中断すると、timeout と同じように通信を打ち切る。 */
+			signal?: AbortSignal;
+			/** 接続先の検査を終えて、リクエストを送る直前に呼ぶ。投げると送らない。 */
+			beforeRequest?: () => Promise<void>;
 		} = {},
 		extra: HttpRequestSendOptions = {
 			throwErrorWhenResponseNotOk: true,
@@ -385,7 +396,8 @@ export function createHttpRequestService(config: Config, useAgent = false) {
 						...args.headers,
 					},
 					body: args.body,
-					signal: controller.signal,
+					signal: args.signal == null ? controller.signal : AbortSignal.any([controller.signal, args.signal]),
+					beforeRequest: args.beforeRequest,
 				},
 				isLocalAddressAllowed,
 				args.followRedirects,

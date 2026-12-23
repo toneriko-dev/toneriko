@@ -32,24 +32,30 @@ import {
 	listAllFollowingsByFollowerIdFromDatabase,
 	listLocalFollowerFollowingsByFolloweeIdFromDatabase,
 } from '@/core/user/following-store.js';
-import type { RelationshipQueue } from '@/core/queue/queues.js';
+import type { DbQueue, RelationshipQueue } from '@/core/queue/queues.js';
 import type { RelationshipJobData, ThinUser } from '@/core/queue/types.js';
 import { queueRetentionOptions } from '@/core/queue/const.js';
 import { genId } from '@/misc/id/gen-id.js';
 import * as Acct from '@/misc/acct.js';
 import { createLogger } from '@/logger.js';
 import type { Config } from '@/config.js';
+import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
 import { ApiError } from '../error.js';
 import {
 	addActivityContext,
-	deliverNoteActivity,
 	deliverToRelays,
+	enqueueActivityBroadcastInOutbox,
+	publishActivityBroadcastAfterCommit,
 	renderOnce,
 	renderUpdate,
 } from '../../../core/activitypub/notes-ap.js';
 import type { NoteApDependencies, RelayDeliverDependencies } from '../../../core/activitypub/notes-ap.js';
 import { onMoveAccount } from '../../../core/antenna/antenna-delivery.js';
+import {
+	enqueueAccountUpdateDeliveryInOutbox,
+	publishAccountUpdateDeliveryAfterCommit,
+} from '@/core/account/account-update-delivery.js';
 import { renderPerson } from './account-update.js';
 import type { AccountUpdateDependencies } from './account-update.js';
 import { createRoleAssignedNotification } from '../../../core/notification/notification.js';
@@ -73,6 +79,7 @@ export type AccountMoveDependencies = RolePolicyDependencies &
 	RelayDeliverDependencies &
 	AccountUpdateDependencies &
 	UserPackingDependencies & {
+		dbQueue: DbQueue;
 		relationshipQueue: RelationshipQueue;
 	};
 
@@ -328,24 +335,34 @@ async function moveFromLocal(
 		? src.alsoKnownAs
 		: (src.alsoKnownAs?.concat([dstUri]) ?? [dstUri]);
 	const movedAt = new Date();
-	await updateUserInDatabase(deps.db, src.id, {
-		alsoKnownAs: alsoKnownAs.join(','),
-		movedToUri: dstUri,
-		movedAt,
-	});
 	const updatedSrc: MiLocalUser = { ...src, alsoKnownAs, movedToUri: dstUri, movedAt };
+	const outboxIds = await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		await updateUserInDatabase(tx, src.id, {
+			alsoKnownAs: alsoKnownAs.join(','),
+			movedToUri: dstUri,
+			movedAt,
+		});
+		return {
+			update: await enqueueAccountUpdateDeliveryInOutbox(tx, deps.config, src.id),
+			move: await enqueueActivityBroadcastInOutbox(tx, {
+				user: src,
+				activity: addActivityContext(deps.config, renderMove(deps.config, updatedSrc, dst)),
+				visibility: 'followers',
+				directRecipients: [],
+			}),
+		};
+	});
 
 	deps.publishInternalEvent?.('localUserUpdated', updatedSrc);
 
+	publishAccountUpdateDeliveryAfterCommit(deps, outboxIds.update);
+	publishActivityBroadcastAfterCommit(deps, outboxIds.move);
+	// リレー配信は fire-and-forget とし、アカウント移行の完了を待たせない。
 	const updateAct = renderOnce(async () =>
 		addActivityContext(deps.config, renderUpdate(deps.config, await renderPerson(deps, updatedSrc), updatedSrc)),
 	);
-	await deliverNoteActivity(deps, updatedSrc, updateAct, { directRecipients: [], deliverToFollowers: true });
-	// リレー配信は fire-and-forget とし、アカウント移行の完了を待たせない。
 	void deliverToRelays(deps, { id: updatedSrc.id, host: null }, updateAct).catch(() => {});
-
-	const moveAct = renderOnce(() => addActivityContext(deps.config, renderMove(deps.config, updatedSrc, dst)));
-	await deliverNoteActivity(deps, updatedSrc, moveAct, { directRecipients: [], deliverToFollowers: true });
 
 	const iObj = await packMeDetailed(deps, updatedSrc, { includeSecrets: true });
 	deps.publishMainStream?.(updatedSrc.id, 'meUpdated', iObj);

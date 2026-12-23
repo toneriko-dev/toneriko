@@ -11,6 +11,8 @@ import type { Config } from '@/config.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { MiMeta } from '@/models/entities.js';
 import type { DeliverJobData } from '@/core/queue/types.js';
+import { DeliveryRightLostError } from '@/core/queue/delivery-right.js';
+import type { DeliveryRight } from '@/core/queue/delivery-right.js';
 import { fetchUserByIdFromDatabase } from '@/core/user/user-store.js';
 import { fetchFollowingByFollowerIdAndFolloweeIdFromDatabase } from '@/core/user/following-store.js';
 import { createLogger } from '@/logger.js';
@@ -48,7 +50,11 @@ const logBackgroundInstanceUpdateError = (error: unknown): void => {
 	logger.error('background federated-instance update failed', { error });
 };
 
-export async function handleQueueDeliver(deps: QueueDeliverDependencies, data: DeliverJobData): Promise<string> {
+/** 登録した後の変更で、送ってはいけなくなった理由。送ってよければ null。 */
+async function reasonNotToSend(
+	deps: Pick<QueueDeliverDependencies, 'db'>,
+	data: DeliverJobData,
+): Promise<string | null> {
 	if (data.userStateGuard != null) {
 		const guard = data.userStateGuard;
 		const guardedUser = await fetchUserByIdFromDatabase(deps.db, guard.userId);
@@ -69,6 +75,23 @@ export async function handleQueueDeliver(deps: QueueDeliverDependencies, data: D
 		);
 		if (relationship?.id !== guard.followingId) return 'skip (stale follow acceptance)';
 	}
+	if (data.skipIfSenderDeleted) {
+		const sender = await fetchUserByIdFromDatabase(deps.db, data.user.id);
+		if (sender == null || sender.isDeleted) return 'skip (sender deleted)';
+	}
+	return null;
+}
+
+/** 送る直前の確認で、送らないと決めた。 */
+class DeliverySkipped extends Error {}
+
+export async function handleQueueDeliver(
+	deps: QueueDeliverDependencies,
+	data: DeliverJobData,
+	right?: DeliveryRight,
+): Promise<string> {
+	const initialReason = await reasonNotToSend(deps, data);
+	if (initialReason != null) return initialReason;
 	const { host } = new URL(data.to);
 
 	if (!isFederationAllowedUri(deps.config, deps.meta, data.to)) {
@@ -88,7 +111,14 @@ export async function handleQueueDeliver(deps: QueueDeliverDependencies, data: D
 	}
 
 	try {
-		await signedPost(deps, data.user, data.to, data.content, data.digest);
+		await signedPost(deps, data.user, data.to, data.content, data.digest, {
+			...(right == null ? {} : { signal: right.signal }),
+			// 相手の情報の取得、署名、名前解決の間に状態が変わることがあるので、送る直前にもう一度確かめる。
+			beforeRequest: async () => {
+				const reason = (await reasonNotToSend(deps, data)) ?? (await right?.confirm());
+				if (reason != null) throw new DeliverySkipped(reason);
+			},
+		});
 
 		void deps.chartWriters.apRequestChart.deliverSucc();
 		void deps.chartWriters.federationChart.deliverd(host, true);
@@ -129,6 +159,10 @@ export async function handleQueueDeliver(deps: QueueDeliverDependencies, data: D
 
 		return 'Success';
 	} catch (res) {
+		if (res instanceof DeliverySkipped) return res.message;
+		if (res instanceof DeliveryRightLostError) throw res;
+		if (right?.signal.aborted) throw new DeliveryRightLostError({ cause: res });
+
 		void deps.chartWriters.apRequestChart.deliverFail();
 		void deps.chartWriters.federationChart.deliverd(host, false);
 

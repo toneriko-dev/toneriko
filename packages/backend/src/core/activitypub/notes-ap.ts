@@ -378,7 +378,7 @@ export async function deliverNoteActivity(
 }
 
 /** 配送先の inbox と、それが共有 inbox か。フォロワーの共有 inbox に届く相手へは、個別には送らない。 */
-function collectInboxes(
+export function collectInboxes(
 	followers: Pick<MiFollowing, 'followerInbox' | 'followerSharedInbox'>[],
 	directRecipients: Pick<MiUser, 'inbox' | 'sharedInbox'>[],
 ): Map<string, boolean> {

@@ -24,7 +24,12 @@ import {
 import { createDeliverJob } from '@/core/queue/deliver-queue.js';
 import type { DeliverJobData } from '@/core/queue/types.js';
 import { retryQueueJob, retryQueueOutboxDeadLetter } from '@/core/queue/queue-admin-logic.js';
-import { dispatchQueueOutbox, enqueueDeliverJobInOutbox, publishAfterCommit } from '@/core/queue/queue-outbox-store.js';
+import {
+	dispatchQueueOutbox,
+	enqueueDeliverJobInOutbox,
+	enqueueOrderedDeliverJobsInOutbox,
+	publishAfterCommit,
+} from '@/core/queue/queue-outbox-store.js';
 import { enqueueActivityBroadcastInOutbox, handleQueueBroadcastActivity } from '@/core/activitypub/notes-ap.js';
 import type { IAccept, IActivity, IReject } from '@/core/activitypub/type.js';
 import { createBlockingInDatabase, blockingExistsInDatabase } from '@/core/user/blocking-store.js';
@@ -58,6 +63,8 @@ import {
 	createAbuseUserReportInDatabase,
 	fetchAbuseUserReportByIdFromDatabase,
 } from '@/core/abuse/abuse-user-report-store.js';
+import { deleteAccountWithSideEffects } from '@/core/account/delete-account-logic.js';
+import { fetchUserProfileByUserIdOrFailFromDatabase } from '@/core/user/user-profile-store.js';
 import * as systemAccountRuntime from '@/core/system-account/system-account-runtime.js';
 import { note } from '@/db/schema/note.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
@@ -73,8 +80,12 @@ import { performOneActivity } from '@/server/activitypub/inbox-dispatch.js';
 import { createQueueWorkers } from '@/queue/worker.js';
 import type { QueueShellDependencies, QueueWorkers } from '@/queue/worker.js';
 import { blockUser, handleApiBlockingCreate, handleApiBlockingDelete } from '@/server/rest/account/account-blocking.js';
+import { handleApiIMove } from '@/server/rest/account/account-move.js';
+import { handleApiIUpdate, iUpdateParamDef } from '@/server/rest/account/account-update.js';
+import { endpointMetas as iContracts } from '@/server/rest/contracts/i.js';
 import { endpointMetas as notesContracts } from '@/server/rest/contracts/notes.js';
 import { contractErrors } from '@/server/rest/endpoint-definition.js';
+import { handleApiAdminSuspendUser, handleApiAdminUnsuspendUser } from '@/server/rest/admin/admin-user-suspension.js';
 import { handleApiAdminForwardAbuseUserReport } from '@/server/rest/admin/admin-abuse-reports.js';
 import {
 	handleApiNotesDraftsCreate,
@@ -171,6 +182,8 @@ describe('durable delivery', () => {
 		await runtime.db.delete(queueOutbox);
 		// 残ったリレーには、後のテストの投稿の削除も届く。
 		for (const { id } of await listRelaysFromDatabase(runtime.db)) await deleteRelayFromDatabase(runtime.db, id);
+		// 残ったフォローの共有 inbox には、アカウントの削除も届く。
+		await runtime.db.delete(following);
 		await runtime.deliverQueue.obliterate({ force: true });
 		await runtime.postScheduledNoteQueue.obliterate({ force: true });
 	});
@@ -223,6 +236,7 @@ describe('durable delivery', () => {
 	async function pendingTypes(): Promise<string[]> {
 		const rows = await runtime.db.select().from(queueOutbox).orderBy(queueOutbox.createdAt);
 		return rows.map((row) => {
+			if (row.name === 'deliverAccountUpdate') return 'Update';
 			const data = row.data as { activity?: { type: string }; data?: { content: string } };
 			return data.activity?.type ?? (JSON.parse(data.data!.content) as { type: string }).type;
 		});
@@ -256,6 +270,29 @@ describe('durable delivery', () => {
 		return requestId;
 	}
 
+	async function addFollower(local: MiLocalUser, remote: MiUser, sharedInbox: string | null = null): Promise<void> {
+		await createFollowingInDatabase(runtime.db, {
+			id: genId(),
+			followerId: remote.id,
+			followeeId: local.id,
+			followerHost: remote.host,
+			followerInbox: remote.inbox,
+			followerSharedInbox: sharedInbox,
+		});
+	}
+
+	const updateProfile = async (deps: QueueShellDependencies, local: MiLocalUser, params: Record<string, unknown>) =>
+		await handleApiIUpdate(
+			deps,
+			local,
+			null,
+			parseApiParams(iUpdateParamDef, params),
+			contractErrors(iContracts['i/update']),
+		);
+
+	const savedLocation = async (local: MiLocalUser) =>
+		(await fetchUserProfileByUserIdOrFailFromDatabase(runtime.db, local.id)).location;
+
 	const requestExists = async (follower: MiUser, followee: MiUser) =>
 		await followRequestExistsInDatabase(runtime.db, follower.id, followee.id);
 
@@ -273,6 +310,14 @@ describe('durable delivery', () => {
 				type: 'Delete',
 				run: (deps) => handleApiNotesDelete(deps, local, { noteId }, contractErrors(notesContracts['notes/delete'])),
 				applied: async () => (await fetchNoteByIdFromDatabase(runtime.db, noteId)) == null,
+			};
+		},
+		プロフィールの更新: async (local, remote) => {
+			await addFollower(local, remote);
+			return {
+				type: 'Update',
+				run: (deps) => updateProfile(deps, local, { location: 'Osaka' }),
+				applied: async () => (await savedLocation(local)) === 'Osaka',
 			};
 		},
 		フォロー解除: async (local, remote) => {
@@ -452,6 +497,267 @@ describe('durable delivery', () => {
 			const results = await Promise.allSettled(Array.from({ length: 5 }, () => operation.run(deps)));
 			expect(results.some((result) => result.status === 'fulfilled')).toBe(true);
 			await expectDeliveredOnce({ path: new URL(remote.inbox!).pathname, type: operation.type });
+		});
+	});
+
+	describe('プロフィールの更新', () => {
+		/** 新しい配送が来なくなるまで待ち、届いた Update の場所の欄を、宛先ごとに届いた順で返す。 */
+		async function receivedLocations(count: number): Promise<Record<string, string[]>> {
+			await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(count), { timeout: 30_000 });
+			await delay(3200);
+			const locations: Record<string, string[]> = {};
+			for (const { path, activity } of received) {
+				if (activity.type !== 'Update') continue;
+				(locations[path] ??= []).push((activity.object as Record<string, string>)['vcard:Address']!);
+			}
+			return locations;
+		}
+
+		test('キューが止まっている間に何度変えても、再開後に、異なる inbox ごとに最新の内容が 1 回だけ届く', async () => {
+			const local = await createLocalUser();
+			const [first, second, third] = [await createRemoteUser(), await createRemoteUser(), await createRemoteUser()];
+			const shared = `http://127.0.0.1:${receiverPort}/shared-${genId()}`;
+			await addFollower(local, first, shared);
+			await addFollower(local, second, shared);
+			await addFollower(local, third);
+			for (const location of ['Osaka', 'Nagoya', 'Kyoto'])
+				await updateProfile({ ...deps, ...outage }, local, { location });
+			expect(received).toEqual([]);
+
+			await startWorkers();
+			expect(await receivedLocations(2)).toEqual({
+				[new URL(shared).pathname]: ['Kyoto'],
+				[new URL(third.inbox).pathname]: ['Kyoto'],
+			});
+			expect(await runtime.db.select().from(queueOutbox)).toEqual([]);
+		});
+
+		test('古い内容を送っている間に変えても、新しい内容はその後に届く', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const release = Promise.withResolvers<void>();
+			const sending = vi.fn();
+			respond = async (activity) => {
+				sending();
+				if ((activity.object as Record<string, string>)['vcard:Address'] === 'Osaka') await release.promise;
+				return 202;
+			};
+			await startWorkers();
+			await updateProfile(deps, local, { location: 'Osaka' });
+			await vi.waitFor(() => expect(sending).toHaveBeenCalled(), { timeout: 15_000 });
+			await updateProfile(deps, local, { location: 'Kyoto' });
+			await delay(3000);
+			expect(sending).toHaveBeenCalledTimes(1);
+			release.resolve();
+			expect(await receivedLocations(2)).toEqual({ [new URL(remote.inbox).pathname]: ['Osaka', 'Kyoto'] });
+		});
+
+		test('再試行を待っている古い内容は、変えた後には届かない', async () => {
+			config.queues.backoff.initialDelayMs = 4000;
+			try {
+				const local = await createLocalUser();
+				const remote = await createRemoteUser();
+				await addFollower(local, remote);
+				respond = async () => 503;
+				await startWorkers();
+				await updateProfile(deps, local, { location: 'Osaka' });
+				await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
+				respond = async () => 202;
+				received = [];
+				await updateProfile(deps, local, { location: 'Kyoto' });
+				await receivedLocations(1);
+				await delay(5000);
+				expect(await receivedLocations(1)).toEqual({ [new URL(remote.inbox).pathname]: ['Kyoto'] });
+			} finally {
+				config.queues.backoff.initialDelayMs = 1000;
+			}
+		}, 40_000);
+
+		test('送る直前で止まった worker がロックを失うと、新しい内容が届いた後に、古い内容を送らない', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const release = Promise.withResolvers<void>();
+			const paused = vi.fn();
+			const { send } = runtime.httpRequestService;
+			workers = createQueueWorkers({
+				...deps,
+				httpRequestService: {
+					...runtime.httpRequestService,
+					send: async (...args: Parameters<typeof send>) => {
+						if ((args[1]?.body as string).includes('Osaka')) {
+							paused();
+							await release.promise;
+						}
+						return await send(...args);
+					},
+				},
+			});
+			await workers.start();
+			await updateProfile(deps, local, { location: 'Osaka' });
+			await vi.waitFor(() => expect(paused).toHaveBeenCalled(), { timeout: 15_000 });
+			// ロックの期限が切れた状態。
+			const [stopped] = await runtime.deliverQueue.getJobs(['active']);
+			const client = (await runtime.deliverQueue.getBackend().client) as unknown as Redis;
+			expect(await client.del(`${runtime.deliverQueue.toKey(stopped!.id!)}:lock`)).toBe(1);
+			await updateProfile(deps, local, { location: 'Kyoto' });
+			expect(await receivedLocations(1)).toEqual({ [new URL(remote.inbox).pathname]: ['Kyoto'] });
+			release.resolve();
+			await delay(1500);
+			expect(await receivedLocations(1)).toEqual({ [new URL(remote.inbox).pathname]: ['Kyoto'] });
+		}, 40_000);
+
+		test.each([
+			{ from: '共有 inbox', to: '個別の inbox', switchTo: null },
+			{ from: '個別の inbox', to: '共有 inbox', switchTo: 'shared' },
+		])(
+			'再試行を待つ間に宛先が変わっても ( $from から $to )、古い内容は後から届かない',
+			async ({ switchTo }) => {
+				config.queues.backoff.initialDelayMs = 4000;
+				try {
+					const local = await createLocalUser();
+					const remote = await createRemoteUser();
+					const shared = `http://127.0.0.1:${receiverPort}/shared-${genId()}`;
+					await addFollower(local, remote, switchTo == null ? shared : null);
+					respond = async () => 503;
+					await startWorkers();
+					await updateProfile(deps, local, { location: 'Osaka' });
+					await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
+					respond = async () => 202;
+					received = [];
+					await runtime.db
+						.update(following)
+						.set({ followerSharedInbox: switchTo == null ? null : shared })
+						.where(eq(following.followeeId, local.id));
+					await updateProfile(deps, local, { location: 'Kyoto' });
+					await receivedLocations(1);
+					await delay(5000);
+					expect(await receivedLocations(1)).toEqual({
+						[new URL(switchTo == null ? remote.inbox : shared).pathname]: ['Kyoto'],
+					});
+				} finally {
+					config.queues.backoff.initialDelayMs = 1000;
+				}
+			},
+			40_000,
+		);
+
+		test('新しい予定に置き換えた仕事は、キューにも残さない', async () => {
+			const local = await createLocalUser();
+			await updateProfile(deps, local, { location: 'Osaka' });
+			const [old] = await vi.waitFor(async () => {
+				const rows = await runtime.db.select().from(queueOutbox);
+				expect(rows).toMatchObject([{ state: 'published' }]);
+				return rows;
+			});
+			expect(await runtime.dbQueue.getJob(`outbox-${old!.id}`)).toBeDefined();
+			await updateProfile(deps, local, { location: 'Kyoto' });
+			await dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+			expect(await runtime.dbQueue.getJob(`outbox-${old!.id}`)).toBeUndefined();
+			const rows = await runtime.db.select().from(queueOutbox);
+			expect(rows).toHaveLength(1);
+			await runtime.dbQueue.getJob(`outbox-${rows[0]!.id}`).then(async (job) => await job?.remove());
+		});
+
+		test('同時に変えても、最後に届くのは最後に保存した内容になる', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			respond = async () => {
+				await delay(Math.random() * 300);
+				return 202;
+			};
+			await startWorkers();
+			await Promise.all(Array.from({ length: 12 }, (_, i) => updateProfile(deps, local, { location: `city ${i}` })));
+			const locations = (await receivedLocations(1))[new URL(remote.inbox).pathname]!;
+			expect(locations.at(-1)).toBe(await savedLocation(local));
+			expect(await runtime.db.select().from(queueOutbox)).toEqual([]);
+		});
+
+		test('失敗が確定した古い内容は、新しい内容が届いた後に再試行できない', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			respond = async () => 400;
+			await startWorkers();
+			await updateProfile(deps, local, { location: 'Osaka' });
+			await vi.waitFor(
+				async () => expect(await runtime.db.select().from(queueOutbox)).toMatchObject([{ state: 'deadLetter' }]),
+				{ timeout: 15_000 },
+			);
+			respond = async () => 202;
+			await updateProfile(deps, local, { location: 'Kyoto' });
+			expect(await receivedLocations(2)).toEqual({ [new URL(remote.inbox).pathname]: ['Osaka', 'Kyoto'] });
+			expect(await runtime.db.select().from(queueOutbox)).toEqual([]);
+		});
+
+		test('リモートのフォロワーがいなければ、何も送らず、予定も残らない', async () => {
+			const local = await createLocalUser();
+			await updateProfile({ ...deps, ...outage }, local, { location: 'Osaka' });
+			await startWorkers();
+			await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
+			await delay(1200);
+			expect(received).toEqual([]);
+		});
+
+		test('届ける前にアカウントを削除したら、Delete の後に Update を送らない', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			const shared = `http://127.0.0.1:${receiverPort}/shared-${genId()}`;
+			await addFollower(local, remote, shared);
+			await startWorkers();
+			// Update は、再試行を待つ間に削除と重なる。
+			respond = async () => 503;
+			await updateProfile(deps, local, { location: 'Osaka' });
+			await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
+			respond = async () => 202;
+			received = [];
+			await deleteAccountWithSideEffects(deps, local);
+			await updateProfile(deps, local, { location: 'Kyoto' }).catch(() => {});
+			// 削除は、ほかの利用者のフォロワーがいる共有 inbox にも届く。
+			const types = () =>
+				received.filter(({ path }) => path === new URL(shared).pathname).map(({ activity }) => activity.type);
+			await vi.waitFor(() => expect(types()).not.toEqual([]), { timeout: 15_000 });
+			await delay(4000);
+			expect(types()).toEqual(['Delete']);
+		}, 40_000);
+
+		test('届ける前に凍結して解除しても、変えた内容は届く', async () => {
+			const local = await createLocalUser();
+			const [remote, moderator] = [await createRemoteUser(), await createLocalUser()];
+			await addFollower(local, remote);
+			const stopped = { ...deps, ...outage };
+			await updateProfile(stopped, local, { location: 'Osaka' });
+			await handleApiAdminSuspendUser(stopped, moderator, { userId: local.id });
+			await handleApiAdminUnsuspendUser(stopped, moderator, { userId: local.id });
+			await startWorkers();
+			expect(await receivedLocations(1)).toEqual({ [new URL(remote.inbox).pathname]: ['Osaka'] });
+		});
+
+		test('引っ越しは、キューが止まっている間に保存しても、Update と Move が 1 回ずつ届く', async () => {
+			const local = await createLocalUser();
+			const [remote, destination] = [await createRemoteUser(), await createRemoteUser()];
+			await addFollower(local, remote);
+			await runtime.db
+				.update(user)
+				.set({ alsoKnownAs: `${config.instance.url}/users/${local.id}` })
+				.where(eq(user.id, destination.id));
+			await updateProfile({ ...deps, ...outage }, local, { location: 'Osaka' });
+			await handleApiIMove(
+				{ ...deps, ...outage },
+				local,
+				{ moveToAccount: `@${destination.username}@${destination.host}` },
+				contractErrors(iContracts['i/move']),
+			);
+			await startWorkers();
+			await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(2), { timeout: 15_000 });
+			await delay(3200);
+			expect(received.map(({ activity }) => activity.type).sort()).toEqual(['Move', 'Update']);
+			expect(received.find(({ activity }) => activity.type === 'Update')!.activity.object).toMatchObject({
+				movedTo: destination.uri,
+				'vcard:Address': 'Osaka',
+			});
 		});
 	});
 
@@ -1514,6 +1820,31 @@ describe('durable delivery', () => {
 			expect(result).toEqual({ status: 'fulfilled', value: false });
 			await startWorkers();
 			await expectDeliveredOnce({ path: new URL(remote.inbox).pathname, type: 'Undo' });
+		});
+
+		test('失敗した配送の再試行は、同じ内容をまとめて登録している transaction の確定を待ち、確定したら断る', async () => {
+			const group = `accountUpdateDelivery:${local.id}`;
+			const enqueueUpdate = async (db: RuntimeDependencies['db']) => {
+				const content = { type: 'Update', id: activityId(), object: { id: local.id } } as unknown as IActivity;
+				const inboxes = [remote.inbox, `${remote.inbox}/another`];
+				await enqueueOrderedDeliverJobsInOutbox(
+					db,
+					inboxes.map((inbox) => createDeliverJob(config, local, content, inbox, false)!),
+					group,
+				);
+			};
+			await enqueueUpdate(runtime.db);
+			const [row] = await runtime.db
+				.update(queueOutbox)
+				.set({ state: 'deadLetter', deadLetterReason: 'deliveryFailed' })
+				.returning();
+			const result = await runWhileLocked(
+				async () => {},
+				[local, remote],
+				async () => await retryQueueOutboxDeadLetter(runtime, row!.id, row!.revision),
+				enqueueUpdate,
+			);
+			expect(result).toEqual({ status: 'fulfilled', value: false });
 		});
 
 		test('完了を記録した後にキューが同じジョブを渡しても、もう一度送らない', async () => {
