@@ -120,12 +120,13 @@ export default class Stream extends EventEmitter<StreamEvents> implements IStrea
 		if (list == null) {
 			return;
 		}
-		const index = list.indexOf(connection);
-		if (index !== -1) {
-			list.splice(index, 1);
-		}
-		if (list.length === 0) {
+		// 配信中のハンドラーから解除されることがある。onMessage が走査している配列を詰めると次の受け手を飛ばすため、
+		// 元の配列は変えずに新しい配列へ置き換える。
+		const rest = list.filter((c) => c !== connection);
+		if (rest.length === 0) {
 			this.connectionsById.delete(connection.id);
+		} else {
+			this.connectionsById.set(connection.id, rest);
 		}
 	}
 
