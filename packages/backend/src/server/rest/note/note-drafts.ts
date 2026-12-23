@@ -240,18 +240,16 @@ async function validateNoteDraft(
 	}
 }
 
-async function scheduleNoteDraft(deps: NoteDraftDependencies, draft: MiNoteDraft): Promise<void> {
-	if (!draft.isActuallyScheduled) {
-		return;
-	}
-	if (draft.scheduledAt == null) {
-		return;
-	}
-	if (draft.scheduledAt.getTime() <= Date.now()) {
-		return;
-	}
+function scheduledNoteJobId(draftId: string, scheduledAt: Date): string {
+	return `scheduled-${draftId}-${scheduledAt.getTime()}`;
+}
 
-	const delay = draft.scheduledAt.getTime() - Date.now();
+/** 日時の検証は保存前に済んでいる。保存中に予約日時を過ぎた下書きも、すぐ実行するジョブとして登録する。 */
+async function scheduleNoteDraft(
+	deps: NoteDraftDependencies,
+	draft: MiNoteDraft & { scheduledAt: Date },
+	jobId = scheduledNoteJobId(draft.id, draft.scheduledAt),
+): Promise<void> {
 	await deps.postScheduledNoteQueue.add(
 		draft.id,
 		{
@@ -259,8 +257,8 @@ async function scheduleNoteDraft(deps: NoteDraftDependencies, draft: MiNoteDraft
 			scheduledAt: draft.scheduledAt.getTime(),
 		},
 		{
-			jobId: `scheduled-${draft.id}-${draft.scheduledAt.getTime()}`,
-			delay,
+			jobId,
+			delay: Math.max(0, draft.scheduledAt.getTime() - Date.now()),
 			attempts: 3,
 			backoff: {
 				type: 'exponential',
@@ -271,9 +269,31 @@ async function scheduleNoteDraft(deps: NoteDraftDependencies, draft: MiNoteDraft
 	);
 }
 
+/**
+ * 更新後の下書きを投稿するジョブが必ず残るようにする。保存の後に呼ぶ。
+ * 同じ日時の待機中のジョブは、実行時に保存済みの内容を読むので使い続ける。実行中・終了済みのジョブは更新前の内容を
+ * 読んで何もせずに終わることがあり、同じ ID では登録し直せないので、別の ID で足す。
+ * 投稿は下書きのロックと削除を伴うので、ジョブが重なっても 1 回だけになる。
+ */
+async function rescheduleNoteDraft(
+	deps: NoteDraftDependencies,
+	draft: MiNoteDraft & { scheduledAt: Date },
+): Promise<void> {
+	const jobId = scheduledNoteJobId(draft.id, draft.scheduledAt);
+	const state = await deps.postScheduledNoteQueue.getJobState(jobId);
+	if (state === 'delayed' || state === 'waiting' || state === 'prioritized') {
+		return;
+	}
+	await scheduleNoteDraft(deps, draft, state === 'unknown' ? jobId : `${jobId}-${genId()}`);
+}
+
+function isScheduledDraft(draft: MiNoteDraft): draft is MiNoteDraft & { scheduledAt: Date } {
+	return draft.isActuallyScheduled && draft.scheduledAt != null;
+}
+
 async function clearNoteDraftSchedule(deps: NoteDraftDependencies, draft: MiNoteDraft): Promise<void> {
 	if (draft.scheduledAt != null) {
-		const job = await deps.postScheduledNoteQueue.getJob(`scheduled-${draft.id}-${draft.scheduledAt.getTime()}`);
+		const job = await deps.postScheduledNoteQueue.getJob(scheduledNoteJobId(draft.id, draft.scheduledAt));
 		if (job != null && !(await job.isActive())) {
 			await job.remove();
 		}
@@ -505,7 +525,7 @@ export async function handleApiNotesDraftsCreate(
 		isActuallyScheduled: params.isActuallyScheduled,
 	});
 
-	if (draft.scheduledAt && draft.isActuallyScheduled) {
+	if (isScheduledDraft(draft)) {
 		await scheduleNoteDraft(deps, draft);
 	}
 
@@ -595,9 +615,12 @@ export async function handleApiNotesDraftsUpdate(
 		isActuallyScheduled,
 	});
 
-	await clearNoteDraftSchedule(deps, existing);
-	if (updatedDraft.scheduledAt != null && updatedDraft.isActuallyScheduled) {
-		await scheduleNoteDraft(deps, updatedDraft);
+	// 古いジョブの削除に失敗しても予約が残るよう、新しいジョブの登録を先に済ませる。
+	if (isScheduledDraft(updatedDraft)) {
+		await rescheduleNoteDraft(deps, updatedDraft);
+	}
+	if (!isScheduledDraft(updatedDraft) || existing.scheduledAt?.getTime() !== updatedDraft.scheduledAt.getTime()) {
+		await clearNoteDraftSchedule(deps, existing);
 	}
 
 	return { updatedDraft: await packNoteDraft(deps, updatedDraft, me) };

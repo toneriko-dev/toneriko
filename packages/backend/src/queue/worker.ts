@@ -337,6 +337,18 @@ export function createQueueWorkers(
 		},
 	);
 
+	{
+		const logger = deps.logger.createSubLogger('post-scheduled-note');
+		postScheduledNoteQueueWorker
+			.on('active', (job) => logger.debug(`active ${getJobInfo(job, true)}`))
+			.on('completed', (job) => logger.debug(`completed ${getJobInfo(job, true)}`))
+			.on('failed', (job, err) =>
+				logger.error(`failed(${err.name}: ${err.message}) ${getJobInfo(job)}`, { e: renderError(err) }),
+			)
+			.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
+			.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
+	}
+
 	const systemJobHandlers = {
 		clean: () => handleQueueClean(deps),
 		aggregateRetention: () => handleQueueAggregateRetention(deps),
@@ -465,6 +477,18 @@ export function createQueueWorkers(
 			autorun: false,
 		},
 	);
+
+	{
+		const logger = deps.logger.createSubLogger('ended-poll-notification');
+		endedPollNotificationQueueWorker
+			.on('active', (job) => logger.debug(`active ${getJobInfo(job, true)}`))
+			.on('completed', (job) => logger.debug(`completed ${getJobInfo(job, true)}`))
+			.on('failed', (job, err) =>
+				logger.error(`failed(${err.name}: ${err.message}) ${getJobInfo(job)}`, { e: renderError(err) }),
+			)
+			.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
+			.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
+	}
 
 	const objectStorageQueueWorker = new Bull.Worker(
 		QUEUE.OBJECT_STORAGE,
