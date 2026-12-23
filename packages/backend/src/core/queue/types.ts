@@ -87,10 +87,17 @@ export type DbJobMap = {
 	userSuspensionPostEffects: DbUserSuspensionPostEffectsJobData;
 	acceptAllFollowRequests: DbJobDataWithUser;
 	broadcastActivity: Record<never, never>;
+	scheduleNoteDraft: DbScheduleNoteDraftJobData;
 	notePostCreate: DbNotePostCreateJobData;
 };
 
 export type DbJobName = keyof DbJobMap;
+
+export type DbScheduleNoteDraftJobData = {
+	noteDraftId: string;
+	/** この変更の前の予約日時 (ミリ秒)。予約がなかったら null。 */
+	previousScheduledAt: number | null;
+};
 
 export type DbJobDataWithUser = {
 	user: ThinUser;

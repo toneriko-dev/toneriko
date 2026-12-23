@@ -76,11 +76,17 @@ export async function resolveAbuseUserReportInDatabase(
 		.where(eq(abuseUserReport.id, id));
 }
 
+/** 転送済みにしたら true。先に転送済みになっていれば何も変えず false を返す。 */
 export async function markAbuseUserReportForwardedInDatabase(
 	db: MiDrizzleDatabase,
 	id: MiAbuseUserReport['id'],
-): Promise<void> {
-	await db.update(abuseUserReport).set({ forwarded: true }).where(eq(abuseUserReport.id, id));
+): Promise<boolean> {
+	const updated = await db
+		.update(abuseUserReport)
+		.set({ forwarded: true })
+		.where(and(eq(abuseUserReport.id, id), eq(abuseUserReport.forwarded, false)))
+		.returning({ id: abuseUserReport.id });
+	return updated.length > 0;
 }
 
 export async function updateAbuseUserReportModerationNoteInDatabase(

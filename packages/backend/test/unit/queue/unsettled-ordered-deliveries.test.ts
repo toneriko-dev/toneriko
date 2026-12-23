@@ -66,19 +66,16 @@ describe('終わっていないフォローやブロックの配送の確認', (
 
 	test('順番を記録していない行と、ほかの版では実行できない仕事も数える', async () => {
 		await enqueueDeliverJobInOutbox(runtime.db, createJob('Accept'));
-		const id = genId();
-		await runtime.db.insert(queueOutbox).values({
-			id,
-			queue: 'db',
-			name: 'broadcastActivity',
-			kind: 'job',
-			data: {},
-			opts: {},
-			externalJobId: `outbox-${id}`,
-		});
+		for (const name of ['broadcastActivity', 'scheduleNoteDraft']) {
+			const id = genId();
+			await runtime.db
+				.insert(queueOutbox)
+				.values({ id, queue: 'db', name, kind: 'job', data: {}, opts: {}, externalJobId: `outbox-${id}` });
+		}
 		expect(await list()).toEqual([
 			{ place: 'outbox', state: 'ready', type: 'Accept', count: 1 },
 			{ place: 'outbox', state: 'ready', type: 'broadcastActivity', count: 1 },
+			{ place: 'outbox', state: 'ready', type: 'scheduleNoteDraft', count: 1 },
 		]);
 	});
 

@@ -99,6 +99,7 @@ export async function jobQueue(config = loadConfig(), dependencies?: RuntimeDepe
 			deliverQueue: deps.deliverQueue,
 			endedPollNotificationQueue: deps.endedPollNotificationQueue,
 			objectStorageQueue: deps.objectStorageQueue,
+			postScheduledNoteQueue: deps.postScheduledNoteQueue,
 			relationshipQueue: deps.relationshipQueue,
 			systemWebhookDeliverQueue: deps.systemWebhookDeliverQueue,
 			userWebhookDeliverQueue: deps.userWebhookDeliverQueue,

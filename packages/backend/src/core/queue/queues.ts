@@ -63,10 +63,6 @@ export async function addDbJobs(queue: DbQueue, jobs: DbJobBulkInput[]): Promise
 	await (queue as RawDbQueue).addBulk(jobs);
 }
 
-export async function addDeliverJob(queue: DeliverQueue, job: DeliverJobInput): Promise<void> {
-	await queue.add(job.name, job.data, job.opts);
-}
-
 export async function addDeliverJobs(queue: DeliverQueue, jobs: DeliverJobBulkInput[]): Promise<void> {
 	await queue.addBulk(jobs);
 }

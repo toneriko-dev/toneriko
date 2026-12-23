@@ -40,6 +40,7 @@ type OutboxDbJobName =
 	| 'userSuspensionPostEffects'
 	| 'acceptAllFollowRequests'
 	| 'broadcastActivity'
+	| 'scheduleNoteDraft'
 	| 'notePostCreate';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -61,7 +62,10 @@ function hasExecutionWaiter(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>
 
 /** queue の受理ではなく、実行の成功を SQL に記録するまで行を保持するジョブ。 */
 function awaitsDbExecution(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>): boolean {
-	return (row.queue === QUEUE.DB && row.name === 'broadcastActivity') || hasExecutionWaiter(row);
+	return (
+		(row.queue === QUEUE.DB && (row.name === 'broadcastActivity' || row.name === 'scheduleNoteDraft')) ||
+		hasExecutionWaiter(row)
+	);
 }
 
 type SerializedKeepJobs = Record<string, unknown> & {
@@ -209,6 +213,11 @@ function parseDbJobData(name: OutboxDbJobName, value: SerializedDbJobData): DbJo
 		case 'broadcastActivity':
 			// 本文と宛先は、実行時に SQL の行から読む。
 			return parseBroadcastActivityData(value) == null ? null : {};
+		case 'scheduleNoteDraft':
+			return typeof value['noteDraftId'] === 'string' &&
+				(value['previousScheduledAt'] === null || typeof value['previousScheduledAt'] === 'number')
+				? (value as DbJobMap['scheduleNoteDraft'])
+				: null;
 		case 'notePostCreate':
 			return typeof value['noteId'] === 'string' &&
 				typeof value['silent'] === 'boolean' &&
@@ -254,6 +263,7 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			'userSuspensionPostEffects',
 			'acceptAllFollowRequests',
 			'broadcastActivity',
+			'scheduleNoteDraft',
 			'notePostCreate',
 		].includes(row.name)
 	) {
@@ -321,6 +331,8 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			return { name, data: parsedData as DbJobMap['acceptAllFollowRequests'], opts };
 		case 'broadcastActivity':
 			return { name, data: parsedData as DbJobMap['broadcastActivity'], opts };
+		case 'scheduleNoteDraft':
+			return { name, data: parsedData as DbJobMap['scheduleNoteDraft'], opts };
 		case 'notePostCreate':
 			return { name, data: parsedData as DbJobMap['notePostCreate'], opts };
 		default:

@@ -20,7 +20,8 @@ import {
 	resolveAbuseUserReportInDatabase,
 	updateAbuseUserReportModerationNoteInDatabase,
 } from '@/core/abuse/abuse-user-report-store.js';
-import { enqueueDeliverJob } from '@/core/queue/deliver-queue.js';
+import { createDeliverJob } from '@/core/queue/deliver-queue.js';
+import { commitWithDeliveries } from '@/core/queue/queue-outbox-store.js';
 import { logModerationEventInDatabase } from '@/core/moderation/moderation-log-logic.js';
 import { listRoleAssignmentsByRoleIdsFromDatabase } from '@/core/role/role-assignment-store.js';
 import { listRolesFromDatabase } from '@/core/role/role-store.js';
@@ -287,13 +288,16 @@ export async function handleApiAdminForwardAbuseUserReport(
 		throw new Error('The report has already been forwarded.');
 	}
 
-	await markAbuseUserReportForwardedInDatabase(deps.db, report.id);
-
 	const actor = await fetchOrCreateSystemAccount(deps.db, deps.config, deps.meta, 'actor');
 	const targetUser = await fetchUserByIdOrFailFromDatabase(deps.db, report.targetUserId);
 	const flag = renderFlag(deps.config, actor, targetUser.uri!, report.comment);
 	const content = addActivityContext(deps.config, flag);
-	enqueueDeliverJob(deps.deliverQueue, deps.config, actor, content as IActivity, targetUser.inbox, false);
+	await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
+		if (!(await markAbuseUserReportForwardedInDatabase(db, report.id))) {
+			throw new Error('The report has already been forwarded.');
+		}
+		await enqueueDelivery(createDeliverJob(deps.config, actor, content as IActivity, targetUser.inbox, false));
+	});
 
 	await logModerationEventInDatabase(deps, me, 'forwardAbuseReport', {
 		reportId: report.id,

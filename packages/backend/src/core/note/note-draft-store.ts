@@ -46,6 +46,16 @@ export async function fetchNoteDraftByIdFromDatabase(
 	return row == null ? null : deserializeNoteDraft(row);
 }
 
+/** 投稿や他の更新と競合しないよう、行をロックして読む。transaction の中で呼ぶ。 */
+export async function lockNoteDraftByIdInDatabase(
+	db: MiDrizzleDatabase,
+	id: MiNoteDraft['id'],
+): Promise<MiNoteDraft | null> {
+	const [row] = await db.select().from(noteDraft).where(eq(noteDraft.id, id)).for('update');
+
+	return row == null ? null : deserializeNoteDraft(row);
+}
+
 async function fetchNoteDraftByIdOrFailFromDatabase(
 	db: MiDrizzleDatabase,
 	id: MiNoteDraft['id'],
