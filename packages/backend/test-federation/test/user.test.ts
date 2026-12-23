@@ -1,6 +1,7 @@
 import { describe, test, beforeAll } from 'vitest';
 import assert, { rejects, strictEqual } from 'node:assert';
 import { Person } from '@fedify/vocab';
+import { isAPIError } from 'misskey-js/api.js';
 import type * as Misskey from 'misskey-js';
 import {
 	createAccount,
@@ -8,6 +9,7 @@ import {
 	deliveryBarrier,
 	fetchActivityPubObject,
 	fetchAdmin,
+	hostKind,
 	resolveRemoteUser,
 	waitFor,
 } from './utils.js';
@@ -187,7 +189,22 @@ describe('User', () => {
 				await alice.client.request('i/delete-account', { password: alice.password });
 
 				// Delete の配送は非同期の outbox ディスパッチャを経由するため、フォロー解除の反映まで待つ。
-				await waitFor(async () => (await bob.client.request('users/following', { userId: bob.id })).length === 0);
+				await waitFor(async () => {
+					try {
+						return (await bob.client.request('users/following', { userId: bob.id })).length === 0;
+					} catch (error) {
+						// 本家は、一覧を読む間に相手の行が消えると 500 を返す。まだ消えている途中とみなし、期限まで確かめ直す。
+						if (
+							hostKind('b.test') === 'upstream' &&
+							isAPIError(error, 'users/following') &&
+							error.status === 500 &&
+							error.code === 'INTERNAL_ERROR'
+						) {
+							return false;
+						}
+						throw error;
+					}
+				});
 
 				await rejects(
 					async () => await bob.client.request('following/create', { userId: aliceInB.id }),
