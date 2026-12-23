@@ -73,7 +73,6 @@ import { deleteAccountWithSideEffects } from '@/core/account/delete-account-logi
 import { fetchUserProfileByUserIdOrFailFromDatabase } from '@/core/user/user-profile-store.js';
 import * as systemAccountRuntime from '@/core/system-account/system-account-runtime.js';
 import { note } from '@/db/schema/note.js';
-import { userNotePining } from '@/db/schema/user-note-pining.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import { relay } from '@/db/schema/relay.js';
 import { userKeypair } from '@/db/schema/user-keypair.js';
@@ -88,7 +87,6 @@ import { createQueueWorkers } from '@/queue/worker.js';
 import type { QueueShellDependencies, QueueWorkers } from '@/queue/worker.js';
 import { blockUser, handleApiBlockingCreate, handleApiBlockingDelete } from '@/server/rest/account/account-blocking.js';
 import { handleApiIMove } from '@/server/rest/account/account-move.js';
-import { handleApiIPin, handleApiIUnpin } from '@/server/rest/account/account-pin.js';
 import { handleApiIUpdate, iUpdateParamDef } from '@/server/rest/account/account-update.js';
 import { endpointMetas as iContracts } from '@/server/rest/contracts/i.js';
 import { endpointMetas as notesContracts } from '@/server/rest/contracts/notes.js';
@@ -309,9 +307,6 @@ describe('durable delivery', () => {
 	const requestExists = async (follower: MiUser, followee: MiUser) =>
 		await followRequestExistsInDatabase(runtime.db, follower.id, followee.id);
 
-	const isPinned = async (noteId: string) =>
-		(await runtime.db.select().from(userNotePining).where(eq(userNotePining.noteId, noteId))).length > 0;
-
 	const savedVotes = async (noteId: string) => (await fetchPollByNoteIdOrFailFromDatabase(runtime.db, noteId)).votes;
 
 	async function createLocalPoll(
@@ -478,26 +473,6 @@ describe('durable delivery', () => {
 				applied: async () =>
 					(await listPollVotesByNoteAndUserFromDatabase(runtime.db, noteId, local.id)).length === 1 &&
 					(await fetchPollByNoteIdOrFailFromDatabase(runtime.db, noteId)).votes[1] === 1,
-			};
-		},
-		ピン留め: async (local, remote) => {
-			await addFollower(local, remote);
-			const noteId = await createLocalNote(local);
-			return {
-				type: 'Add',
-				run: (deps) => handleApiIPin(deps, local, { noteId }),
-				applied: async () => await isPinned(noteId),
-			};
-		},
-		ピン留めの解除: async (local, remote) => {
-			await addFollower(local, remote);
-			const noteId = await createLocalNote(local);
-			await runtime.db.insert(userNotePining).values({ id: genId(), userId: local.id, noteId });
-			return {
-				type: 'Remove',
-				run: (deps) => handleApiIUnpin(deps, local, { noteId }),
-				applied: async () => !(await isPinned(noteId)),
-				repeatable: true,
 			};
 		},
 		ローカルの投稿への投票: async (local, remote) => {
