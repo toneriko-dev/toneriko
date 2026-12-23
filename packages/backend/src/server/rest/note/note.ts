@@ -30,7 +30,7 @@ import {
 import type { HttpRequestService } from '@/core/net/http-request-service.js';
 import { parseId } from '@/misc/id/parse-id.js';
 import type { Packed } from '@/misc/json-schema.js';
-import { shouldHideNoteByTime } from '@/misc/should-hide-note-by-time.js';
+import { effectiveVisibility } from '@/core/note/note-visibility.js';
 import { isUserRelated } from '@/misc/is-user-related.js';
 import { omitUndefined } from '@/misc/clone.js';
 import { misskeyId, paginationParams } from '@/misc/zod-params.js';
@@ -73,20 +73,11 @@ export async function isNoteContentVisibleForMe(
 		return false;
 	}
 	const author = await fetchUserByIdOrFailFromDatabase(deps.db, note.userId);
-	const createdAt = parseId(note.id).date;
 	if (author.requireSigninToViewContents && meId == null) {
 		return false;
 	}
-	if (shouldHideNoteByTime(author.makeNotesHiddenBefore, createdAt)) {
-		return false;
-	}
-	if (
-		(note.visibility === 'public' || note.visibility === 'home') &&
-		shouldHideNoteByTime(author.makeNotesFollowersOnlyBefore, createdAt)
-	) {
-		return await isVisibleForMe(deps, { ...note, visibility: 'followers' }, meId);
-	}
-	return await isVisibleForMe(deps, note, meId);
+	const visibility = effectiveVisibility(author, note);
+	return visibility != null && (await isVisibleForMe(deps, { ...note, visibility }, meId));
 }
 
 export async function packNoteMany(

@@ -3,11 +3,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { like } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { loadConfig } from '@/config.js';
 import { createFollowingInDatabase } from '@/core/user/following-store.js';
 import { createUserWithProfileAndPublickeyInDatabase } from '@/core/user/user-store.js';
 import { createPollInDatabase } from '@/core/note/poll-store.js';
+import { queueOutbox } from '@/db/schema/queue-outbox.js';
+import type { DeliverJobData } from '@/core/queue/types.js';
 import { genId } from '@/misc/id/gen-id.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
@@ -16,7 +19,7 @@ import type { QueryCounter } from '../../../query-counter.js';
 import { createApObjectRoutesApp } from '@/server/activitypub/object-routes.js';
 import type { ApObjectRoutesDependencies } from '@/server/activitypub/object-routes.js';
 import { createNoteInDatabase, fetchNoteByIdOrFailFromDatabase } from '@/core/note/note-store.js';
-import { deliverQuestionUpdate, renderNote } from '@/core/activitypub/notes-ap.js';
+import { handleQueueDeliverQuestionUpdate, renderNote } from '@/core/activitypub/notes-ap.js';
 
 describe('ActivityPub object routes', () => {
 	let runtime: RuntimeDependencies;
@@ -200,11 +203,11 @@ describe('ActivityPub object routes', () => {
 				votes: [1, 0],
 				multiple: false,
 			});
-			const addBulk = vi.spyOn(runtime.deliverQueue, 'addBulk').mockResolvedValue([]);
+			const scheduled = like(queueOutbox.orderingKey, `questionUpdateDelivery:${noteId}#%`);
 			try {
-				await deliverQuestionUpdate(runtime, noteId);
-				expect(addBulk).toHaveBeenCalledOnce();
-				const jobs = addBulk.mock.calls[0]![0];
+				await handleQueueDeliverQuestionUpdate(runtime, { noteId });
+				const rows = await runtime.db.select().from(queueOutbox).where(scheduled);
+				const jobs = rows.map((row) => row.data as { data: DeliverJobData });
 				expect(jobs.map((job) => job.data.to).sort()).toEqual(
 					(visibility === 'specified' ? [recipient.inbox] : [recipient.inbox, follower.inbox]).sort(),
 				);
@@ -221,7 +224,7 @@ describe('ActivityPub object routes', () => {
 					expect(activity.cc).toEqual([]);
 				}
 			} finally {
-				addBulk.mockRestore();
+				await runtime.db.delete(queueOutbox).where(scheduled);
 			}
 		},
 	);

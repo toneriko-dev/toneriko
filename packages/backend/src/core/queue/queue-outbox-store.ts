@@ -22,8 +22,10 @@ import type {
 	QueueOutboxRow,
 } from '@/db/schema/queue-outbox.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
+import type { MiNote } from '@/models/Note.js';
 import { acquireAdvisoryTransactionLockInDatabase } from '@/misc/db-advisory-lock.js';
 import { genId } from '@/misc/id/gen-id.js';
+import { noteVisibilities } from '@/types.js';
 import { trackPromise } from '@/misc/promise-tracker.js';
 import { QUEUE } from '@/core/queue/const.js';
 import type { DbBroadcastActivityData, DbJobMap, DeliverJobBulkInput, DeliverJobData } from '@/core/queue/types.js';
@@ -44,6 +46,7 @@ type OutboxDbJobName =
 	| 'acceptAllFollowRequests'
 	| 'broadcastActivity'
 	| 'deliverAccountUpdate'
+	| 'deliverQuestionUpdate'
 	| 'scheduleNoteDraft'
 	| 'notePostCreate';
 
@@ -67,7 +70,8 @@ function hasExecutionWaiter(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>
 /** queue の受理ではなく、実行の成功を SQL に記録するまで行を保持するジョブ。 */
 function awaitsDbExecution(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>): boolean {
 	return (
-		(row.queue === QUEUE.DB && ['broadcastActivity', 'deliverAccountUpdate', 'scheduleNoteDraft'].includes(row.name)) ||
+		(row.queue === QUEUE.DB &&
+			['broadcastActivity', 'deliverAccountUpdate', 'deliverQuestionUpdate', 'scheduleNoteDraft'].includes(row.name)) ||
 		hasExecutionWaiter(row)
 	);
 }
@@ -104,6 +108,7 @@ type SerializedDeliverData = Record<string, unknown> & {
 	to?: unknown;
 	isSharedInbox?: unknown;
 	skipIfSenderDeleted?: unknown;
+	question?: unknown;
 	userStateGuard?: unknown;
 	followStateGuard?: unknown;
 };
@@ -219,6 +224,8 @@ function parseDbJobData(name: OutboxDbJobName, value: SerializedDbJobData): DbJo
 			return isRecord(value['user']) && typeof value['user']['id'] === 'string'
 				? (value as DbJobMap['deliverAccountUpdate'])
 				: null;
+		case 'deliverQuestionUpdate':
+			return typeof value['noteId'] === 'string' ? (value as DbJobMap['deliverQuestionUpdate']) : null;
 		case 'broadcastActivity':
 			// 本文と宛先は、実行時に SQL の行から読む。
 			return parseBroadcastActivityData(value) == null ? null : {};
@@ -273,6 +280,7 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			'acceptAllFollowRequests',
 			'broadcastActivity',
 			'deliverAccountUpdate',
+			'deliverQuestionUpdate',
 			'scheduleNoteDraft',
 			'notePostCreate',
 		].includes(row.name)
@@ -343,6 +351,8 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			return { name, data: parsedData as DbJobMap['broadcastActivity'], opts };
 		case 'deliverAccountUpdate':
 			return { name, data: parsedData as DbJobMap['deliverAccountUpdate'], opts };
+		case 'deliverQuestionUpdate':
+			return { name, data: parsedData as DbJobMap['deliverQuestionUpdate'], opts };
 		case 'scheduleNoteDraft':
 			return { name, data: parsedData as DbJobMap['scheduleNoteDraft'], opts };
 		case 'notePostCreate':
@@ -418,6 +428,24 @@ function parseDeliverOutboxJob(row: QueueOutboxRow): DeliverJobBulkInput | null 
 		};
 	}
 
+	let question: DeliverJobData['question'];
+	if (data.question !== undefined) {
+		const guard = data.question;
+		if (
+			!isRecord(guard) ||
+			typeof guard['noteId'] !== 'string' ||
+			!noteVisibilities.includes(guard['visibility'] as MiNote['visibility']) ||
+			typeof guard['toRelay'] !== 'boolean'
+		) {
+			return null;
+		}
+		question = {
+			noteId: guard['noteId'],
+			visibility: guard['visibility'] as MiNote['visibility'],
+			toRelay: guard['toRelay'],
+		};
+	}
+
 	return {
 		name: envelope.name,
 		data: {
@@ -429,6 +457,7 @@ function parseDeliverOutboxJob(row: QueueOutboxRow): DeliverJobBulkInput | null 
 			...(data.skipIfSenderDeleted === undefined ? {} : { skipIfSenderDeleted: data.skipIfSenderDeleted }),
 			...(userStateGuard == null ? {} : { userStateGuard }),
 			...(followStateGuard == null ? {} : { followStateGuard }),
+			...(question == null ? {} : { question }),
 		},
 		opts: {
 			...(opts.attempts === undefined ? {} : { attempts: opts.attempts }),

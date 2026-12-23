@@ -29,6 +29,13 @@ export type DeliverJobData = {
 	isSharedInbox: boolean;
 	/** 送信者のアカウントが削除されていたら送らない。 */
 	skipIfSenderDeleted?: boolean;
+	/** アンケートの結果の配送。登録した後に公開範囲が変わっても、送る時点の範囲に合う本文を、読める相手にだけ送る。 */
+	question?: {
+		noteId: MiNote['id'];
+		/** 登録した本文が前提にしている公開範囲。 */
+		visibility: MiNote['visibility'];
+		toRelay: boolean;
+	};
 	userStateGuard?: UserStateGuard;
 	followStateGuard?: {
 		followerId: MiUser['id'];
@@ -90,6 +97,7 @@ export type DbJobMap = {
 	acceptAllFollowRequests: DbJobDataWithUser;
 	broadcastActivity: Record<never, never>;
 	deliverAccountUpdate: DbJobDataWithUser;
+	deliverQuestionUpdate: DbDeliverQuestionUpdateData;
 	scheduleNoteDraft: DbScheduleNoteDraftJobData;
 	notePostCreate: DbNotePostCreateJobData;
 };
@@ -113,6 +121,10 @@ export type DbBroadcastActivityData = {
 	inboxes: string[];
 	sharedInboxes: string[];
 	relayInboxes: string[];
+};
+
+export type DbDeliverQuestionUpdateData = {
+	noteId: MiNote['id'];
 };
 
 export type DbExportFollowingData = {
