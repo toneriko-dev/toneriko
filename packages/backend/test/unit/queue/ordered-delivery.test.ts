@@ -4,7 +4,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import { eq, sql } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import { loadConfig } from '@/config.js';
 import type { Config } from '@/config.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
@@ -200,6 +200,8 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 	const scenarios = listScenarios();
 	let rows: (typeof queueOutbox.$inferSelect)[];
 	let receipts: Set<string>;
+	/** 2 件以上の予定を同時に発行していたことがある orderingKey。 */
+	const overlapped = new Set<string | null>();
 
 	const jobIdOf = (row: { id: string }) => `outbox-${row.id}`;
 
@@ -298,6 +300,13 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 				leaseExpiresAt: sql`CASE WHEN ${queueOutbox.leaseExpiresAt} IS NULL THEN NULL ELSE CURRENT_TIMESTAMP - interval '1 second' END`,
 			});
 			while ((await dispatchQueueOutbox(runtime.db, runtime.dbQueue, deliverQueue)) > 0);
+			const inFlight = await runtime.db
+				.select({ key: queueOutbox.orderingKey })
+				.from(queueOutbox)
+				.where(inArray(queueOutbox.state, ['publishing', 'published', 'reconciling']))
+				.groupBy(queueOutbox.orderingKey)
+				.having(sql`count(*) > 1`);
+			for (const { key } of inFlight) overlapped.add(key);
 
 			await each(async (scenario) => {
 				for (const [index, row] of scenario.rows.entries()) {
@@ -357,6 +366,10 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 		expect(
 			violations((scenario) => scenario.rows.some(({ id }) => (rowOf(id)?.state ?? 'deadLetter') !== 'deadLetter')),
 		).toEqual([]);
+	});
+
+	test('同じ相手への予定は、同時に 1 件しか発行しない', () => {
+		expect(violations(({ key }) => overlapped.has(key))).toEqual([]);
 	});
 
 	test('最後の操作が、相手にとっても最後になる', () => {
