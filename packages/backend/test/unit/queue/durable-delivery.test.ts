@@ -658,6 +658,19 @@ describe('durable delivery', () => {
 		);
 	});
 
+	test('申請をやり直しても元の申請と同じ Follow を送り、取り消すと相手に申請が残らない', async () => {
+		const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+		const stopped = { ...deps, ...outage };
+		await handleApiFollowingCreate(stopped, local, { userId: remote.id });
+		await handleApiFollowingCreate(stopped, local, { userId: remote.id });
+		const [first, second] = await pendingActivities();
+		expect(second!.id).toBe(first!.id);
+		await handleApiFollowingRequestsCancel(stopped, local, { userId: remote.id });
+		await startWorkers();
+		await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
+		expect(receivedReferences().map(([type, , target]) => [type, target])).toEqual([['Undo', first!.id]]);
+	});
+
 	test('拒否が届く前に新しい申請を承認すると、拒否と承認が、それぞれの申請を指して順に届く', async () => {
 		const local = await createLocalUser();
 		const remote = await createRemoteUser();

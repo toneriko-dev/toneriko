@@ -21,7 +21,6 @@ import { blockingExistsInDatabase } from '@/core/user/blocking-store.js';
 import {
 	createFollowRequestInDatabase,
 	deleteFollowRequestByIdFromDatabase,
-	deleteFollowRequestFromDatabase,
 	fetchFollowRequestFromDatabase,
 	followRequestExistsInDatabase,
 	listAllFollowRequestsByFolloweeIdFromDatabase,
@@ -387,13 +386,16 @@ export async function createFollowRequestWithSideEffects(
 ): Promise<void> {
 	await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
 		await lockFollowingUserPairInDatabase(db, follower.id, followee.id);
-		await deleteFollowRequestFromDatabase(db, follower.id, followee.id);
+		const previous = await fetchFollowRequestFromDatabase(db, follower.id, followee.id);
+		if (previous != null) await deleteFollowRequestByIdFromDatabase(db, previous.id);
+		// 返事を待つ間のやり直しは、同じ Follow をもう一度送る。ID を変えると、相手に取り消せない申請が残る。
+		const resent = isLocalUser(follower) && isRemoteUser(followee) ? previous : null;
 		const followRequest = await createFollowRequestInDatabase(db, {
-			id: genId(),
+			id: resent?.id ?? genId(),
 			followerId: follower.id,
 			followeeId: followee.id,
 			withReplies,
-			requestId,
+			requestId: requestId ?? resent?.requestId ?? undefined,
 			followerHost: follower.host,
 			followerInbox: isRemoteUser(follower) ? follower.inbox : undefined,
 			followerSharedInbox: isRemoteUser(follower) ? follower.sharedInbox : undefined,
