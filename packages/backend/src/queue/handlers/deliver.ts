@@ -13,6 +13,8 @@ import type { MiMeta } from '@/models/entities.js';
 import type { DeliverJobData } from '@/core/queue/types.js';
 import { DeliveryRightLostError } from '@/core/queue/delivery-right.js';
 import type { DeliveryRight } from '@/core/queue/delivery-right.js';
+import { fetchNoteByIdFromDatabase } from '@/core/note/note-store.js';
+import { effectiveVisibility } from '@/core/note/note-visibility.js';
 import { fetchUserByIdFromDatabase } from '@/core/user/user-store.js';
 import { fetchFollowingByFollowerIdAndFolloweeIdFromDatabase } from '@/core/user/following-store.js';
 import { createLogger } from '@/logger.js';
@@ -74,6 +76,14 @@ async function reasonNotToSend(
 			guard.followeeId,
 		);
 		if (relationship?.id !== guard.followingId) return 'skip (stale follow acceptance)';
+	}
+	if (data.noteGuard != null) {
+		const note = await fetchNoteByIdFromDatabase(deps.db, data.noteGuard.noteId);
+		const author = note == null ? null : await fetchUserByIdFromDatabase(deps.db, note.userId);
+		const visibility = note == null || author == null ? null : effectiveVisibility(author, note);
+		if (visibility == null || (data.noteGuard.publicOnly && visibility !== 'public')) {
+			return 'skip (note is no longer available)';
+		}
 	}
 	if (data.skipIfSenderDeleted) {
 		const sender = await fetchUserByIdFromDatabase(deps.db, data.user.id);

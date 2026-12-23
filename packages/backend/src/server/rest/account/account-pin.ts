@@ -8,6 +8,7 @@ import { z } from 'zod';
 import {
 	createUserNotePiningWithinLimitInDatabase,
 	deleteUserNotePiningFromDatabase,
+	lockUserNotePiningsInDatabase,
 } from '@/core/user/user-note-pining-store.js';
 import { fetchNoteByIdAndUserIdFromDatabase } from '@/core/note/note-store.js';
 import type { Config } from '@/config.js';
@@ -88,6 +89,10 @@ function renderRemove(
 	return { type: 'Remove', actor: genLocalUserUri(config, user.id), target, object };
 }
 
+function isPinnedChangeFederated(user: { host: MiUser['host'] }, note: MiNote): boolean {
+	return user.host == null && !note.localOnly && (note.visibility === 'public' || note.visibility === 'home');
+}
+
 /**
  * ピン留めの変更をフォロワーとリレーに届ける予定を、変更と同じ transaction で保存する。連合しない投稿なら null。
  * 相手のピン留めには上限があり、順番が変わると追加が入らないことがあるので、利用者ごとに変更した順で届ける。
@@ -99,7 +104,7 @@ async function enqueuePinnedChangeInOutbox(
 	note: MiNote,
 	isAddition: boolean,
 ): Promise<string | null> {
-	if (user.host != null || note.localOnly || (note.visibility !== 'public' && note.visibility !== 'home')) return null;
+	if (!isPinnedChangeFederated(user, note)) return null;
 	const target = `${config.instance.url}/users/${user.id}/collections/featured`;
 	const item = `${config.instance.url}/notes/${note.id}`;
 	return await enqueueActivityBroadcastInOutbox(db, {
@@ -113,6 +118,23 @@ async function enqueuePinnedChangeInOutbox(
 		directRecipients: [],
 		orderingGroup: `pinning:${user.id}`,
 	});
+}
+
+/**
+ * 投稿を消す transaction で、消す前に呼ぶ。ピン留めしていれば、解除と、それを届ける予定を保存する。
+ * 投稿の Delete は次の追加と順番を守らないので、解除を送らないと、相手のピン留めが上限のままで次の追加が入らない。
+ * 投稿の削除を利用者ごとに 1 つずつにしないよう、ピン留めのロックは取らない。同じ投稿の追加と同時に消したときは、
+ * 解除を送らずに Delete だけを送ることがある。
+ */
+export async function unpinBeforeDeletingNote(
+	db: MiDrizzleDatabase,
+	config: Pick<Config, 'instance'>,
+	user: { id: MiUser['id']; host: MiUser['host'] },
+	note: MiNote,
+): Promise<string | null> {
+	if (!isPinnedChangeFederated(user, note)) return null;
+	const unpinned = await deleteUserNotePiningFromDatabase(db, { userId: user.id, noteId: note.id });
+	return unpinned ? await enqueuePinnedChangeInOutbox(db, config, user, note, false) : null;
 }
 
 export async function addPinned(deps: AccountPinDependencies, user: MiUser, noteId: string): Promise<void> {
@@ -156,6 +178,8 @@ export async function removePinned(
 
 	const outboxId = await deps.db.transaction(async (transaction) => {
 		const tx = transaction as MiDrizzleDatabase;
+		// 確定する前の追加を見落とさない。
+		await lockUserNotePiningsInDatabase(tx, user.id);
 		await deleteUserNotePiningFromDatabase(tx, { userId: user.id, noteId: note.id });
 		return await enqueuePinnedChangeInOutbox(tx, deps.config, user, note, false);
 	});

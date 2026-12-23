@@ -29,6 +29,12 @@ export type DeliverJobData = {
 	isSharedInbox: boolean;
 	/** 送信者のアカウントが削除されていたら送らない。 */
 	skipIfSenderDeleted?: boolean;
+	/** 投稿の内容を含む配送。投稿が消えるか、作者だけが読める状態になったら送らない。 */
+	noteGuard?: {
+		noteId: MiNote['id'];
+		/** リレーへの配送。公開の投稿でなくなったら送らない。 */
+		publicOnly: boolean;
+	};
 	userStateGuard?: UserStateGuard;
 	followStateGuard?: {
 		followerId: MiUser['id'];

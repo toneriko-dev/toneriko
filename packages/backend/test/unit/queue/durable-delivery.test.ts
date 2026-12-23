@@ -30,7 +30,11 @@ import {
 	enqueueOrderedDeliverJobsInOutbox,
 	publishAfterCommit,
 } from '@/core/queue/queue-outbox-store.js';
-import { enqueueActivityBroadcastInOutbox, handleQueueBroadcastActivity } from '@/core/activitypub/notes-ap.js';
+import {
+	enqueueActivityBroadcastInOutbox,
+	enqueueQuestionUpdateInOutbox,
+	handleQueueBroadcastActivity,
+} from '@/core/activitypub/notes-ap.js';
 import type { IAccept, IActivity, ICreate, IReject } from '@/core/activitypub/type.js';
 import { createBlockingInDatabase, blockingExistsInDatabase } from '@/core/user/blocking-store.js';
 import {
@@ -301,7 +305,11 @@ describe('durable delivery', () => {
 
 	const savedVotes = async (noteId: string) => (await fetchPollByNoteIdOrFailFromDatabase(runtime.db, noteId)).votes;
 
-	async function createLocalPoll(author: MiLocalUser, attributes: Partial<typeof note.$inferInsert> = {}) {
+	async function createLocalPoll(
+		author: MiLocalUser,
+		attributes: Partial<typeof note.$inferInsert> = {},
+		expiresAt: Date | null = null,
+	) {
 		const id = genId();
 		await createNoteInDatabase(runtime.db, {
 			id,
@@ -316,6 +324,7 @@ describe('durable delivery', () => {
 			choices: ['a', 'b'],
 			votes: [0, 0],
 			multiple: false,
+			expiresAt,
 			noteVisibility: 'public',
 			userId: author.id,
 			userHost: null,
@@ -913,7 +922,31 @@ describe('durable delivery', () => {
 			expect(await receivedPins(3)).toEqual({ [pathOf(remote.inbox)]: [`Remove ${a}`, `Remove ${a}`, `Add ${b}`] });
 		}, 40_000);
 
-		test('失敗が確定した追加は、同じ投稿の解除が届いた後に再試行できない', async () => {
+		/** 相手のサーバーのピン留めの一覧。上限を超える追加は、受け取った後に捨てる。 */
+		function remotePins(limit: number, initial: string[] = []) {
+			const pins = new Set(initial);
+			return {
+				list: () => [...pins].sort(),
+				apply: (activity: Received['activity']) => {
+					const { type, object } = activity as unknown as PinActivity;
+					if (type !== 'Add' && type !== 'Remove') return;
+					const noteId = object.split('/').at(-1)!;
+					if (type === 'Remove') pins.delete(noteId);
+					else if (pins.size < limit) pins.add(noteId);
+				},
+			};
+		}
+		const isRemove = (activity: Received['activity']) => activity.type === 'Remove';
+		const pinDirectly = async (local: MiLocalUser, noteId: string) =>
+			await runtime.db.insert(userNotePining).values({ id: genId(), userId: local.id, noteId });
+		const failedRows = async () =>
+			await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.state, 'deadLetter'));
+		const expectNothingPending = async () =>
+			await vi.waitFor(async () => expect(await runtime.db.select().from(queueOutbox)).toEqual([]), {
+				timeout: 20_000,
+			});
+
+		test('失敗が確定した追加は、同じ投稿の解除が届いた後に、元の順番で片付く', async () => {
 			const local = await createLocalUser();
 			const remote = await createRemoteUser();
 			await addFollower(local, remote);
@@ -922,22 +955,215 @@ describe('durable delivery', () => {
 			await startWorkers();
 			await handleApiIPin(deps, local, { noteId: a });
 			await handleApiIPin(deps, local, { noteId: b });
-			await vi.waitFor(
-				async () =>
-					expect(await runtime.db.select().from(queueOutbox)).toMatchObject([
-						{ state: 'deadLetter' },
-						{ state: 'deadLetter' },
-					]),
+			await vi.waitFor(async () => expect(await failedRows()).toHaveLength(2), { timeout: 15_000 });
+			const pins = remotePins(5);
+			respond = async (activity) => {
+				pins.apply(activity);
+				return 202;
+			};
+			await handleApiIUnpin(deps, local, { noteId: a });
+			await receivedPins(6);
+			expect(pins.list()).toEqual([b]);
+			await expectNothingPending();
+		}, 40_000);
+
+		test('枠を空ける解除の失敗が確定した後に、次の追加が届いたら、解除から送り直して一覧をそろえる', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const [a, b] = [await createLocalNote(local), await createLocalNote(local)];
+			await pinDirectly(local, a);
+			const pins = remotePins(1, [a]);
+			let failed = false;
+			respond = async (activity) => {
+				if (isRemove(activity) && !failed) {
+					failed = true;
+					return 400;
+				}
+				pins.apply(activity);
+				return 202;
+			};
+			await startWorkers();
+			await handleApiIUnpin(deps, local, { noteId: a });
+			await vi.waitFor(async () => expect(await failedRows()).toHaveLength(1), { timeout: 15_000 });
+			await handleApiIPin(deps, local, { noteId: b });
+			await receivedPins(4);
+			expect(pins.list()).toEqual([b]);
+			await expectNothingPending();
+		}, 40_000);
+
+		test('相手が受け付けない解除は、次の追加が届いた後に 1 回だけ送り直して終える', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const [a, b] = [await createLocalNote(local), await createLocalNote(local)];
+			await pinDirectly(local, a);
+			respond = async (activity) => (isRemove(activity) ? 400 : 202);
+			await startWorkers();
+			await handleApiIUnpin(deps, local, { noteId: a });
+			await vi.waitFor(async () => expect(await failedRows()).toHaveLength(1), { timeout: 15_000 });
+			await handleApiIPin(deps, local, { noteId: b });
+			expect(await receivedPins(4)).toEqual({
+				[pathOf(remote.inbox)]: [`Remove ${a}`, `Add ${b}`, `Remove ${a}`, `Add ${b}`],
+			});
+			await expectNothingPending();
+		}, 40_000);
+
+		test('失敗が確定した解除は、後の追加を送っている間は再試行できない', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const [a, b] = [await createLocalNote(local), await createLocalNote(local)];
+			await pinDirectly(local, a);
+			const pins = remotePins(1, [a]);
+			const sending = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let failed = false;
+			respond = async (activity) => {
+				if (isRemove(activity) && !failed) {
+					failed = true;
+					return 400;
+				}
+				sending.resolve();
+				await release.promise;
+				pins.apply(activity);
+				return 202;
+			};
+			await startWorkers();
+			await handleApiIUnpin(deps, local, { noteId: a });
+			const [row] = await vi.waitFor(
+				async () => {
+					const rows = await failedRows();
+					expect(rows).toHaveLength(1);
+					return rows;
+				},
 				{ timeout: 15_000 },
 			);
-			respond = async () => 202;
-			await handleApiIUnpin(deps, local, { noteId: a });
-			await receivedPins(3);
-			// 関係のない投稿の失敗は残り、後から再試行できる。
-			const rows = await runtime.db.select().from(queueOutbox);
-			expect(rows).toHaveLength(1);
-			expect(JSON.stringify(rows[0]!.data)).toContain(b);
+			await handleApiIPin(deps, local, { noteId: b });
+			await sending.promise;
+			try {
+				expect(await retryQueueOutboxDeadLetter(runtime, row!.id, row!.revision)).toBe(false);
+			} finally {
+				release.resolve();
+			}
+			await receivedPins(4);
+			expect(pins.list()).toEqual([b]);
+			await expectNothingPending();
 		}, 40_000);
+
+		describe('宛先ごとの配送を作れないまま失敗が確定した操作', () => {
+			/** 宛先ごとの配送の保存だけを失敗させ、操作の予定を失敗として確定させる。 */
+			async function failExpansion(local: MiLocalUser, operation: () => Promise<unknown>) {
+				await runtime.db.execute(
+					sql.raw(`
+						CREATE FUNCTION pg_temp_refuse_pins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+						CREATE TRIGGER refuse_pins BEFORE INSERT ON queue_outbox FOR EACH ROW
+							WHEN (NEW."orderingKey" LIKE 'pinning:${local.id}#%') EXECUTE FUNCTION pg_temp_refuse_pins();
+					`),
+				);
+				try {
+					await operation();
+					await runtime.db.update(queueOutbox).set({ opts: { attempts: 1, removeOnComplete: true } });
+					await startWorkers();
+					return await vi.waitFor(
+						async () => {
+							const rows = await failedRows();
+							expect(rows).toMatchObject([{ name: 'broadcastActivity' }]);
+							return rows[0]!;
+						},
+						{ timeout: 20_000 },
+					);
+				} finally {
+					await runtime.db.execute(sql`DROP FUNCTION pg_temp_refuse_pins() CASCADE`);
+				}
+			}
+
+			test('追加は、解除より先に届き、後から再試行できない', async () => {
+				const local = await createLocalUser();
+				const remote = await createRemoteUser();
+				await addFollower(local, remote);
+				const a = await createLocalNote(local);
+				const row = await failExpansion(
+					local,
+					async () => await handleApiIPin({ ...deps, ...outage }, local, { noteId: a }),
+				);
+				await handleApiIUnpin(deps, local, { noteId: a });
+				await receivedPins(1);
+				expect(await retryQueueOutboxDeadLetter(runtime, row.id, row.revision)).toBe(false);
+				expect(await receivedPins(2)).toEqual({ [pathOf(remote.inbox)]: [`Add ${a}`, `Remove ${a}`] });
+				await expectNothingPending();
+			}, 60_000);
+
+			test('解除は、次の追加より先に届く', async () => {
+				const local = await createLocalUser();
+				const remote = await createRemoteUser();
+				await addFollower(local, remote);
+				const [a, b] = [await createLocalNote(local), await createLocalNote(local)];
+				await pinDirectly(local, a);
+				await failExpansion(local, async () => await handleApiIUnpin({ ...deps, ...outage }, local, { noteId: a }));
+				await handleApiIPin(deps, local, { noteId: b });
+				expect(await receivedPins(2)).toEqual({ [pathOf(remote.inbox)]: [`Remove ${a}`, `Add ${b}`] });
+				await expectNothingPending();
+			}, 60_000);
+
+			test('後の操作がなければ、管理画面から再試行できる', async () => {
+				const local = await createLocalUser();
+				const remote = await createRemoteUser();
+				await addFollower(local, remote);
+				const a = await createLocalNote(local);
+				const row = await failExpansion(
+					local,
+					async () => await handleApiIPin({ ...deps, ...outage }, local, { noteId: a }),
+				);
+				expect(await retryQueueOutboxDeadLetter(runtime, row.id, row.revision)).toBe(true);
+				expect(await receivedPins(1)).toEqual({ [pathOf(remote.inbox)]: [`Add ${a}`] });
+				await expectNothingPending();
+			}, 60_000);
+		});
+
+		test('ピン留めした投稿を消した後の追加は、解除より後に届く', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const [a, b] = [await createLocalNote(local), await createLocalNote(local)];
+			await pinDirectly(local, a);
+			const pins = remotePins(1, [a]);
+			let refusals = 0;
+			// 枠を空ける活動は、投稿の Delete も解除も、最初の 2 回は受け付けない。
+			respond = async (activity) => {
+				if (activity.type !== 'Add' && refusals < 2) {
+					refusals++;
+					return 503;
+				}
+				pins.apply(activity);
+				return 202;
+			};
+			await startWorkers();
+			await handleApiNotesDelete(deps, local, { noteId: a }, contractErrors(notesContracts['notes/delete']));
+			await handleApiIPin(deps, local, { noteId: b });
+			await expectNothingPending();
+			await vi.waitFor(() => expect(received.map(({ activity }) => activity.type)).toContain('Delete'));
+			expect(pins.list()).toEqual([b]);
+			const accepted = received
+				.filter(({ activity }) => activity.type !== 'Delete')
+				.map(({ activity }) => activity.type);
+			expect(accepted.slice(-2)).toEqual(['Remove', 'Add']);
+		}, 40_000);
+
+		test.each([
+			{ title: 'ピン留めしていない投稿', attributes: { visibility: 'public' as const }, pinned: false },
+			{ title: '連合しない投稿', attributes: { localOnly: true }, pinned: true },
+			{ title: 'フォロワー限定の投稿', attributes: { visibility: 'followers' as const }, pinned: true },
+		])('$title を消しても、解除は送らない', async ({ attributes, pinned }) => {
+			const local = await createLocalUser();
+			await addFollower(local, await createRemoteUser());
+			const noteId = await createLocalNote(local);
+			await runtime.db.update(note).set(attributes).where(eq(note.id, noteId));
+			if (pinned) await pinDirectly(local, noteId);
+			const stopped = { ...deps, ...outage };
+			await handleApiNotesDelete(stopped, local, { noteId }, contractErrors(notesContracts['notes/delete']));
+			expect(await pendingTypes()).not.toContain('Remove');
+		});
 
 		test('同じ投稿の追加と解除が同時に来ても、最後に届く操作は保存した状態と一致する', async () => {
 			const local = await createLocalUser();
@@ -980,6 +1206,10 @@ describe('durable delivery', () => {
 	});
 
 	describe('アンケートの結果', () => {
+		const expectNothingLeft = async () =>
+			await vi.waitFor(async () => expect(await runtime.db.select().from(queueOutbox)).toEqual([]), {
+				timeout: 15_000,
+			});
 		type Question = { type: string; oneOf: { replies: { totalItems: number } }[] };
 		async function receivedResults(count: number): Promise<Record<string, number[][]>> {
 			await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(count), { timeout: 30_000 });
@@ -1051,6 +1281,150 @@ describe('durable delivery', () => {
 				config.queues.backoff.initialDelayMs = 1000;
 			}
 		}, 40_000);
+
+		test.each([{ to: '個別の inbox' }, { to: '共有 inbox' }])(
+			'再試行を待つ間に宛先が $to に変わっても、古い結果は後から届かない',
+			async ({ to }) => {
+				config.queues.backoff.initialDelayMs = 4000;
+				try {
+					const local = await createLocalUser();
+					const remote = await createRemoteUser();
+					const shared = `http://127.0.0.1:${receiverPort}/shared-${genId()}`;
+					const toShared = to === '共有 inbox';
+					// メンションした相手には個別の inbox に、フォロワーになっている間は共有 inbox に送る。
+					await runtime.db.update(user).set({ sharedInbox: shared }).where(eq(user.id, remote.id));
+					const noteId = await createLocalPoll(local, { mentions: [remote.id] });
+					if (!toShared) await addFollower(local, remote, shared);
+					respond = async () => 503;
+					await startWorkers();
+					await vote(deps, await createLocalUser(), noteId, 0);
+					await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
+					const [{ path: previous }] = received as [Received];
+					respond = async () => 202;
+					received = [];
+					if (toShared) await addFollower(local, remote, shared);
+					else await runtime.db.delete(following).where(eq(following.followeeId, local.id));
+					await vote(deps, await createLocalUser(), noteId, 0);
+					await receivedResults(1);
+					await delay(5000);
+					const results = await receivedResults(1);
+					expect(Object.keys(results)).not.toContain(previous);
+					expect(Object.values(results)).toEqual([[[2, 0]]]);
+				} finally {
+					config.queues.backoff.initialDelayMs = 1000;
+				}
+			},
+			40_000,
+		);
+
+		describe('作者が過去の投稿の公開範囲を狭めたとき', () => {
+			const restrict = async (local: MiLocalUser, values: Partial<typeof user.$inferInsert>) =>
+				await runtime.db.update(user).set(values).where(eq(user.id, local.id));
+			const addRelay = async () => {
+				const inbox = `http://127.0.0.1:${receiverPort}/relay-${genId()}`;
+				await createRelayInDatabase(runtime.db, { id: genId(), inbox, status: 'accepted' });
+				return new URL(inbox).pathname;
+			};
+
+			test.each(['public', 'followers', 'specified'] as const)(
+				'結果を届ける前に作者だけの投稿 (元は %s) になったら、誰にも送らない',
+				async (visibility) => {
+					const local = await createLocalUser();
+					const [mentioned, later] = [await createRemoteUser(), await createRemoteUser()];
+					await addRelay();
+					const recipients = { mentions: [mentioned.id], visibleUserIds: [mentioned.id] };
+					const noteId = await createLocalPoll(local, { visibility, ...recipients });
+					await vote({ ...deps, ...outage }, local, noteId, 0);
+					await restrict(local, { makeNotesHiddenBefore: Math.floor(Date.now() / 1000) + 60 });
+					await addFollower(local, later);
+					await startWorkers();
+					await expectNothingLeft();
+					expect(received).toEqual([]);
+				},
+				20_000,
+			);
+
+			test('結果を届ける前にフォロワー限定の投稿になったら、リレーには送らない', async () => {
+				const local = await createLocalUser();
+				const follower = await createRemoteUser();
+				await addFollower(local, follower);
+				await addRelay();
+				const noteId = await createLocalPoll(local);
+				await vote({ ...deps, ...outage }, local, noteId, 0);
+				await restrict(local, { makeNotesFollowersOnlyBefore: Math.floor(Date.now() / 1000) + 60 });
+				await startWorkers();
+				expect(await receivedResults(1)).toEqual({ [new URL(follower.inbox).pathname]: [[1, 0]] });
+				const { to, cc } = received[0]!.activity as unknown as { to: string[]; cc: string[] };
+				expect([...to, ...cc]).toEqual([`${config.instance.url}/users/${local.id}/followers`]);
+				await expectNothingLeft();
+			}, 20_000);
+
+			test('再試行を待つ間にフォロワー限定の投稿になったら、リレーへの再試行だけをやめる', async () => {
+				const local = await createLocalUser();
+				const follower = await createRemoteUser();
+				await addFollower(local, follower);
+				await addRelay();
+				const noteId = await createLocalPoll(local);
+				respond = async () => 503;
+				await startWorkers();
+				await vote(deps, local, noteId, 0);
+				await vi.waitFor(() => expect(received).toHaveLength(2), { timeout: 15_000 });
+				await restrict(local, { makeNotesFollowersOnlyBefore: Math.floor(Date.now() / 1000) + 60 });
+				respond = async () => 202;
+				received = [];
+				expect(await receivedResults(1)).toEqual({ [new URL(follower.inbox).pathname]: [[1, 0]] });
+				await expectNothingLeft();
+			}, 20_000);
+
+			test('再試行を待つ間に作者だけの投稿になったら、再試行しない', async () => {
+				const local = await createLocalUser();
+				await addFollower(local, await createRemoteUser());
+				const noteId = await createLocalPoll(local);
+				respond = async () => 503;
+				await startWorkers();
+				await vote(deps, local, noteId, 0);
+				await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
+				await restrict(local, { makeNotesHiddenBefore: Math.floor(Date.now() / 1000) + 60 });
+				respond = async () => 202;
+				await expectNothingLeft();
+				expect(received).toHaveLength(1);
+			}, 20_000);
+		});
+
+		test('再試行を待つ間に投稿を消したら、Delete の後に結果を送らない', async () => {
+			const local = await createLocalUser();
+			await addFollower(local, await createRemoteUser());
+			const noteId = await createLocalPoll(local);
+			respond = async (activity) => (activity.type === 'Update' ? 503 : 202);
+			await startWorkers();
+			await vote(deps, local, noteId, 0);
+			await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
+			await handleApiNotesDelete(deps, local, { noteId }, contractErrors(notesContracts['notes/delete']));
+			await vi.waitFor(() => expect(received.at(-1)!.activity.type).toBe('Delete'), { timeout: 15_000 });
+			const count = received.length;
+			await expectNothingLeft();
+			expect(received).toHaveLength(count);
+		}, 20_000);
+
+		test.each([
+			{ key: 'endTime', offsetMs: 3_600_000 },
+			{ key: 'closed', offsetMs: -1000 },
+		])('期限のある投票は、リレーに送る署名付きの本文でも $key が日時になる', async ({ key, offsetMs }) => {
+			const local = await createLocalUser();
+			const follower = await createRemoteUser();
+			await addFollower(local, follower);
+			const relayInbox = `http://127.0.0.1:${receiverPort}/relay-${genId()}`;
+			await createRelayInDatabase(runtime.db, { id: genId(), inbox: relayInbox, status: 'accepted' });
+			const expiresAt = new Date(Date.now() + offsetMs);
+			const noteId = await createLocalPoll(local, {}, expiresAt);
+			await enqueueQuestionUpdateInOutbox(runtime.db, config, { id: noteId, userHost: null, localOnly: false });
+			await startWorkers();
+			await vi.waitFor(() => expect(received).toHaveLength(2), { timeout: 15_000 });
+			for (const { path, activity } of received) {
+				expect((activity.object as Record<string, unknown>)[key]).toBe(expiresAt.toISOString());
+				expect('signature' in activity).toBe(path === new URL(relayInbox).pathname);
+			}
+		});
 
 		test('連合しない投稿への投票は、相手に送る予定を作らない', async () => {
 			const local = await createLocalUser();

@@ -15,6 +15,7 @@ import {
 	publishAfterCommit,
 	publishDbOutboxRowEagerly,
 	runDbOutboxJobEagerly,
+	takeFailedBroadcastsFromOutbox,
 } from '@/core/queue/queue-outbox-store.js';
 import { createJsonLd } from '@/core/activitypub/json-ld.js';
 import { createDeliverJob } from '@/core/queue/deliver-queue.js';
@@ -29,6 +30,7 @@ import {
 	fetchNoteByIdFromDatabase,
 	listRemoteUsersWhoRenotedOrRepliedNoteFromDatabase,
 } from '@/core/note/note-store.js';
+import { effectiveVisibility } from '@/core/note/note-visibility.js';
 import { fetchPollByNoteIdFromDatabase } from '@/core/note/poll-store.js';
 import { listDriveFilesByIdsFromDatabase } from '@/core/drive/drive-file-store.js';
 import { listRelaysByStatusFromDatabase, listRelaysByStatusFromDatabaseCached } from '@/core/relay/relay-store.js';
@@ -236,7 +238,8 @@ export async function renderNote(
 	const asPoll = poll
 		? {
 				type: 'Question',
-				[poll.expiresAt && poll.expiresAt < new Date() ? 'closed' : 'endTime']: poll.expiresAt,
+				// リレー向けに複製して署名すると、Date は空のオブジェクトになる。
+				[poll.expiresAt && poll.expiresAt < new Date() ? 'closed' : 'endTime']: poll.expiresAt?.toISOString() ?? null,
 				[poll.multiple ? 'anyOf' : 'oneOf']: poll.choices.map((text, i) => ({
 					type: 'Note',
 					name: text,
@@ -464,14 +467,24 @@ async function enqueueOrderedActivityInOutbox(
 	activity: Record<string, unknown>,
 	recipients: { inboxes: Map<string, boolean>; relayInboxes: string[] },
 	orderingGroup: string,
+	/** 活動が内容を含む投稿。 */
+	noteId?: MiNote['id'],
 ): Promise<void> {
-	const jobs = [
-		...createInboxJobs(deps.config, user, activity, recipients.inboxes),
-		...(await createRelayJobs(deps, user, activity, recipients.relayInboxes)),
-	];
+	const guard = (jobs: DeliverJobInput[], publicOnly: boolean) =>
+		jobs.map((job) => ({
+			...job,
+			data: {
+				...job.data,
+				skipIfSenderDeleted: true,
+				...(noteId == null ? {} : { noteGuard: { noteId, publicOnly } }),
+			},
+		}));
 	await enqueueOrderedDeliverJobsInOutbox(
 		deps.db,
-		jobs.map((job) => ({ ...job, data: { ...job.data, skipIfSenderDeleted: true } })),
+		[
+			...guard(createInboxJobs(deps.config, user, activity, recipients.inboxes), false),
+			...guard(await createRelayJobs(deps, user, activity, recipients.relayInboxes), true),
+		],
 		orderingGroup,
 	);
 }
@@ -537,6 +550,13 @@ export function publishActivityBroadcastAfterCommit(deps: RelayDeliverDependenci
 	});
 }
 
+function inboxesOf(data: DbBroadcastActivityData): Map<string, boolean> {
+	return new Map([
+		...data.inboxes.map((inbox) => [inbox, false] as const),
+		...data.sharedInboxes.map((inbox) => [inbox, true] as const),
+	]);
+}
+
 /** 途中で止まって再実行しても、宛先ごとのジョブ ID が同じなので二重に登録しない。 */
 export async function handleQueueBroadcastActivity(
 	deps: RelayDeliverDependencies,
@@ -549,17 +569,17 @@ export async function handleQueueBroadcastActivity(
 	const user = await fetchUserByIdFromDatabase(deps.db, data.user.id);
 	if (user == null || user.host != null) return;
 
-	const inboxes = new Map([
-		...data.inboxes.map((inbox) => [inbox, false] as const),
-		...data.sharedInboxes.map((inbox) => [inbox, true] as const),
-	]);
 	if (data.orderingGroup != null) {
-		const { relayInboxes, orderingGroup } = data;
-		await enqueueOrderedActivityInOutbox(deps, user, data.activity, { inboxes, relayInboxes }, orderingGroup);
+		// 展開できないまま失敗が確定した前の活動があれば、それを先に登録して順番を保つ。
+		for (const broadcast of [...(await takeFailedBroadcastsFromOutbox(deps.db, data.orderingGroup)), data]) {
+			const { activity, relayInboxes } = broadcast;
+			const recipients = { inboxes: inboxesOf(broadcast), relayInboxes };
+			await enqueueOrderedActivityInOutbox(deps, user, activity, recipients, data.orderingGroup);
+		}
 		return;
 	}
 	const activity = renderOnce(() => data.activity);
-	await enqueueActivityToInboxes(deps, user, activity, inboxes, `broadcast-${jobId}`);
+	await enqueueActivityToInboxes(deps, user, activity, inboxesOf(data), `broadcast-${jobId}`);
 	await enqueueActivityToRelays(
 		deps,
 		{ id: user.id, host: null },
@@ -768,16 +788,19 @@ export function publishQuestionUpdateAfterCommit(
 
 /**
  * その時点のアンケートの結果を、投稿を配った相手への配送として登録する。`deps.db` には、予定の行を消す transaction を渡す。
- * 相手は Update に入っている票数をそのまま保存するので、古い結果が後から届かないよう、宛先ごとに順番を守る。
+ * 相手は Update に入っている票数をそのまま保存するので、古い結果が後から届かないよう、サーバーごとに順番を守る。
  */
 export async function handleQueueDeliverQuestionUpdate(
 	deps: RelayDeliverDependencies,
 	data: DbDeliverQuestionUpdateData,
 ): Promise<void> {
-	const note = await fetchNoteByIdFromDatabase(deps.db, data.noteId);
-	if (note == null || note.localOnly) return;
-	const user = await fetchUserByIdFromDatabase(deps.db, note.userId);
+	const savedNote = await fetchNoteByIdFromDatabase(deps.db, data.noteId);
+	if (savedNote == null || savedNote.localOnly) return;
+	const user = await fetchUserByIdFromDatabase(deps.db, savedNote.userId);
 	if (user == null || isRemoteUser(user) || user.isDeleted) return;
+	const visibility = effectiveVisibility(user, savedNote);
+	if (visibility == null) return;
+	const note = { ...savedNote, visibility };
 
 	const recipientIds =
 		note.visibility === 'specified'
@@ -804,6 +827,7 @@ export async function handleQueueDeliverQuestionUpdate(
 		activity,
 		{ inboxes, relayInboxes },
 		`questionUpdateDelivery:${note.id}`,
+		note.id,
 	);
 }
 
