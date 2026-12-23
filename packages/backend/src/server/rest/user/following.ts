@@ -10,7 +10,8 @@ import { z } from 'zod';
 import { omitUndefined } from '@/misc/clone.js';
 import type * as Redis from 'ioredis';
 import { createDeliverJob, enqueueDeliverJob } from '@/core/queue/deliver-queue.js';
-import { enqueueDbJobInOutbox } from '@/core/queue/queue-outbox-store.js';
+import { commitWithDeliveries, enqueueDbJobInOutbox } from '@/core/queue/queue-outbox-store.js';
+import type { DeliveryEnqueuer } from '@/core/queue/queue-outbox-store.js';
 import {
 	followAcceptanceKey,
 	hasAcceptedFollowInDatabase,
@@ -485,12 +486,13 @@ async function deleteFollowingWithSideEffects(
 	followee: MiUser,
 	followingId: string,
 ): Promise<boolean> {
-	const deleted = await deleteFollowingAndUpdateUserCountsByIdFromDatabase(
-		deps.db,
-		followingId,
-		follower.id,
-		followee.id,
-	);
+	const deleted = await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
+		if (!(await deleteFollowingAndUpdateUserCountsByIdFromDatabase(db, followingId, follower.id, followee.id))) {
+			return false;
+		}
+		await enqueueFollowCancelDelivery(deps.config, enqueueDelivery, follower, followee);
+		return true;
+	});
 	if (!deleted) {
 		return false;
 	}
@@ -498,23 +500,35 @@ async function deleteFollowingWithSideEffects(
 	await decrementFollowing(deps, follower, followee);
 	await publishUnfollowToLocalFollower(deps, follower, followee);
 
-	if (isLocalUser(follower) && isRemoteUser(followee)) {
-		const content = addActivityContext(
-			deps.config,
-			renderUndo(deps.config, renderFollow(deps.config, follower, followee), follower),
-		);
-		enqueueDeliverJob(deps.deliverQueue, deps.config, follower, content as IActivity, followee.inbox, false);
-	}
-
-	if (isLocalUser(followee) && isRemoteUser(follower)) {
-		const content = addActivityContext(
-			deps.config,
-			renderReject(deps.config, renderFollow(deps.config, follower, followee), followee),
-		);
-		enqueueDeliverJob(deps.deliverQueue, deps.config, followee, content as IActivity, follower.inbox, false);
-	}
-
 	return true;
+}
+
+/** フォローと解除、承認と拒否は、同じ 2 人の間で最後の操作だけを相手に届ける。 */
+function followOrderingKey(follower: Pick<MiUser, 'id'>, followee: Pick<MiUser, 'id'>): string {
+	return `follow:${follower.id}:${followee.id}`;
+}
+
+/** フォロー (申請を含む) がなくなったことを相手のサーバーへ伝える。どちらもローカルなら何もしない。 */
+export async function enqueueFollowCancelDelivery(
+	config: Config,
+	enqueueDelivery: DeliveryEnqueuer,
+	follower: MiUser,
+	followee: MiUser,
+	requestId?: string | null,
+): Promise<void> {
+	const follow = renderFollow(config, follower, followee, requestId);
+	const orderingKey = followOrderingKey(follower, followee);
+	if (isLocalUser(follower) && isRemoteUser(followee)) {
+		const content = addActivityContext(config, renderUndo(config, follow, follower));
+		await enqueueDelivery(createDeliverJob(config, follower, content as IActivity, followee.inbox, false), {
+			orderingKey,
+		});
+	} else if (isRemoteUser(follower) && isLocalUser(followee)) {
+		const content = addActivityContext(config, renderReject(config, follow, followee));
+		await enqueueDelivery(createDeliverJob(config, followee, content as IActivity, follower.inbox, false), {
+			orderingKey,
+		});
+	}
 }
 
 export async function insertFollowingWithSideEffects(

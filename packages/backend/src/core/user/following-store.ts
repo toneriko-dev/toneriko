@@ -362,6 +362,23 @@ async function listFollowersForNoteDeliveryFromDatabase(
 	return await followingForNoteDeliveryByFolloweeIdPlan.execute(db, { followeeId });
 }
 
+/** 投稿を配る先になる、リモートのフォロワーの inbox。同じサーバーのフォロワーは 1 行にまとめる。 */
+export async function listRemoteFollowerInboxesFromDatabase(
+	db: MiDrizzleDatabase,
+	followeeId: MiUser['id'],
+): Promise<Pick<MiFollowing, 'followerInbox' | 'followerSharedInbox'>[]> {
+	return await db
+		.selectDistinct({
+			// 共有 inbox があれば個別の inbox は使わない。
+			followerInbox: sql<
+				string | null
+			>`CASE WHEN ${following.followerSharedInbox} IS NULL THEN ${following.followerInbox} END`,
+			followerSharedInbox: following.followerSharedInbox,
+		})
+		.from(following)
+		.where(and(eq(following.followeeId, followeeId), isNotNull(following.followerHost)));
+}
+
 export function followersForNoteDeliveryMemoKey(followeeId: MiUser['id']): string {
 	return `followersForNoteDelivery:${followeeId}`;
 }

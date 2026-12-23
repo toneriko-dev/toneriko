@@ -5,7 +5,8 @@
 
 import type { Params } from '../validation.js';
 import { z } from 'zod';
-import { enqueueDeliverJob } from '@/core/queue/deliver-queue.js';
+import { createDeliverJob, enqueueDeliverJob } from '@/core/queue/deliver-queue.js';
+import { commitWithDeliveries } from '@/core/queue/queue-outbox-store.js';
 import {
 	createBlockingInDatabase,
 	deleteBlockingByIdFromDatabase,
@@ -43,12 +44,11 @@ import type { InternalEventPublisher, MainStreamPublisher } from '../../../core/
 import { fetchOrRegisterFederatedInstance } from '../activitypub/federation.js';
 import {
 	addActivityContext,
+	enqueueFollowCancelDelivery,
 	genLocalUserUri,
 	isLocalUser,
 	isRemoteUser,
 	publishUnfollowToLocalFollower,
-	renderFollow,
-	renderReject,
 	renderUndo,
 } from '../user/following.js';
 import { packMeDetailed, packUserDetailedNotMe, packUserDetailedNotMeMany } from '../user/user.js';
@@ -103,6 +103,11 @@ function renderBlock(config: Config, blocking: MiBlocking & { blockee: MiUser })
 	};
 }
 
+/** ブロックと解除は、同じ 2 人の間で最後の操作だけを相手に届ける。 */
+function blockOrderingKey(blocker: Pick<MiUser, 'id'>, blockee: Pick<MiUser, 'id'>): string {
+	return `block:${blocker.id}:${blockee.id}`;
+}
+
 async function fetchTargetUserOrThrow(
 	deps: AccountBlockingDependencies,
 	userId: MiUser['id'],
@@ -116,42 +121,23 @@ async function fetchTargetUserOrThrow(
 	return user;
 }
 
-async function deliverFollowCancelActivity(
-	deps: AccountBlockingDependencies,
-	follower: MiUser,
-	followee: MiUser,
-	requestId?: string | null,
-): Promise<void> {
-	if (isLocalUser(follower) && isRemoteUser(followee)) {
-		const content = addActivityContext(
-			deps.config,
-			renderUndo(deps.config, renderFollow(deps.config, follower, followee, requestId), follower),
-		);
-		enqueueDeliverJob(deps.deliverQueue, deps.config, follower, content as IActivity, followee.inbox, false);
-		return;
-	}
-
-	if (isRemoteUser(follower) && isLocalUser(followee)) {
-		const content = addActivityContext(
-			deps.config,
-			renderReject(deps.config, renderFollow(deps.config, follower, followee, requestId), followee),
-		);
-		enqueueDeliverJob(deps.deliverQueue, deps.config, followee, content as IActivity, follower.inbox, false);
-	}
-}
-
 export async function cancelFollowRequest(
 	deps: AccountBlockingDependencies,
 	follower: MiUser,
 	followee: MiUser,
 	silent = false,
 ): Promise<void> {
-	const request = await fetchFollowRequestFromDatabase(deps.db, follower.id, followee.id);
-	if (request == null) {
+	const canceled = await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
+		await lockFollowingUserPairInDatabase(db, follower.id, followee.id);
+		const request = await fetchFollowRequestFromDatabase(db, follower.id, followee.id);
+		if (request == null) return false;
+		await deleteFollowRequestByIdFromDatabase(db, request.id);
+		await enqueueFollowCancelDelivery(deps.config, enqueueDelivery, follower, followee, request.requestId);
+		return true;
+	});
+	if (!canceled) {
 		return;
 	}
-
-	await deleteFollowRequestByIdFromDatabase(deps.db, request.id);
 
 	if (isLocalUser(followee)) {
 		deps.publishMainStream?.(
@@ -166,8 +152,6 @@ export async function cancelFollowRequest(
 	if (!silent) {
 		await publishUnfollowToLocalFollower(deps, follower, followee);
 	}
-
-	await deliverFollowCancelActivity(deps, follower, followee, request.requestId);
 }
 
 async function decrementFollowing(
@@ -210,12 +194,20 @@ export async function unfollow(
 		return;
 	}
 
-	const deleted = await deleteFollowingAndUpdateUserCountsByIdFromDatabase(
-		deps.db,
-		following.id,
-		followingFollower.id,
-		followingFollowee.id,
-	);
+	const deleted = await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
+		if (
+			!(await deleteFollowingAndUpdateUserCountsByIdFromDatabase(
+				db,
+				following.id,
+				followingFollower.id,
+				followingFollowee.id,
+			))
+		) {
+			return false;
+		}
+		await enqueueFollowCancelDelivery(deps.config, enqueueDelivery, follower, followee);
+		return true;
+	});
 	if (!deleted) {
 		return;
 	}
@@ -225,8 +217,6 @@ export async function unfollow(
 	if (!silent) {
 		await publishUnfollowToLocalFollower(deps, follower, followee);
 	}
-
-	await deliverFollowCancelActivity(deps, follower, followee);
 }
 
 export async function undoFollow(
@@ -234,29 +224,29 @@ export async function undoFollow(
 	follower: MiUser,
 	followee: MiUser,
 ): Promise<'request' | 'following' | 'none'> {
-	const result = await deps.db.transaction(async (transaction) => {
-		const db = transaction as MiDrizzleDatabase;
+	const result = await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
 		await lockFollowingUserPairInDatabase(db, follower.id, followee.id);
 		const request = await fetchFollowRequestFromDatabase(db, follower.id, followee.id);
 		if (request != null) {
 			await deleteFollowRequestByIdFromDatabase(db, request.id);
-			return { kind: 'request' as const, requestId: request.requestId };
+			await enqueueFollowCancelDelivery(deps.config, enqueueDelivery, follower, followee, request.requestId);
+			return 'request' as const;
 		}
 		const following = await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(db, follower.id, followee.id);
-		if (following == null) return { kind: 'none' as const };
+		if (following == null) return 'none' as const;
 		if (!(await deleteFollowingAndUpdateUserCountsByIdFromDatabase(db, following.id, follower.id, followee.id))) {
-			return { kind: 'none' as const };
+			return 'none' as const;
 		}
-		return { kind: 'following' as const };
+		await enqueueFollowCancelDelivery(deps.config, enqueueDelivery, follower, followee);
+		return 'following' as const;
 	});
-	if (result.kind === 'none') return 'none';
-	if (result.kind === 'request' && isLocalUser(followee)) {
+	if (result === 'none') return 'none';
+	if (result === 'request' && isLocalUser(followee)) {
 		deps.publishMainStream?.(followee.id, 'meUpdated', await packMeDetailed(deps, followee, { includeSecrets: false }));
 	}
-	if (result.kind === 'following') await decrementFollowing(deps, follower, followee);
+	if (result === 'following') await decrementFollowing(deps, follower, followee);
 	await publishUnfollowToLocalFollower(deps, follower, followee);
-	await deliverFollowCancelActivity(deps, follower, followee, result.kind === 'request' ? result.requestId : undefined);
-	return result.kind;
+	return result;
 }
 
 /**
@@ -335,26 +325,6 @@ async function deliverBlockActivity(
 	);
 }
 
-async function deliverUndoBlockActivity(
-	deps: AccountBlockingDependencies,
-	blocking: MiBlocking & { blocker: MiUser; blockee: MiUser },
-): Promise<void> {
-	if (!isLocalUser(blocking.blocker) || !isRemoteUser(blocking.blockee)) {
-		return;
-	}
-
-	const block = renderBlock(deps.config, blocking);
-	const content = addActivityContext(deps.config, renderUndo(deps.config, block, blocking.blocker));
-	enqueueDeliverJob(
-		deps.deliverQueue,
-		deps.config,
-		blocking.blocker,
-		content as IActivity,
-		blocking.blockee.inbox,
-		false,
-	);
-}
-
 /** 自分自身・二重ブロックのガードは呼び出し側の責務。 */
 export async function blockUser(
 	deps: AccountBlockingDependencies,
@@ -411,17 +381,25 @@ export async function handleApiBlockingCreate(
 
 /** ブロック行が存在しない場合は何もしない。 */
 export async function unblock(deps: AccountBlockingDependencies, blocker: MiUser, blockee: MiUser): Promise<void> {
-	const blocking = await fetchBlockingByBlockerIdAndBlockeeIdFromDatabase(deps.db, blocker.id, blockee.id);
-	if (blocking == null) {
+	const deleted = await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
+		await lockFollowingUserPairInDatabase(db, blocker.id, blockee.id);
+		const blocking = await fetchBlockingByBlockerIdAndBlockeeIdFromDatabase(db, blocker.id, blockee.id);
+		if (blocking == null) return false;
+		await deleteBlockingByIdFromDatabase(db, blocking.id);
+		if (isLocalUser(blocker) && isRemoteUser(blockee)) {
+			const undo = renderUndo(deps.config, renderBlock(deps.config, { ...blocking, blockee }), blocker);
+			const content = addActivityContext(deps.config, undo);
+			await enqueueDelivery(createDeliverJob(deps.config, blocker, content as IActivity, blockee.inbox, false), {
+				orderingKey: blockOrderingKey(blocker, blockee),
+			});
+		}
+		return true;
+	});
+	if (!deleted) {
 		return;
 	}
 
-	blocking.blocker = blocker;
-	blocking.blockee = blockee;
-
-	await deleteBlockingByIdFromDatabase(deps.db, blocking.id);
 	deps.publishInternalEvent?.('blockingDeleted', { blockerId: blocker.id, blockeeId: blockee.id });
-	await deliverUndoBlockActivity(deps, blocking as MiBlocking & { blocker: MiUser; blockee: MiUser });
 }
 
 export async function handleApiBlockingDelete(

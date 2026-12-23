@@ -71,7 +71,10 @@ export async function listRelaysFromDatabase(db: MiDrizzleDatabase): Promise<Rel
 	return db.select().from(relay);
 }
 
-async function listRelaysByStatusFromDatabase(db: MiDrizzleDatabase, status: MiRelay['status']): Promise<RelayRow[]> {
+export async function listRelaysByStatusFromDatabase(
+	db: MiDrizzleDatabase,
+	status: MiRelay['status'],
+): Promise<RelayRow[]> {
 	return db.select().from(relay).where(eq(relay.status, status));
 }
 

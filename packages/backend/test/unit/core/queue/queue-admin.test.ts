@@ -95,7 +95,9 @@ describe('delivery queue admin persistence', () => {
 
 	async function trackedDelivery(options: { coordinatorId?: string; external?: boolean; delay?: number } = {}) {
 		const input = deliveryInput();
-		const id = await enqueueDeliverJobInOutbox(runtime.db, input, options.coordinatorId);
+		const id = await enqueueDeliverJobInOutbox(runtime.db, input, {
+			...(options.coordinatorId == null ? {} : { coordinatorId: options.coordinatorId }),
+		});
 		childIds.add(id);
 		const jobId = options.external ? `admin-delivery-${id}` : `outbox-${id}`;
 		jobIds.add(jobId);

@@ -15,6 +15,10 @@ const moduleMockingFiles = include
 // groupOrder 1 で他の unit プロジェクトの完了後に実行する。
 const wholeOutboxFiles = ['test/unit/queue/queue-outbox.test.ts'];
 
+// outbox 全体を発行する。上のファイルの件数検査とも、互いにも重ならないよう、最後に 1 つずつ実行する。
+const outboxWorkerFiles = ['test/unit/queue/durable-delivery.test.ts'];
+const orderedDeliveryFiles = ['test/unit/queue/ordered-delivery.test.ts'];
+
 export default mergeConfig(
 	baseConfig,
 	defineConfig({
@@ -24,7 +28,12 @@ export default mergeConfig(
 			projects: [
 				{
 					extends: true,
-					test: { name: 'unit', include, exclude: [...moduleMockingFiles, ...wholeOutboxFiles], isolate: false },
+					test: {
+						name: 'unit',
+						include,
+						exclude: [...moduleMockingFiles, ...wholeOutboxFiles, ...outboxWorkerFiles, ...orderedDeliveryFiles],
+						isolate: false,
+					},
 				},
 				{
 					extends: true,
@@ -33,6 +42,14 @@ export default mergeConfig(
 				{
 					extends: true,
 					test: { name: 'unit-whole-outbox', include: wholeOutboxFiles, sequence: { groupOrder: 1 } },
+				},
+				{
+					extends: true,
+					test: { name: 'unit-outbox-worker', include: outboxWorkerFiles, sequence: { groupOrder: 2 } },
+				},
+				{
+					extends: true,
+					test: { name: 'unit-ordered-delivery', include: orderedDeliveryFiles, sequence: { groupOrder: 3 } },
 				},
 			],
 		},

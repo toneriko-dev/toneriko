@@ -86,6 +86,7 @@ export type DbJobMap = {
 	deleteAccount: DbUserDeleteJobData;
 	userSuspensionPostEffects: DbUserSuspensionPostEffectsJobData;
 	acceptAllFollowRequests: DbJobDataWithUser;
+	broadcastActivity: Record<never, never>;
 	notePostCreate: DbNotePostCreateJobData;
 };
 
@@ -93,6 +94,15 @@ export type DbJobName = keyof DbJobMap;
 
 export type DbJobDataWithUser = {
 	user: ThinUser;
+};
+
+/** 組み立て済みの activity を、保存した時点の宛先へ配る。SQL の行だけが持ち、ジョブは持たない。 */
+export type DbBroadcastActivityData = {
+	user: ThinUser;
+	activity: Record<string, unknown>;
+	inboxes: string[];
+	sharedInboxes: string[];
+	relayInboxes: string[];
 };
 
 export type DbExportFollowingData = {

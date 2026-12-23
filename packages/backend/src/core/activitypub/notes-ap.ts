@@ -8,6 +8,12 @@ import { CONTEXT } from '@/core/activitypub/misc/contexts.js';
 import { ApRequestCreator } from '@/core/activitypub/ap-request.js';
 import { shouldOmitOutgoingReplyReference } from '@/core/activitypub/interop/reply.js';
 import { queueRetentionOptions } from '@/core/queue/const.js';
+import {
+	enqueueDbJobInOutbox,
+	parseBroadcastActivityData,
+	publishAfterCommit,
+	runDbOutboxJobEagerly,
+} from '@/core/queue/queue-outbox-store.js';
 import { createJsonLd } from '@/core/activitypub/json-ld.js';
 import { createDeliverJob, enqueueDeliverJob } from '@/core/queue/deliver-queue.js';
 import type { IActivity } from '@/core/activitypub/type.js';
@@ -23,14 +29,17 @@ import {
 } from '@/core/note/note-store.js';
 import { fetchPollByNoteIdFromDatabase } from '@/core/note/poll-store.js';
 import { listDriveFilesByIdsFromDatabase } from '@/core/drive/drive-file-store.js';
-import { listRelaysByStatusFromDatabaseCached } from '@/core/relay/relay-store.js';
+import { listRelaysByStatusFromDatabase, listRelaysByStatusFromDatabaseCached } from '@/core/relay/relay-store.js';
 import {
 	fetchUserByIdFromDatabase,
 	listUsersByIdsFromDatabase,
 	listUsersByUrisOrIdsFromDatabase,
 } from '@/core/user/user-store.js';
 import { fetchUserKeypairFromDatabaseCached } from '@/core/user/user-keypair-store.js';
-import { listFollowersForNoteDeliveryForRequest } from '@/core/user/following-store.js';
+import {
+	listFollowersForNoteDeliveryForRequest,
+	listRemoteFollowerInboxesFromDatabase,
+} from '@/core/user/following-store.js';
 import type { HttpRequestService } from '@/core/net/http-request-service.js';
 import { createMfmService } from '@/core/mfm/mfm-service.js';
 import type { Config } from '@/config.js';
@@ -42,8 +51,9 @@ import type { MiDriveFile } from '@/models/DriveFile.js';
 import type { MiEmoji } from '@/models/Emoji.js';
 import type { IMentionedRemoteUsers, MiNote } from '@/models/Note.js';
 import { parseMfmCached } from '@/misc/mfm-parse-cache.js';
+import type { MiFollowing } from '@/models/Following.js';
 import type { MiUser } from '@/models/User.js';
-import type { DeliverJobData } from '@/core/queue/types.js';
+import type { DbBroadcastActivityData, DeliverJobData } from '@/core/queue/types.js';
 
 export type NoteApDependencies = {
 	config: Pick<Config, 'instance' | 'queues' | 'media'>;
@@ -350,28 +360,39 @@ export async function deliverNoteActivity(
 	author: { id: MiUser['id'] },
 	render: ActivityRenderer,
 	options: {
-		directRecipients: MiUser[];
+		directRecipients: Pick<MiUser, 'inbox' | 'sharedInbox'>[];
 		deliverToFollowers: boolean;
 		jobIdPrefix?: string;
 	},
 ): Promise<void> {
+	const followers = options.deliverToFollowers
+		? (await listFollowersForNoteDeliveryForRequest(deps.db, author.id)).filter((f) => f.followerHost != null)
+		: [];
+	await enqueueActivityToInboxes(
+		deps,
+		author,
+		render,
+		collectInboxes(followers, options.directRecipients),
+		options.jobIdPrefix,
+	);
+}
+
+/** 配送先の inbox と、それが共有 inbox か。フォロワーの共有 inbox に届く相手へは、個別には送らない。 */
+function collectInboxes(
+	followers: Pick<MiFollowing, 'followerInbox' | 'followerSharedInbox'>[],
+	directRecipients: Pick<MiUser, 'inbox' | 'sharedInbox'>[],
+): Map<string, boolean> {
 	const inboxes = new Map<string, boolean>();
 
-	if (options.deliverToFollowers) {
-		const followers = await listFollowersForNoteDeliveryForRequest(deps.db, author.id);
-		for (const f of followers) {
-			if (f.followerHost == null) {
-				continue;
-			}
-			const inbox = f.followerSharedInbox ?? f.followerInbox;
-			if (inbox == null) {
-				continue;
-			}
-			inboxes.set(inbox, f.followerSharedInbox != null);
+	for (const f of followers) {
+		const inbox = f.followerSharedInbox ?? f.followerInbox;
+		if (inbox == null) {
+			continue;
 		}
+		inboxes.set(inbox, f.followerSharedInbox != null);
 	}
 
-	for (const to of options.directRecipients) {
+	for (const to of directRecipients) {
 		if (to.sharedInbox != null && inboxes.has(to.sharedInbox)) {
 			continue;
 		}
@@ -381,6 +402,16 @@ export async function deliverNoteActivity(
 		inboxes.set(to.inbox, false);
 	}
 
+	return inboxes;
+}
+
+async function enqueueActivityToInboxes(
+	deps: NoteApDependencies,
+	author: { id: MiUser['id'] },
+	render: ActivityRenderer,
+	inboxes: Map<string, boolean>,
+	jobIdPrefix?: string,
+): Promise<void> {
 	if (inboxes.size === 0) {
 		return;
 	}
@@ -404,13 +435,79 @@ export async function deliverNoteActivity(
 			data: { user: { id: author.id }, content: contentBody, digest, to, isSharedInbox } as DeliverJobData,
 			opts: {
 				...opts,
-				...(options.jobIdPrefix == null
+				...(jobIdPrefix == null
 					? {}
 					: {
-							jobId: `${options.jobIdPrefix}-${createHash('sha256').update(to).digest('hex').slice(0, 24)}`,
+							jobId: `${jobIdPrefix}-${createHash('sha256').update(to).digest('hex').slice(0, 24)}`,
 						}),
 			},
 		})),
+	);
+}
+
+/**
+ * 元の投稿などを消す transaction で、組み立て済みの activity を配る予定を、その時点の宛先と一緒に保存する。
+ * 配るまでにフォロワーやリレーが変わっても、投稿を受け取った相手に届く。
+ */
+export async function enqueueActivityBroadcastInOutbox(
+	db: MiDrizzleDatabase,
+	broadcast: {
+		user: { id: MiUser['id'] };
+		activity: Record<string, unknown>;
+		directRecipients: Pick<MiUser, 'inbox' | 'sharedInbox'>[];
+	},
+): Promise<string> {
+	const followers = await listRemoteFollowerInboxesFromDatabase(db, broadcast.user.id);
+	const relays = await listRelaysByStatusFromDatabase(db, 'accepted');
+	const inboxes = Array.from(collectInboxes(followers, broadcast.directRecipients));
+	const data: DbBroadcastActivityData = {
+		user: { id: broadcast.user.id },
+		activity: broadcast.activity,
+		inboxes: inboxes.filter(([, isShared]) => !isShared).map(([inbox]) => inbox),
+		sharedInboxes: inboxes.filter(([, isShared]) => isShared).map(([inbox]) => inbox),
+		relayInboxes: relays.map((relay) => relay.inbox),
+	};
+	return await enqueueDbJobInOutbox(db, 'broadcastActivity', data, {
+		attempts: 12,
+		backoff: { type: 'exponential', delay: 1000 },
+		removeOnComplete: true,
+		removeOnFail: false,
+	});
+}
+
+/** 予定を保存した transaction の確定後に呼ぶ。 */
+export function publishActivityBroadcastAfterCommit(deps: RelayDeliverDependencies, outboxId: string): void {
+	publishAfterCommit(`activity broadcast ${outboxId}`, async () => {
+		await runDbOutboxJobEagerly(deps.db, outboxId, async (db, data) => {
+			await handleQueueBroadcastActivity({ ...deps, db }, `outbox-${outboxId}`, data);
+		});
+	});
+}
+
+/** 途中で止まって再実行しても、宛先ごとのジョブ ID が同じなので二重に登録しない。 */
+export async function handleQueueBroadcastActivity(
+	deps: RelayDeliverDependencies,
+	jobId: string,
+	value: unknown,
+): Promise<void> {
+	const data = parseBroadcastActivityData(value);
+	if (data == null) throw new Error('Activity broadcast payload is invalid');
+	// 送信者が削除済みなら署名できない。アカウントの Delete が、投稿の削除も相手に伝える。
+	const user = await fetchUserByIdFromDatabase(deps.db, data.user.id);
+	if (user == null || user.host != null) return;
+
+	const activity = renderOnce(() => data.activity);
+	const inboxes = new Map([
+		...data.inboxes.map((inbox) => [inbox, false] as const),
+		...data.sharedInboxes.map((inbox) => [inbox, true] as const),
+	]);
+	await enqueueActivityToInboxes(deps, user, activity, inboxes, `broadcast-${jobId}`);
+	await enqueueActivityToRelays(
+		deps,
+		{ id: user.id, host: null },
+		activity,
+		data.relayInboxes,
+		`broadcast-relay-${jobId}`,
 	);
 }
 
@@ -639,7 +736,23 @@ export async function deliverToRelays(
 	jobIdPrefix?: string,
 ): Promise<void> {
 	const relays = await listRelaysByStatusFromDatabaseCached(deps.db, 'accepted');
-	if (relays.length === 0) {
+	await enqueueActivityToRelays(
+		deps,
+		user,
+		render,
+		relays.map((relay) => relay.inbox),
+		jobIdPrefix,
+	);
+}
+
+async function enqueueActivityToRelays(
+	deps: RelayDeliverDependencies,
+	user: { id: MiUser['id']; host: null },
+	render: ActivityRenderer,
+	relayInboxes: string[],
+	jobIdPrefix?: string,
+): Promise<void> {
+	if (relayInboxes.length === 0) {
 		return;
 	}
 	const activity = await render();
@@ -654,15 +767,15 @@ export async function deliverToRelays(
 
 	const signed = await attachLdSignature(deps, copy, user);
 
-	const firstJob = createDeliverJob(deps.config, user, signed as unknown as IActivity, relays[0]!.inbox, false)!;
-	const jobs = relays.map((relay) => ({
-		name: relay.inbox.replace('https://', '').replace('/inbox', ''),
-		data: { ...firstJob.data, to: relay.inbox },
+	const firstJob = createDeliverJob(deps.config, user, signed as unknown as IActivity, relayInboxes[0]!, false)!;
+	const jobs = relayInboxes.map((inbox) => ({
+		name: inbox.replace('https://', '').replace('/inbox', ''),
+		data: { ...firstJob.data, to: inbox },
 		opts: {
 			...firstJob.opts,
 			...(jobIdPrefix == null
 				? {}
-				: { jobId: `${jobIdPrefix}-${createHash('sha256').update(relay.inbox).digest('hex').slice(0, 24)}` }),
+				: { jobId: `${jobIdPrefix}-${createHash('sha256').update(inbox).digest('hex').slice(0, 24)}` }),
 		},
 	}));
 	await deps.deliverQueue.addBulk(jobs);
