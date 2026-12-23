@@ -893,6 +893,23 @@ describe('durable delivery', () => {
 			expect(await followingExistsInDatabase(runtime.db, local.id, remote.id)).toBe(false);
 		});
 
+		test('申請のやり直しより先に承認が確定したら、フォローは元の Follow のまま残り、その Reject で解除される', async () => {
+			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+			const stopped = { ...deps, ...outage };
+			await handleApiFollowingCreate(stopped, local, { userId: remote.id });
+			const [follow] = await pendingActivities();
+			const result = await runWhileLocked(
+				async (db) => await acceptFollowRequest({ ...deps, db }, remote, local, follow!.id),
+				[local, remote],
+				() => handleApiFollowingCreate(stopped, local, { userId: remote.id }),
+			);
+			expect(result).toMatchObject({ status: 'rejected', reason: { code: 'ALREADY_FOLLOWING' } });
+			expect((await pendingActivities()).map(({ id }) => id)).toEqual([follow!.id]);
+			expect(await answer('Reject', remote, local, follow!.id)).toBe('ok');
+			expect(await followingExistsInDatabase(runtime.db, local.id, remote.id)).toBe(false);
+			expect(await requestExists(local, remote)).toBe(false);
+		});
+
 		test.each([
 			{ name: '元の Follow の ID が保存されていないフォロー', known: false },
 			{ name: '相手が独自に付けた ID を指す返答', known: true },
