@@ -45,8 +45,8 @@ import type { InternalEventPublisher, MainStreamPublisher } from '../../../core/
 import { fetchOrRegisterFederatedInstance } from '../activitypub/federation.js';
 import {
 	addActivityContext,
+	deleteFollowingAndEnqueueDelivery,
 	deleteFollowRequestAndEnqueueDelivery,
-	enqueueFollowCancelDelivery,
 	genLocalUserUri,
 	isLocalUser,
 	isRemoteUser,
@@ -121,23 +121,6 @@ async function fetchTargetUserOrThrow(
 	}
 
 	return user;
-}
-
-/** 2 人の行をロックした transaction の中で呼ぶ。フォローがなければ何も送らず false を返す。 */
-async function deleteFollowingAndEnqueueDelivery(
-	config: Config,
-	db: MiDrizzleDatabase,
-	enqueueDelivery: DeliveryEnqueuer,
-	follower: MiUser,
-	followee: MiUser,
-): Promise<boolean> {
-	const following = await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(db, follower.id, followee.id);
-	if (following == null) return false;
-	if (!(await deleteFollowingAndUpdateUserCountsByIdFromDatabase(db, following.id, follower.id, followee.id))) {
-		return false;
-	}
-	await enqueueFollowCancelDelivery(config, enqueueDelivery, follower, followee);
-	return true;
 }
 
 async function publishFollowRequestCanceled(

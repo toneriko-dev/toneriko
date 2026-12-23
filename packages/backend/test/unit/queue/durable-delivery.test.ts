@@ -82,8 +82,10 @@ import { parseApiParams } from '@/server/rest/validation.js';
 import { handleApiNotesDelete } from '@/server/rest/note/notes-delete.js';
 import { handleApiNotesPollsVote } from '@/server/rest/note/notes-polls-vote.js';
 import {
+	acceptFollowRequest,
 	handleApiFollowingCreate,
 	handleApiFollowingDelete,
+	handleApiFollowingInvalidate,
 	handleApiFollowingRequestsAccept,
 	handleApiFollowingRequestsCancel,
 	handleApiFollowingRequestsReject,
@@ -729,6 +731,52 @@ describe('durable delivery', () => {
 		expect(receivedReferences().map(([type, , target]) => [type, target])).toEqual(
 			requestIds.map((requestId) => ['Accept', requestId]),
 		);
+	});
+
+	describe('成立したフォローの解除', () => {
+		const delivered = async (count: number) => {
+			await vi.waitFor(() => expect(received).toHaveLength(count), { timeout: 15_000 });
+			return received[count - 1]!.activity;
+		};
+
+		test('自分からの解除は、送った Follow を指して届く', async () => {
+			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+			await startWorkers();
+			for (const count of [1, 3]) {
+				await handleApiFollowingCreate(deps, local, { userId: remote.id });
+				const follow = await delivered(count);
+				await acceptFollowRequest(deps, remote, local);
+				await handleApiFollowingDelete(deps, local, { userId: remote.id });
+				expect(await delivered(count + 1)).toMatchObject({ type: 'Undo', object: { type: 'Follow', id: follow.id } });
+			}
+			expect(new Set(received.map(({ activity }) => activity.id)).size).toBe(4);
+		});
+
+		test('フォロワーの解除は、相手が最後に送った Follow を指して届く', async () => {
+			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+			await startWorkers();
+			for (const [index, name] of ['first', 'second'].entries()) {
+				const requestId = `${remote.uri}/follows/${name}`;
+				await followWithSideEffects(deps, remote as MiRemoteUser, local, { requestId });
+				expect(await delivered(index + 1)).toMatchObject({ type: 'Accept', object: { id: requestId } });
+			}
+			await handleApiFollowingInvalidate(deps, local, { userId: remote.id });
+			expect(await delivered(3)).toMatchObject({
+				type: 'Reject',
+				object: { type: 'Follow', id: `${remote.uri}/follows/second` },
+			});
+		});
+
+		test('元の Follow の ID が保存されていない関係は、2 人の ID から決まる Follow を指して届く', async () => {
+			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+			const operation = await operations['フォロー解除']!(local, remote);
+			await startWorkers();
+			await operation.run(deps);
+			expect(await delivered(1)).toMatchObject({
+				type: 'Undo',
+				object: { id: `${config.instance.url}/follows/${local.id}/${remote.id}` },
+			});
+		});
 	});
 
 	test('拒否が届く前に新しい申請を承認すると、拒否と承認が、それぞれの申請を指して順に届く', async () => {

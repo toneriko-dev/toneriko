@@ -16,6 +16,8 @@ export class MiFollowing {
 
 	public follower: MiUser | null;
 
+	public requestId: string | null;
+
 	public isFollowerHibernated: boolean;
 
 	public withReplies: boolean;

@@ -26,7 +26,7 @@ import {
 	fetchRemoteUserByIdFromDatabase,
 } from '@/core/user/user-store.js';
 import { renderEmoji, renderLike, renderNote, renderNoteOrRenoteActivity } from '@/core/activitypub/notes-ap.js';
-import { getUserUri, isRemoteUser, renderFollow } from '@/server/rest/user/following.js';
+import { followActivityId, getUserUri, isRemoteUser, renderFollow } from '@/server/rest/user/following.js';
 import { fetchEmojiByNameAndHostFromDatabase } from '@/core/emoji/emoji-store.js';
 import { fetchFollowRequestByIdFromDatabase } from '@/core/user/follow-request-store.js';
 import { fetchNoteReactionByIdFromDatabase } from '@/core/note/note-reaction-store.js';
@@ -497,10 +497,13 @@ export function createApObjectRoutesApp(deps: ApObjectRoutesDependencies): Hono 
 			return apError(404);
 		}
 
-		return apJson(
-			c,
-			withApContext(renderFollow(deps.config, follower, followee) as unknown as Record<string, unknown>),
+		const follow = renderFollow(
+			deps.config,
+			follower,
+			followee,
+			followActivityId(deps.config, follower, followRequest),
 		);
+		return apJson(c, withApContext(follow as unknown as Record<string, unknown>));
 	});
 
 	// Hono は /@:acct のようなセグメント内プレフィックス付きパラメータを解釈できないため、
