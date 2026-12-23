@@ -44,10 +44,8 @@ import type { MiLocalUser, MiUser } from '@/models/User.js';
 import { ApiError } from '../error.js';
 import {
 	addActivityContext,
-	deliverToRelays,
 	enqueueActivityBroadcastInOutbox,
 	publishActivityBroadcastAfterCommit,
-	renderOnce,
 	renderUpdate,
 } from '../../../core/activitypub/notes-ap.js';
 import type { NoteApDependencies, RelayDeliverDependencies } from '../../../core/activitypub/notes-ap.js';
@@ -56,7 +54,6 @@ import {
 	enqueueAccountUpdateDeliveryInOutbox,
 	publishAccountUpdateDeliveryAfterCommit,
 } from '@/core/account/account-update-delivery.js';
-import { renderPerson } from './account-update.js';
 import type { AccountUpdateDependencies } from './account-update.js';
 import { createRoleAssignedNotification } from '../../../core/notification/notification.js';
 import type { NotificationDependencies } from '../../../core/notification/notification.js';
@@ -351,6 +348,18 @@ async function moveFromLocal(
 				visibility: 'followers',
 				directRecipients: [],
 			}),
+			// リレーに送る本文には LD 署名を付けるので、JSON-LD の context で定義した項目しか入れられない。
+			// movedTo は、本家と同じこの context では定義していない。独自に定義しても、本家の受信側は movedTo を
+			// 読めず、直接届いた引っ越しの記録まで消す。Actor の URI だけを送り、相手に取得させる。
+			relayUpdate: await enqueueActivityBroadcastInOutbox(tx, {
+				user: src,
+				activity: addActivityContext(
+					deps.config,
+					renderUpdate(deps.config, genLocalUserUri(deps.config, src.id), updatedSrc),
+				),
+				visibility: 'relays',
+				directRecipients: [],
+			}),
 		};
 	});
 
@@ -358,11 +367,7 @@ async function moveFromLocal(
 
 	publishAccountUpdateDeliveryAfterCommit(deps, outboxIds.update);
 	publishActivityBroadcastAfterCommit(deps, outboxIds.move);
-	// リレー配信は fire-and-forget とし、アカウント移行の完了を待たせない。
-	const updateAct = renderOnce(async () =>
-		addActivityContext(deps.config, renderUpdate(deps.config, await renderPerson(deps, updatedSrc), updatedSrc)),
-	);
-	void deliverToRelays(deps, { id: updatedSrc.id, host: null }, updateAct).catch(() => {});
+	publishActivityBroadcastAfterCommit(deps, outboxIds.relayUpdate);
 
 	const iObj = await packMeDetailed(deps, updatedSrc, { includeSecrets: true });
 	deps.publishMainStream?.(updatedSrc.id, 'meUpdated', iObj);
