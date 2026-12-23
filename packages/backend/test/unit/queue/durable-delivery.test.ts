@@ -37,6 +37,7 @@ import {
 	createUserWithProfileAndPublickeyInDatabase,
 	fetchUserByIdOrFailFromDatabase,
 } from '@/core/user/user-store.js';
+import { createNote } from '@/core/note/note-creation-service.js';
 import { createNoteInDatabase, fetchNoteByIdFromDatabase } from '@/core/note/note-store.js';
 import { following } from '@/db/schema/following.js';
 import { createPollInDatabase, fetchPollByNoteIdOrFailFromDatabase } from '@/core/note/poll-store.js';
@@ -548,6 +549,59 @@ describe('durable delivery', () => {
 			await delay(2200);
 			expect(received.map(({ path }) => path).sort()).toEqual(expected.map((inbox) => new URL(inbox).pathname).sort());
 			expect(new Set(received.map(({ activity }) => activity.type))).toEqual(new Set([renote ? 'Undo' : 'Delete']));
+		},
+	);
+
+	test.each(['public', 'home', 'followers', 'specified'] as const)(
+		'投稿の削除は、投稿の作成と同じ相手に届く (%s)',
+		async (visibility) => {
+			const local = await createLocalUser();
+			const [follower, mentioned, visibleUser, author] = [
+				await createRemoteUser(),
+				await createRemoteUser(),
+				await createRemoteUser(),
+				await createRemoteUser(),
+			];
+			await createFollowingInDatabase(runtime.db, {
+				id: genId(),
+				followerId: follower.id,
+				followeeId: local.id,
+				followerHost: follower.host,
+				followerInbox: follower.inbox,
+			});
+			const targetId = genId();
+			await createNoteInDatabase(runtime.db, {
+				id: targetId,
+				userId: author.id,
+				userHost: author.host,
+				uri: `${author.uri}/notes/${targetId}`,
+				text: 'target',
+				visibility: 'public',
+			});
+			await startWorkers();
+			const created = await createNote(deps, local, {
+				text: 'reply',
+				visibility,
+				visibleUsers: visibility === 'specified' ? [visibleUser] : [],
+				reply: await fetchNoteByIdFromDatabase(runtime.db, targetId),
+				apMentions: [mentioned],
+				files: [],
+				localOnly: false,
+			});
+			/** 新しい配送が来なくなるまで待ち、届いた相手を返す。 */
+			const audience = async (type: string) => {
+				await vi.waitFor(() => expect(received.some(({ activity }) => activity.type === type)).toBe(true), {
+					timeout: 15_000,
+				});
+				await delay(2200);
+				return received
+					.filter(({ activity }) => activity.type === type)
+					.map(({ path }) => path)
+					.sort();
+			};
+			const createdFor = await audience('Create');
+			await handleApiNotesDelete(deps, local, { noteId: created.id }, contractErrors(notesContracts['notes/delete']));
+			expect(await audience('Delete')).toEqual(createdFor);
 		},
 	);
 

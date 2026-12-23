@@ -622,13 +622,16 @@ export async function renderNoteDeleteOrUndoAnnounceActivity(
 
 /**
  * フォロワーかどうかによらず投稿を配った相手と、返信・リノートした相手。
- * 指定投稿の宛先は、本文でメンションされているとは限らない。
+ * 指定投稿は、メンションではなく、指定した宛先に配る。
  */
 export async function resolveMentionedAndInvolvedRemoteUsers(
 	deps: NoteApDependencies,
 	note: MiNote,
 ): Promise<MiUser[]> {
-	const mentionUris = (JSON.parse(note.mentionedRemoteUsers) as IMentionedRemoteUsers).map((x) => x.uri);
+	const mentionUris =
+		note.visibility === 'specified'
+			? []
+			: (JSON.parse(note.mentionedRemoteUsers) as IMentionedRemoteUsers).map((x) => x.uri);
 	const byUriOrId = await listUsersByUrisOrIdsFromDatabase(deps.db, {
 		uris: mentionUris,
 		ids: [...note.visibleUserIds, note.replyUserId, note.renoteUserId].filter((id) => id != null),
