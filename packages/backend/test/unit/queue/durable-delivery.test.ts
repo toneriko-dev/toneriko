@@ -24,7 +24,7 @@ import {
 import { createDeliverJob } from '@/core/queue/deliver-queue.js';
 import type { DeliverJobData } from '@/core/queue/types.js';
 import { retryQueueJob, retryQueueOutboxDeadLetter } from '@/core/queue/queue-admin-logic.js';
-import { enqueueDeliverJobInOutbox, publishAfterCommit } from '@/core/queue/queue-outbox-store.js';
+import { dispatchQueueOutbox, enqueueDeliverJobInOutbox, publishAfterCommit } from '@/core/queue/queue-outbox-store.js';
 import { enqueueActivityBroadcastInOutbox, handleQueueBroadcastActivity } from '@/core/activitypub/notes-ap.js';
 import type { IAccept, IActivity, IReject } from '@/core/activitypub/type.js';
 import { createBlockingInDatabase, blockingExistsInDatabase } from '@/core/user/blocking-store.js';
@@ -1230,6 +1230,62 @@ describe('durable delivery', () => {
 			expect(result).toEqual({ status: 'fulfilled', value: 'ok: follow request created' });
 			expect(await relations(remote, local)).toEqual({ ...none, request: true });
 		});
+
+		/** ロックを待たせている間に、対象の利用者が申請を承認する。 */
+		const approve = (follower: MiUser, followee: MiUser) => async (db: RuntimeDependencies['db']) =>
+			await acceptFollowRequest({ ...deps, db }, followee, follower);
+
+		test.each([
+			{
+				name: 'API',
+				follow: (me: MiLocalUser, target: MiUser): Promise<unknown> =>
+					handleApiFollowingCreate(deps, me, { userId: target.id }),
+				reason: { code: 'ALREADY_FOLLOWING' },
+			},
+			{
+				name: 'ジョブ',
+				follow: (me: MiLocalUser, target: MiUser): Promise<unknown> =>
+					followWithSideEffects(deps, me, target as MiRemoteUser),
+				reason: { message: 'already following' },
+			},
+		])('申請のやり直しは、先に承認されていれば、新しい申請を作らない: $name', async ({ follow, reason }) => {
+			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+			await handleApiFollowingCreate({ ...deps, ...outage }, local, { userId: remote.id });
+			const sent = await pendingActivities();
+			const result = await runWhileLocked(approve(local, remote), [local, remote], () => follow(local, remote));
+			expect(result).toMatchObject({ status: 'rejected', reason });
+			expect(await relations(local, remote)).toEqual({ following: true, request: false, followersCount: 1 });
+			expect(await pendingActivities()).toEqual(sent);
+		});
+
+		test('承認と同時に届いた別の Follow は、申請として残さず、それぞれに承認を返す', async () => {
+			const [created, remote] = [await createLocalUser(), await createRemoteUser()];
+			await lockAccount(created)(runtime.db);
+			const local = (await fetchUserByIdOrFailFromDatabase(runtime.db, created.id)) as MiLocalUser;
+			const stopped = { ...deps, ...outage };
+			const [first, second] = [`${remote.uri}/follows/1`, `${remote.uri}/follows/2`];
+			await followWithSideEffects(stopped, remote as MiRemoteUser, local, { requestId: first });
+			const result = await runWhileLocked(approve(remote, local), [local, remote], () =>
+				followWithSideEffects(stopped, remote as MiRemoteUser, local, { requestId: second }),
+			);
+			expect(result).toEqual({ status: 'fulfilled', value: 'ok: already following' });
+			expect(await relations(remote, local)).toEqual({ following: true, request: false, followersCount: 1 });
+			expect((await pendingActivities()).map(({ type, object }) => [type, object.id])).toEqual([
+				['Accept', first],
+				['Accept', second],
+			]);
+		});
+
+		test('承認の要らない相手への同時のフォローは、1 件だけ成立する', async () => {
+			const [me, target] = [await createLocalUser(), await createLocalUser()];
+			const result = await runWhileLocked(
+				async (db) => await createFollowingInDatabase(db, { id: genId(), followerId: me.id, followeeId: target.id }),
+				[me, target],
+				() => handleApiFollowingCreate(deps, me, { userId: target.id }),
+			);
+			expect(result).toMatchObject({ status: 'rejected', reason: { code: 'ALREADY_FOLLOWING' } });
+			expect(await relations(me, target)).toEqual({ ...none, following: true });
+		});
 	});
 
 	test('ブロックが失敗したら、フォローも申請も解除されず、何も届かない', async () => {
@@ -1282,6 +1338,54 @@ describe('durable delivery', () => {
 			await delay(4000);
 			expect(received).toHaveLength(count);
 			expect(await pendingTypes()).toEqual([]);
+		});
+
+		describe('発行済みのジョブを、掃除より先に worker が始めるとき', () => {
+			beforeEach(() => {
+				vi.spyOn(runtime.deliverQueue, 'remove').mockRejectedValue(new Error('unavailable'));
+			});
+			afterEach(() => vi.restoreAllMocks());
+
+			/** worker が始める前の、キューに登録しただけの状態にする。 */
+			const publish = async () => await dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+
+			test('一度も送っていない操作は、取り消した後に送らない', async () => {
+				const follow = await enqueue(runtime.db, 'Follow');
+				expect(await publish()).toBe(1);
+				const undo = await enqueue(runtime.db, 'Undo', follow.id);
+				await startWorkers();
+				await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
+				expect(received.map(({ activity }) => activity.id)).toEqual([undo.id]);
+			});
+
+			test('再試行を待つ操作は、取り消した後の再試行の時刻に送らない', async () => {
+				respond = async ({ type }) => (type === 'Follow' ? 503 : 202);
+				await startWorkers();
+				const follow = await enqueue(runtime.db, 'Follow');
+				const jobId = `outbox-${follow.outboxId}`;
+				await vi.waitFor(async () => expect(await runtime.deliverQueue.getJobState(jobId)).toBe('delayed'), {
+					timeout: 15_000,
+				});
+				const undo = await enqueue(runtime.db, 'Undo', follow.id);
+				await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
+				expect(received.map(({ activity }) => activity.id)).toEqual([follow.id, undo.id]);
+			});
+
+			test('送らずに捨てた操作は、別の対象の失敗を消さない', async () => {
+				const failed = await enqueue(runtime.db, 'Accept', activityId());
+				await runtime.db.update(queueOutbox).set({ state: 'deadLetter', deadLetterReason: 'deliveryFailed' });
+				const target = activityId();
+				await enqueue(runtime.db, 'Reject', target);
+				expect(await publish()).toBe(1);
+				const accept = await enqueue(runtime.db, 'Accept', target);
+				await startWorkers();
+				await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
+				await vi.waitFor(async () => expect(await pendingTypes()).toEqual(['Accept']), { timeout: 15_000 });
+				expect(received[0]!.activity.id).toBe(accept.id);
+				expect(await runtime.db.select().from(queueOutbox)).toMatchObject([
+					{ id: failed.outboxId, state: 'deadLetter' },
+				]);
+			});
 		});
 
 		test('対象が違う操作は、前の操作が再試行になっても、登録した順にすべて届く', async () => {

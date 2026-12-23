@@ -11,9 +11,7 @@ import {
 	fetchBlockingByBlockerIdAndBlockeeIdFromDatabase,
 } from '@/core/user/blocking-store.js';
 import { followingExistsInDatabase, lockFollowingUserPairInDatabase } from '@/core/user/following-store.js';
-import { deleteFollowRequestFromDatabase, followRequestExistsInDatabase } from '@/core/user/follow-request-store.js';
 import { hasAcceptedFollowInDatabase } from '@/core/user/follow-acceptance-store.js';
-import { isDuplicateKeyValueError } from '@/misc/is-duplicate-key-value-error.js';
 import { IdentifiableError } from '@/misc/identifiable-error.js';
 import { omitUndefined } from '@/misc/clone.js';
 import { commitWithDeliveries } from '@/core/queue/queue-outbox-store.js';
@@ -160,23 +158,12 @@ async function evaluateFollow(
 		}
 	}
 
-	try {
-		await insertFollowingWithSideEffects(
-			deps,
-			follower,
-			followee,
-			omitUndefined({ withReplies, followeeProfile, silent, requestId, approvedByFollowBack }),
-		);
-	} catch (err) {
-		if (isDuplicateKeyValueError(err) && isRemoteUser(follower) && isLocalUser(followee)) {
-			await acceptExistingFollow(deps, follower, followee, requestId);
-			if (await followRequestExistsInDatabase(deps.db, follower.id, followee.id)) {
-				await deleteFollowRequestFromDatabase(deps.db, follower.id, followee.id);
-			}
-		} else {
-			throw err;
-		}
-	}
+	await insertFollowingWithSideEffects(
+		deps,
+		follower,
+		followee,
+		omitUndefined({ withReplies, followeeProfile, silent, requestId, approvedByFollowBack }),
+	);
 
 	return 'ok';
 }
