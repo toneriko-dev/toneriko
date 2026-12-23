@@ -71,6 +71,16 @@ describe('configVersion 2 schema', () => {
 		expect(() => materialize({ provider: 'sqlPgroonga', noteTextIndex: true })).toThrow();
 	});
 
+	// 未知の項目はエラーになるので、使わなくなった項目も受け付けないと、書いてある既存の設定ファイルで起動できない。
+	test('accepts the unused channelTimelineNotes limit in existing configuration files', () => {
+		const source = sourceConfigV2Schema.parse({
+			...createSourceConfig(),
+			limits: { channelTimelineNotes: 1000, userNotifications: 300 },
+		});
+
+		expect(materializeConfig(source, { version: 'test' }).limits.userNotifications).toBe(300);
+	});
+
 	test('rejects old and unknown configuration keys', () => {
 		expect(() =>
 			sourceConfigV2Schema.parse({

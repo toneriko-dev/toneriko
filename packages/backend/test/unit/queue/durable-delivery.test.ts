@@ -17,7 +17,8 @@ import type { RuntimeDependencies } from '@/runtime-dependencies.js';
 import { createEventPublishers } from '@/core/events.js';
 import { createDbQueue, createDeliverQueue, createUserWebhookDeliverQueue } from '@/core/queue/queues.js';
 import { createDeliverJob } from '@/core/queue/deliver-queue.js';
-import { retryQueueOutboxDeadLetter } from '@/core/queue/queue-admin-logic.js';
+import type { DeliverJobData } from '@/core/queue/types.js';
+import { retryQueueJob, retryQueueOutboxDeadLetter } from '@/core/queue/queue-admin-logic.js';
 import { enqueueDeliverJobInOutbox, publishAfterCommit } from '@/core/queue/queue-outbox-store.js';
 import { enqueueActivityBroadcastInOutbox, handleQueueBroadcastActivity } from '@/core/activitypub/notes-ap.js';
 import type { IActivity } from '@/core/activitypub/type.js';
@@ -521,6 +522,37 @@ describe('durable delivery', () => {
 		expect(skipped).not.toHaveBeenCalled();
 	});
 
+	/** 2 人の行をロックした transaction が確定した後の状態で、操作を確定させる。 */
+	async function runWhileLocked<T>(
+		change: (db: RuntimeDependencies['db']) => Promise<unknown>,
+		[a, b]: [MiUser, MiUser],
+		run: () => Promise<T>,
+		/** 操作を始めさせる前に、ロックした transaction で行う変更。 */
+		prepare: (db: RuntimeDependencies['db']) => Promise<unknown> = async () => {},
+	): Promise<PromiseSettledResult<T>> {
+		const locked = Promise.withResolvers<void>();
+		const ready = Promise.withResolvers<void>();
+		const changing = runtime.db.transaction(async (transaction) => {
+			const tx = transaction as RuntimeDependencies['db'];
+			await lockFollowingUserPairInDatabase(tx, a.id, b.id);
+			await prepare(tx);
+			locked.resolve();
+			await ready.promise;
+			await change(tx);
+		});
+		await locked.promise;
+		const running = Promise.allSettled([run()]);
+		await vi.waitFor(async () => {
+			const waiting = await runtime.db.execute(
+				sql`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+			);
+			expect(waiting).toHaveLength(1);
+		});
+		ready.resolve();
+		await changing;
+		return (await running)[0];
+	}
+
 	describe('通常の配送がキューの終了記録を消したとき', () => {
 		/** 配送を 1 件終わらせ、outbox との照合より先に、件数の上限を超える通常の配送を終わらせる。 */
 		async function settleBeforeReconciliation(status: number, count: number): Promise<string> {
@@ -736,17 +768,72 @@ describe('durable delivery', () => {
 			expect(receivedTypes().at(-1)).toBe('Undo');
 		});
 
-		test('失敗が確定した操作は次の操作を止めず、次が届いた後は再試行の対象に残らない', async () => {
-			respond = async ({ type }) => (type === 'Reject' ? 400 : 202);
-			await enqueue(runtime.db, 'Reject', activityId());
+		test.each([
+			{ name: '同じ結果を伝える別の操作が届いても、再試行できる', type: 'Accept', kept: true },
+			{ name: '逆の結果を伝える操作が届いた後は、再試行の対象に残らない', type: 'Reject', kept: false },
+		])('失敗が確定した操作は次の操作を止めず、$name', async ({ type, kept }) => {
+			const accept = await enqueue(runtime.db, 'Accept', activityId());
+			respond = async ({ id }) => (id === accept.id ? 400 : 202);
 			await startWorkers();
-			await vi.waitFor(
-				async () => expect(await runtime.db.select().from(queueOutbox)).toMatchObject([{ state: 'deadLetter' }]),
-				{ timeout: 15_000 },
-			);
-			await enqueue(runtime.db, 'Accept', activityId());
+			const failed = async () => await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.state, 'deadLetter'));
+			await vi.waitFor(async () => expect(await failed()).toHaveLength(1), { timeout: 15_000 });
+			const next = await enqueue(runtime.db, type, activityId());
+			await vi.waitFor(() => expect(received.map(({ activity }) => activity.id)).toEqual([accept.id, next.id]), {
+				timeout: 15_000,
+			});
+			await vi.waitFor(async () => expect(await runtime.db.select().from(queueOutbox)).toHaveLength(kept ? 1 : 0), {
+				timeout: 15_000,
+			});
+			const jobs = async () => (await runtime.deliverQueue.getJobs()).map(({ id }) => id);
+			await vi.waitFor(async () => expect(await jobs()).toEqual(kept ? [`outbox-${accept.outboxId}`] : []), {
+				timeout: 15_000,
+			});
+			if (!kept) return;
+			respond = async () => 202;
+			const [row] = await failed();
+			expect(await retryQueueOutboxDeadLetter(runtime, row!.id, row!.revision)).toBe(true);
 			await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
-			expect(receivedTypes()).toEqual(['Reject', 'Accept']);
+			expect(received.map(({ activity }) => activity.id)).toEqual([accept.id, next.id, accept.id]);
+		});
+
+		test.each(['一覧', 'ジョブ'])(
+			'失敗を記録した後にキューが同じジョブを渡しても失敗のまま残り、%sから再試行すると 1 回だけ届く',
+			async (from) => {
+				const { outboxId } = await enqueue(runtime.db, 'Follow');
+				const jobId = `outbox-${outboxId}`;
+				await runtime.db
+					.update(queueOutbox)
+					.set({ state: 'deadLetter', deadLetterReason: 'deliveryFailed', lastError: { message: '400 Bad Request' } });
+				const [row] = await runtime.db.select().from(queueOutbox);
+				const envelope = row!.data as { name: string; data: DeliverJobData };
+				await runtime.deliverQueue.add(envelope.name, envelope.data, { attempts: 12, jobId });
+				await startWorkers();
+				await vi.waitFor(async () => expect(await runtime.deliverQueue.getJobState(jobId)).toBe('failed'), {
+					timeout: 15_000,
+				});
+				expect((await runtime.deliverQueue.getJob(jobId))?.failedReason).toBe('400 Bad Request');
+				expect(received).toEqual([]);
+				if (from === '一覧') expect(await retryQueueOutboxDeadLetter(runtime, outboxId, row!.revision)).toBe(true);
+				else await retryQueueJob(runtime, 'deliver', jobId);
+				await expectDeliveredOnce({ path: new URL(remote.inbox).pathname, type: 'Follow' });
+			},
+		);
+
+		test('失敗した操作の再試行は、同時に登録している打ち消しの確定を待ち、確定したら断る', async () => {
+			const follow = await enqueue(runtime.db, 'Follow');
+			const [row] = await runtime.db
+				.update(queueOutbox)
+				.set({ state: 'deadLetter', deadLetterReason: 'deliveryFailed' })
+				.returning();
+			const result = await runWhileLocked(
+				async () => {},
+				[local, remote],
+				async () => await retryQueueOutboxDeadLetter(runtime, row!.id, row!.revision),
+				async (db) => await enqueue(db, 'Undo', follow.id),
+			);
+			expect(result).toEqual({ status: 'fulfilled', value: false });
+			await startWorkers();
+			await expectDeliveredOnce({ path: new URL(remote.inbox).pathname, type: 'Undo' });
 		});
 
 		test('完了を記録した後にキューが同じジョブを渡しても、もう一度送らない', async () => {
@@ -769,6 +856,23 @@ describe('durable delivery', () => {
 			await delay(2200);
 			expect(received).toHaveLength(1);
 		});
+
+		test('上限の件数を超える操作を取り消しても、取り消した操作は送らない', async () => {
+			const pairs = Array.from({ length: 501 }, () => genId());
+			const enqueueFor = async (pair: string, type: 'Follow' | 'Undo') => {
+				const id = `${config.instance.url}/follows/${pair}`;
+				const content = type === 'Follow' ? { type, id } : { type, id: `${id}/undo`, object: { id } };
+				const job = createDeliverJob(config, local, content as unknown as IActivity, remote.inbox, false)!;
+				await enqueueDeliverJobInOutbox(runtime.db, job, { orderingKey: `follow:${pair}` });
+			};
+			for (const type of ['Follow', 'Undo'] as const) {
+				for (const pair of pairs) await enqueueFor(pair, type);
+			}
+			await startWorkers();
+			await vi.waitFor(async () => expect(await runtime.db.$count(queueOutbox)).toBe(0), { timeout: 30_000 });
+			expect(received).toHaveLength(501);
+			expect(new Set(receivedTypes())).toEqual(new Set(['Undo']));
+		}, 60_000);
 
 		test('送信中の操作が終わるまで、新しい操作を送らない', async () => {
 			const release = Promise.withResolvers<void>();

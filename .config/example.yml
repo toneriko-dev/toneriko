@@ -110,7 +110,6 @@ media:
 
 limits:
   maximumFileSize: 250MiB
-  channelTimelineNotes: 1000
   userNotifications: 500
 
 maintenance:
