@@ -21,7 +21,6 @@ import { blockingExistsInDatabase } from '@/core/user/blocking-store.js';
 import {
 	createFollowRequestInDatabase,
 	deleteFollowRequestByIdFromDatabase,
-	deleteFollowRequestFromDatabase,
 	fetchFollowRequestFromDatabase,
 	followRequestExistsInDatabase,
 	listAllFollowRequestsByFolloweeIdFromDatabase,
@@ -47,7 +46,6 @@ import {
 	adjustInstanceFollowersCountInDatabase,
 	adjustInstanceFollowingCountInDatabase,
 } from '@/core/instance/instance-store.js';
-import { mutingExistsInDatabase } from '@/core/user/muting-store.js';
 import type { DeliverQueue, UserWebhookDeliverQueue } from '@/core/queue/queues.js';
 import {
 	adjustUserFollowersCountInDatabase,
@@ -64,7 +62,6 @@ import {
 } from '@/core/user/user-profile-store.js';
 import { userIsModerator } from '../../../core/role/role-policy.js';
 import { fetchOrRegisterFederatedInstance } from '../activitypub/federation.js';
-import { userListMembershipExistsInDatabase } from '@/core/user/user-list-membership-store.js';
 import { listActiveWebhooksByUserIdAndEventFromDatabase } from '@/core/webhook/webhook-store.js';
 import { CONTEXT } from '@/core/activitypub/misc/contexts.js';
 import type { IAccept, IActivity, IFollow, IObject, IReject, IUndo } from '@/core/activitypub/type.js';
@@ -85,8 +82,8 @@ import type { MiUserProfile } from '@/models/UserProfile.js';
 import type { UserWebhookDeliverJobData } from '@/core/queue/types.js';
 import { ApiError, clientError } from '../error.js';
 import type { InternalEventPublisher, MainStreamPublisher } from '../../../core/events.js';
-import { scheduleUnreadNotification, xaddNotification } from '../../../core/notification/notification.js';
 import type { NotificationDependencies } from '../../../core/notification/notification.js';
+import { createNotifierNotification } from '../../../core/notification/notifier-notification.js';
 import { packUserLite, packUserLiteMany } from '../../../core/user/user-packing.js';
 import { packMeDetailed, packUserDetailedNotMe, packUserDetailedNotMeMany, resolveAlsoKnownAs } from './user.js';
 import type { UserPackingDependencies } from '../../../core/user/user-packing.js';
@@ -144,16 +141,6 @@ export type FollowingListItem = {
 	followeeId: string;
 	followerId: string;
 	followee: UserDetailedNotMeApiResponse;
-};
-
-type FollowingNotificationType = 'follow' | 'receiveFollowRequest' | 'followRequestAccepted';
-
-type FollowingNotification = {
-	id: string;
-	createdAt: string;
-	type: FollowingNotificationType;
-	notifierId: MiUser['id'];
-	message?: string | null;
 };
 
 function followingCreateNoSuchUserError(): ApiError {
@@ -296,86 +283,6 @@ async function fetchTargetUserOrThrow(
 	return user;
 }
 
-async function isNotificationAllowed(
-	deps: FollowingDependencies,
-	notifieeId: MiUser['id'],
-	type: FollowingNotificationType,
-	notifierId: MiUser['id'],
-): Promise<boolean> {
-	if (notifieeId === notifierId) {
-		return false;
-	}
-
-	const profile = await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, notifieeId);
-	const receiveConfig = (profile.notificationRecieveConfig ?? {})[type];
-	if (receiveConfig?.type === 'never') {
-		return false;
-	}
-
-	if (await mutingExistsInDatabase(deps.db, notifieeId, notifierId)) {
-		return false;
-	}
-
-	switch (receiveConfig?.type) {
-		case 'following':
-			return await followingExistsInDatabase(deps.db, notifieeId, notifierId);
-		case 'follower':
-			return await followingExistsInDatabase(deps.db, notifierId, notifieeId);
-		case 'mutualFollow': {
-			const [isFollowing, isFollower] = await Promise.all([
-				followingExistsInDatabase(deps.db, notifieeId, notifierId),
-				followingExistsInDatabase(deps.db, notifierId, notifieeId),
-			]);
-			return isFollowing && isFollower;
-		}
-		case 'followingOrFollower': {
-			const [isFollowing, isFollower] = await Promise.all([
-				followingExistsInDatabase(deps.db, notifieeId, notifierId),
-				followingExistsInDatabase(deps.db, notifierId, notifieeId),
-			]);
-			return isFollowing || isFollower;
-		}
-		case 'list':
-			return await userListMembershipExistsInDatabase(deps.db, notifierId, receiveConfig.userListId);
-		default:
-			return true;
-	}
-}
-
-async function createFollowingNotification(
-	deps: FollowingDependencies,
-	notifieeId: MiUser['id'],
-	type: FollowingNotificationType,
-	notifier: MiUser,
-	options: {
-		message?: string | null;
-	} = {},
-): Promise<void> {
-	if (!(await isNotificationAllowed(deps, notifieeId, type, notifier.id))) {
-		return;
-	}
-
-	const notification: FollowingNotification = {
-		id: genId(),
-		createdAt: new Date().toISOString(),
-		type,
-		notifierId: notifier.id,
-		...(type === 'followRequestAccepted' ? { message: options.message ?? null } : {}),
-	};
-	const redisId = await xaddNotification(deps, notifieeId, notification);
-	const packed = {
-		id: notification.id,
-		createdAt: notification.createdAt,
-		type: notification.type,
-		userId: notifier.id,
-		user: await packUserLite(deps, notifier),
-		...(notification.type === 'followRequestAccepted' ? { message: notification.message ?? null } : {}),
-	};
-
-	deps.publishMainStream?.(notifieeId, 'notification', packed);
-	scheduleUnreadNotification(deps, notifieeId, redisId, packed);
-}
-
 /** follow 系 webhook / mainStream 通知だけに必要な最小 deps (blocking 経路からも共有される)。 */
 export type FollowEventPublishDependencies = UserPackingDependencies & {
 	config: Config;
@@ -443,7 +350,7 @@ async function publishFollowedToLocalFollowee(
 	const packedFollower = await packUserLite(deps, follower);
 	deps.publishMainStream?.(followee.id, 'followed', packedFollower);
 	await enqueueUserWebhook(deps, followee.id, 'followed', packedFollower);
-	const notification = createFollowingNotification(deps, followee.id, 'follow', follower);
+	const notification = createNotifierNotification(deps, followee.id, follower, { type: 'follow' });
 	if (awaitNotification) {
 		await notification.catch(() => {});
 	} else {
@@ -520,13 +427,16 @@ export async function createFollowRequestWithSideEffects(
 	await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
 		await lockFollowingUserPairInDatabase(db, follower.id, followee.id);
 		await assertFollowConditionsUnchanged(db, follower, followee);
-		await deleteFollowRequestFromDatabase(db, follower.id, followee.id);
+		const previous = await fetchFollowRequestFromDatabase(db, follower.id, followee.id);
+		if (previous != null) await deleteFollowRequestByIdFromDatabase(db, previous.id);
+		// 返事を待つ間のやり直しは、同じ Follow をもう一度送る。ID を変えると、相手に取り消せない申請が残る。
+		const resent = isLocalUser(follower) && isRemoteUser(followee) ? previous : null;
 		const followRequest = await createFollowRequestInDatabase(db, {
-			id: genId(),
+			id: resent?.id ?? genId(),
 			followerId: follower.id,
 			followeeId: followee.id,
 			withReplies,
-			requestId,
+			requestId: requestId ?? resent?.requestId ?? undefined,
 			followerHost: follower.host,
 			followerInbox: isRemoteUser(follower) ? follower.inbox : undefined,
 			followerSharedInbox: isRemoteUser(follower) ? follower.sharedInbox : undefined,
@@ -555,7 +465,7 @@ export async function createFollowRequestWithSideEffects(
 				includeSecrets: false,
 			}),
 		);
-		trackPromise(createFollowingNotification(deps, followee.id, 'receiveFollowRequest', follower));
+		trackPromise(createNotifierNotification(deps, followee.id, follower, { type: 'receiveFollowRequest' }));
 	}
 }
 
@@ -717,7 +627,8 @@ export async function insertFollowingWithSideEffects(
 	});
 	if (requestExists == null) return false;
 	if (requestExists && isLocalUser(follower)) {
-		const notification = createFollowingNotification(deps, follower.id, 'followRequestAccepted', followee, {
+		const notification = createNotifierNotification(deps, follower.id, followee, {
+			type: 'followRequestAccepted',
 			message: options.followeeProfile.followedMessage,
 		});
 		if (options.awaitNotification) {
