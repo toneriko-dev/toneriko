@@ -9,6 +9,7 @@ import { toPunyNullable } from '@/misc/to-puny.js';
 import { z } from 'zod';
 import { omitUndefined } from '@/misc/clone.js';
 import type * as Redis from 'ioredis';
+import { enqueueAccountUpdateDeliveryInOutbox } from '@/core/account/account-update-delivery.js';
 import { createDeliverJob } from '@/core/queue/deliver-queue.js';
 import { commitWithDeliveries, enqueueDbJobInOutbox } from '@/core/queue/queue-outbox-store.js';
 import type { DeliveryEnqueuer } from '@/core/queue/queue-outbox-store.js';
@@ -418,6 +419,21 @@ async function assertFollowConditionsUnchanged(
 	}
 }
 
+/** 2 人の行をロックした transaction の中で呼ぶ。鍵を外した後に状態が変わっていれば、残りの申請は利用者の判断を待つ。 */
+async function assertStillUnlocked(db: MiDrizzleDatabase, follower: MiUser, followee: MiUser): Promise<void> {
+	const current = await fetchUserByIdFromDatabase(db, followee.id);
+	if (
+		current == null ||
+		current.isLocked ||
+		current.isSuspended ||
+		current.isDeleted ||
+		(await blockingExistsInDatabase(db, follower.id, followee.id)) ||
+		(await blockingExistsInDatabase(db, followee.id, follower.id))
+	) {
+		throw new FollowConditionChangedError();
+	}
+}
+
 /** 申請の元になった Follow の ID。ローカルの利用者が送った Follow の ID は、申請の行の ID から決まる。 */
 export function followActivityId(config: Config, follower: MiUser, request: FollowRequestRow): string | null {
 	return request.requestId ?? (isLocalUser(follower) ? `${config.instance.url}/follows/${request.id}` : null);
@@ -603,6 +619,8 @@ export async function insertFollowingWithSideEffects(
 		requestId?: string | undefined;
 		/** 承認する申請。省略すると、申請を経ずに承認する。 */
 		requestRowId?: string;
+		/** 鍵を外したことによる一括承認。鍵が外れたままであることを、保存する時点で確かめる。 */
+		byUnlocking?: boolean;
 		/** 申請を経ない承認の根拠が、対象の利用者もフォローしていることか。 */
 		approvedByFollowBack?: boolean;
 	},
@@ -625,6 +643,7 @@ export async function insertFollowingWithSideEffects(
 		if (options.requestRowId != null && request?.id !== options.requestRowId) {
 			throw followingRequestsAcceptNoFollowRequestError();
 		}
+		if (options.byUnlocking) await assertStillUnlocked(db, follower, followee);
 		if (options.requestRowId == null) {
 			await assertFollowConditionsUnchanged(db, follower, followee, {
 				followeeProfile: options.followeeProfile,
@@ -648,6 +667,10 @@ export async function insertFollowingWithSideEffects(
 		if (request != null) await deleteFollowRequestByIdFromDatabase(db, request.id);
 		await incrementFollowing(transactionDeps, follower, followee);
 		await deliverAcceptForFollow(transactionDeps, follower, followee, options.requestId);
+		// 鍵を外したときの Update は、その時点のフォロワーにしか届かない。承認で増えたフォロワーにも、鍵を外した actor を届ける。
+		if (options.byUnlocking && isRemoteUser(follower)) {
+			await enqueueAccountUpdateDeliveryInOutbox(db, deps.config, followee.id);
+		}
 		return exists;
 	});
 	if (requestExists == null) return false;
@@ -1015,9 +1038,11 @@ export async function acceptAllFollowRequests(deps: FollowingDependencies, follo
 						awaitNotification: true,
 						requestId: currentRequest.requestId ?? undefined,
 						requestRowId: currentRequest.id,
+						byUnlocking: true,
 					});
 					accepted = created || accepted;
 				} catch (error) {
+					if (error instanceof FollowConditionChangedError) return;
 					if (!(error instanceof ApiError) || error.code !== 'NO_FOLLOW_REQUEST') failures.push(error);
 				}
 			}),

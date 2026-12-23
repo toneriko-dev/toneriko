@@ -55,8 +55,8 @@ import { onMoveAccount } from '../../../core/antenna/antenna-delivery.js';
 import {
 	enqueueAccountUpdateDeliveryInOutbox,
 	publishAccountUpdateDeliveryAfterCommit,
-	renderPerson,
-} from './account-update.js';
+} from '@/core/account/account-update-delivery.js';
+import { renderPerson } from './account-update.js';
 import type { AccountUpdateDependencies } from './account-update.js';
 import { createRoleAssignedNotification } from '../../../core/notification/notification.js';
 import type { NotificationDependencies } from '../../../core/notification/notification.js';

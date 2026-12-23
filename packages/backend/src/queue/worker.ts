@@ -65,7 +65,12 @@ import type { QueueEmojisDependencies } from './handlers/emojis.js';
 import { handleQueueDeleteAccount } from './handlers/delete-account.js';
 import type { QueueDeleteAccountDependencies } from './handlers/delete-account.js';
 import type { SystemJobName } from './system-job-schedulers.js';
-import { dispatchQueueOutbox, runOutboxDelivery, runQueuedDbOutboxJob } from '@/core/queue/queue-outbox-store.js';
+import {
+	DELIVERY_LOCK_MS,
+	dispatchQueueOutbox,
+	runOutboxDelivery,
+	runQueuedDbOutboxJob,
+} from '@/core/queue/queue-outbox-store.js';
 import { runDeliveryQueueCleanup } from '@/core/queue/delivery-queue-cleanup-store.js';
 import type { DbJobData, DbJobName } from '@/core/queue/types.js';
 import { handleQueueUserSuspensionPostEffects } from '@/server/rest/admin/admin-user-suspension.js';
@@ -401,7 +406,8 @@ export function createQueueWorkers(
 
 	const deliverQueueWorker = new Bull.Worker(
 		QUEUE.DELIVER,
-		(job) =>
+		// signal を受け取る引数を宣言すると、BullMQ がジョブごとに中断の合図を用意する。
+		(job, token, signal) =>
 			runInBackgroundScope(() =>
 				runOutboxDelivery(
 					deps.db,
@@ -410,8 +416,10 @@ export function createQueueWorkers(
 						attempt: job.attemptsMade + 1,
 						isFinalError: (error) =>
 							error instanceof Bull.UnrecoverableError || job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
+						signal: signal!,
+						extendLock: async () => (await job.extendLock(token!, DELIVERY_LOCK_MS)) === 1,
 					},
-					() => handleQueueDeliver(deps, job.data),
+					(right) => handleQueueDeliver(deps, job.data, right),
 					(error) =>
 						outboxLogger.error(`Failed to record the outcome of delivery ${job.id}`, {
 							e: renderError(error instanceof Error ? error : new Error(String(error))),
@@ -421,6 +429,7 @@ export function createQueueWorkers(
 		{
 			...baseWorkerOptions(deps.config, QUEUE.DELIVER),
 			autorun: false,
+			lockDuration: DELIVERY_LOCK_MS,
 			concurrency: deps.config.queues.deliver.concurrencyPerWorker ?? 128,
 			limiter: {
 				max: deps.config.queues.deliver.maximumStartsPerSecond ?? 128,
@@ -435,6 +444,9 @@ export function createQueueWorkers(
 	{
 		const logger = deps.logger.createSubLogger('deliver');
 		deliverQueueWorker
+			.on('lockRenewalFailed', (jobIds) => {
+				for (const jobId of jobIds) deliverQueueWorker.cancelJob(jobId, 'The job lock was lost');
+			})
 			.on('active', (job) => {
 				if (isDebugLoggingEnabled()) {
 					logger.debug(`active ${getJobInfo(job, true)} to=${job.data.to}`);
@@ -566,7 +578,7 @@ export function createQueueWorkers(
 		importCustomEmojis: (job) => handleQueueImportCustomEmojis(deps, job.data),
 		deleteAccount: (job) => handleQueueDeleteAccount(deps, job.data),
 		userSuspensionPostEffects: (job) => handleQueueUserSuspensionPostEffects(deps, job.data),
-		acceptAllFollowRequests: (job) => handleQueueAcceptAllFollowRequests(deps, job.data, job.attemptsStarted > 1),
+		acceptAllFollowRequests: (job) => handleQueueAcceptAllFollowRequests(deps, job.data),
 		broadcastActivity: (job) =>
 			runQueuedDbOutboxJob(
 				deps.db,

@@ -334,6 +334,7 @@ export async function signedPost(
 	url: string,
 	object: unknown,
 	digest?: string,
+	options: { signal?: AbortSignal; beforeRequest?: () => Promise<void> } = {},
 ): Promise<void> {
 	const body = typeof object === 'string' ? object : JSON.stringify(object);
 
@@ -354,6 +355,7 @@ export async function signedPost(
 		method: req.request.method,
 		headers: req.request.headers,
 		body,
+		...options,
 	});
 }
 

@@ -30,6 +30,7 @@ import {
 	fetchUserProfileByUserIdOrFailFromDatabase,
 	lockUserProfileByUserIdInDatabase,
 	updateUserProfileInDatabase,
+	fetchUserWithProfileFromDatabase,
 } from '@/core/user/user-profile-store.js';
 import type { UserProfileUpdate } from '@/core/user/user-profile-store.js';
 import {
@@ -69,11 +70,10 @@ import { createLogger } from '@/logger.js';
 import { acceptAllFollowRequests, enqueueAcceptAllFollowRequestsInOutbox, genLocalUserUri } from '../user/following.js';
 import type { DbJobMap } from '@/core/queue/types.js';
 import {
-	enqueueDbJobInOutbox,
-	enqueueOrderedDeliverJobsInOutbox,
-	publishAfterCommit,
-	publishDbOutboxRowEagerly,
-} from '@/core/queue/queue-outbox-store.js';
+	enqueueAccountUpdateDeliveryInOutbox,
+	publishAccountUpdateDeliveryAfterCommit,
+} from '@/core/account/account-update-delivery.js';
+import { enqueueOrderedDeliverJobsInOutbox, publishDbOutboxRowEagerly } from '@/core/queue/queue-outbox-store.js';
 import { createDeliverJob } from '@/core/queue/deliver-queue.js';
 import { listRemoteFollowerInboxesFromDatabase } from '@/core/user/following-store.js';
 import type { IActivity } from '@/core/activitypub/type.js';
@@ -409,61 +409,27 @@ export async function renderPerson(
 }
 
 /**
- * 変更した Actor をフォロワーのサーバーに届ける予定を、変更と同じ transaction で保存する。
- * 内容と宛先は実行するときに決めるので、実行前に続けて変更しても、最新の内容を 1 回だけ送る。
- */
-export async function enqueueAccountUpdateDeliveryInOutbox(
-	db: MiDrizzleDatabase,
-	config: Pick<Config, 'instance'>,
-	userId: MiUser['id'],
-): Promise<string> {
-	return await enqueueDbJobInOutbox(
-		db,
-		'deliverAccountUpdate',
-		{ user: { id: userId } },
-		{
-			attempts: 12,
-			backoff: { type: 'exponential', delay: 1000 },
-			removeOnComplete: true,
-			removeOnFail: false,
-		},
-		{ key: `accountUpdate:${userId}`, subject: genLocalUserUri(config, userId) },
-	);
-}
-
-/** 予定を保存した transaction の確定後に呼ぶ。 */
-export function publishAccountUpdateDeliveryAfterCommit(
-	deps: { db: MiDrizzleDatabase; dbQueue: DbQueue },
-	outboxId: string,
-): void {
-	publishAfterCommit(
-		`account update ${outboxId}`,
-		async () => await publishDbOutboxRowEagerly(deps.db, deps.dbQueue, outboxId),
-	);
-}
-
-/**
- * その時点の Actor を、フォロワーの inbox ごとの配送として登録する。`deps.db` には、予定の行を消す transaction を渡す。
- * 相手は Update に入っている内容をそのまま保存するので、古い内容が後から届かないよう、inbox ごとに順番を守る。
+ * その時点の Actor を、フォロワーの inbox への配送として登録する。`deps.db` には、予定の行を消す transaction を渡す。
+ * 相手は Update に入っている内容をそのまま保存するので、古い内容が後から届かないよう、サーバーごとに順番を守る。
  * 同じ利用者の予定は 1 つずつ実行されるので、内容を読んだ順と登録の順は入れ替わらない。
  */
 export async function handleQueueDeliverAccountUpdate(
 	deps: AccountUpdateDependencies,
 	data: DbJobMap['deliverAccountUpdate'],
 ): Promise<void> {
-	const user = await fetchUserByIdFromDatabase(deps.db, data.user.id);
-	if (user == null || user.host != null || user.isDeleted) return;
-	const localUser = user as MiLocalUser;
+	const account = await fetchUserWithProfileFromDatabase(deps.db, data.user.id);
+	if (account == null || account.user.host != null || account.user.isDeleted) return;
+	const user = account.user as MiLocalUser;
 
 	// リレー配送には LD-signature が必要なため、署名しないこの経路ではフォロワー配送だけを行う。
 	const inboxes = [...collectInboxes(await listRemoteFollowerInboxesFromDatabase(deps.db, user.id), [])];
 	if (inboxes.length === 0) return;
 	const activity = addActivityContext(
 		deps.config,
-		renderUpdate(deps.config, await renderPerson(deps, localUser), localUser),
+		renderUpdate(deps.config, await renderPerson(deps, user, account.profile), user),
 	);
 	// 本文の JSON 化と digest の計算は宛先によらないため、一度だけ行う。
-	const job = createDeliverJob(deps.config, localUser, activity as unknown as IActivity, inboxes[0]![0], false)!;
+	const job = createDeliverJob(deps.config, user, activity as unknown as IActivity, inboxes[0]![0], false)!;
 	await enqueueOrderedDeliverJobsInOutbox(
 		deps.db,
 		inboxes.map(([to, isSharedInbox]) => ({
@@ -515,10 +481,8 @@ async function publicAccountChanged(
 }
 
 export async function handleQueueAcceptAllFollowRequests(
-	deps: AccountUpdateDependencies & { dbQueue: DbQueue },
+	deps: AccountUpdateDependencies,
 	data: DbJobMap['acceptAllFollowRequests'],
-	/** 前の実行が途中で終わっている。承認だけを済ませて止まった可能性がある。 */
-	isRerun = false,
 ): Promise<string> {
 	const followee = await fetchUserByIdFromDatabase(deps.db, data.user.id);
 	if (followee == null || followee.host != null) return 'skip: followee not found';
@@ -526,20 +490,7 @@ export async function handleQueueAcceptAllFollowRequests(
 	if (followee.isLocked) return 'skip: followee is locked again';
 	// 削除処理中の actor から Accept を送らない。
 	if (followee.isSuspended || followee.isDeleted) return 'skip: followee is suspended or deleted';
-	const deliverUpdate = async () => {
-		const outboxId = await enqueueAccountUpdateDeliveryInOutbox(deps.db, deps.config, followee.id);
-		publishAccountUpdateDeliveryAfterCommit(deps, outboxId);
-	};
-	let accepted = false;
-	try {
-		accepted = await acceptAllFollowRequests(deps, followee as MiLocalUser);
-	} catch (error) {
-		// 一部だけ承認できた場合も、新しいフォロワーへ鍵を外した actor を届けてから再試行に回す。
-		await deliverUpdate();
-		throw error;
-	}
-	// 鍵を外したときの Update は承認前のフォロワーにしか届かないことがあるため、承認したフォロワーへ送り直す。
-	if (accepted || isRerun) await deliverUpdate();
+	await acceptAllFollowRequests(deps, followee as MiLocalUser);
 	return 'ok';
 }
 
@@ -984,7 +935,7 @@ export async function handleApiIUpdate(
 			accountUpdateOutboxId: changed ? await enqueueAccountUpdateDeliveryInOutbox(tx, deps.config, user.id) : null,
 			// 鍵の解除と一括承認ジョブは同じ transaction で確定し、どちらか一方だけが残らないようにする。
 			acceptAllOutboxId:
-				user.isLocked && ps.isLocked === false
+				lockedUser.isLocked && !freshUser.isLocked
 					? await enqueueAcceptAllFollowRequestsInOutbox(tx, deps.config, user)
 					: null,
 		};

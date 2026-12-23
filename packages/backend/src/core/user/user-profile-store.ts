@@ -6,9 +6,11 @@
 import { and, count, eq, sql, getTableColumns, getTableName } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import { defineCachedQueryPlan } from '@/db/prepared.js';
+import { user } from '@/db/schema/user.js';
 import { userProfile } from '@/db/schema/user-profile.js';
 import type { UserProfileRow } from '@/db/schema/user-profile.js';
 import { userSecurityKey } from '@/db/schema/user-security-key.js';
+import { deserializeUser } from '@/core/user/user-store.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import { EntityNotFoundError } from '@/misc/db-errors.js';
 import { MiUserProfile } from '@/models/UserProfile.js';
@@ -44,6 +46,21 @@ export async function fetchUserProfileByUserIdFromDatabase(
 	const [row] = await userProfileByUserIdPlan.execute(db, { userId });
 
 	return row ? deserializeUserProfile(row) : null;
+}
+
+/** 利用者とプロフィールを、間に別の保存が入らないように 1 つの SQL で読む。 */
+export async function fetchUserWithProfileFromDatabase(
+	db: MiDrizzleDatabase,
+	userId: MiUser['id'],
+): Promise<{ user: MiUser; profile: MiUserProfile } | null> {
+	const [row] = await db
+		.select({ user, profile: userProfile })
+		.from(user)
+		.innerJoin(userProfile, eq(userProfile.userId, user.id))
+		.where(eq(user.id, userId))
+		.limit(1);
+
+	return row ? { user: deserializeUser(row.user), profile: deserializeUserProfile(row.profile) } : null;
 }
 
 export async function fetchUserProfileByUserIdOrFailFromDatabase(

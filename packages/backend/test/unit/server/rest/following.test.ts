@@ -230,17 +230,57 @@ test('鍵の解除は保存して即応答し、一括承認ジョブの失敗�
 	expect(accepts).toHaveLength(2);
 });
 
-test('承認した後、Update を予定する前に止まった一括承認ジョブは、再実行で Update を予定する', async () => {
+test('一括承認は、承認と同じ transaction で、鍵を外した actor をフォロワーに届ける予定を保存する', async () => {
 	const followee = (await createUser()) as MiLocalUser;
-	const data = { user: { id: followee.id } };
+	const follower = (await createUser(true))!;
+	await request(follower, followee);
+	const scheduledAtCommit: Promise<number>[] = [];
 	try {
-		await expect(handleQueueAcceptAllFollowRequests(runtime, data)).resolves.toBe('ok');
-		expect(await countScheduledAccountUpdates(runtime.db, followee.id)).toBe(0);
-		await expect(handleQueueAcceptAllFollowRequests(runtime, data, true)).resolves.toBe('ok');
-		expect(await countScheduledAccountUpdates(runtime.db, followee.id)).toBe(1);
+		await handleQueueAcceptAllFollowRequests(
+			{
+				...runtime,
+				// 承認の確定の直後に止まったときに、残っている予定。
+				publishInternalEvent: (type) => {
+					if (type === 'follow') scheduledAtCommit.push(countScheduledAccountUpdates(runtime.db, followee.id));
+				},
+			},
+			{ user: { id: followee.id } },
+		);
+		expect(await Promise.all(scheduledAtCommit)).toEqual([1]);
 	} finally {
 		await clearAccountUpdates(runtime.db, followee.id);
 	}
+});
+
+test('一括承認の途中で鍵を掛け直すと、残りの申請は承認を待つ', async () => {
+	const followee = (await createUser()) as MiLocalUser;
+	const followers = [(await createUser(true))!, (await createUser())!];
+	for (const follower of followers) await request(follower, followee);
+	const locked = Promise.withResolvers<number>();
+	const release = Promise.withResolvers<void>();
+	const relocking = runtime.db.transaction(async (transaction) => {
+		await updateUserInDatabase(transaction as typeof runtime.db, followee.id, { isLocked: true });
+		const { rows } = await transaction.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+		locked.resolve(rows[0]!.pid);
+		await release.promise;
+	});
+	const pid = await locked.promise;
+	const accepting = handleQueueAcceptAllFollowRequests(runtime, { user: { id: followee.id } });
+	// 一括承認が申請の一覧を読み、利用者の行のロックを待つまで進める。
+	await vi.waitFor(async () => {
+		const { rows } = await runtime.db.execute<{ waiting: number }>(
+			sql`SELECT count(*)::integer AS waiting FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))`,
+		);
+		expect(rows[0]!.waiting).toBeGreaterThan(0);
+	});
+	release.resolve();
+	await relocking;
+	await expect(accepting).resolves.toBe('ok');
+	for (const follower of followers) {
+		expect(await fetchFollowRequestFromDatabase(runtime.db, follower.id, followee.id)).not.toBeNull();
+		expect(await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(runtime.db, follower.id, followee.id)).toBeNull();
+	}
+	expect(await countScheduledAccountUpdates(runtime.db, followee.id)).toBe(0);
 });
 
 test('一括承認ジョブは削除処理中のユーザーの申請を承認しない', async () => {
