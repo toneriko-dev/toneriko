@@ -9,7 +9,7 @@ import { sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import type * as Redis from 'ioredis';
 import { createChart } from '@/core/chart/core.js';
-import type { ChartOptions } from '@/core/chart/core.js';
+import type { ChartOptions, ChartSaveLimiter } from '@/core/chart/core.js';
 import {
 	countFollowingsByFolloweeIdAndFollowerHostStateFromDatabase,
 	countFollowingsByFollowerIdAndFolloweeHostStateFromDatabase,
@@ -17,6 +17,7 @@ import {
 import { countUsersByHostFromDatabase, countUsersByHostNotNullFromDatabase } from '@/core/user/user-store.js';
 import { chartDefinitions } from '@/core/chart/chart-definitions.js';
 import { acquireChartInsertLock } from '@/misc/distributed-lock.js';
+import { promiseLimit } from '@/misc/promise-limit.js';
 import { parseId } from '@/misc/id/parse-id.js';
 import type { Logger } from '@/logger.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
@@ -35,11 +36,27 @@ type ChartWriterDependencies = {
 	// metaUpdated イベントでインプレース更新され続けるオブジェクトをそのまま渡すこと
 	// (起動時点のスナップショットを渡すと blockedHosts の変更が反映されなくなる)。
 	meta: MiMeta;
+	/** このプロセスの DB 接続の上限。保存の並行数を決めるのに使う。 */
+	databasePoolSize: number;
 };
+
+/**
+ * 全チャートを通して、並行して保存するグループ (利用者やサーバー) の数。
+ *
+ * 1 グループは hour と day の行を並行して読むので、最大 2 接続を使う。既定の構成では 1 プロセスの接続の上限が 30、
+ * うち通常のクエリ用が 23 で、4 グループなら 8 接続に収まり、15 接続以上がリクエストに残る。
+ * 並行数を増やしても保存は速くならない (6,000 グループの保存は 4 並行でも 23 接続すべてでも約 4〜13 秒)。
+ * 20 分 (1,200 秒) の保存間隔には十分に収まる。
+ * 接続の少ない構成では、保存が使う接続を上限の約 1/3 までに抑える。
+ */
+export function chartSaveConcurrency(databasePoolSize: number): number {
+	return Math.min(4, Math.max(1, Math.floor(databasePoolSize / 6)));
+}
 
 type ChartCoreDependencies = {
 	db: MiDrizzleDatabase;
 	lock: (key: string) => ReturnType<typeof acquireChartInsertLock>;
+	limitSave: ChartSaveLimiter;
 	logger: Logger;
 };
 
@@ -592,6 +609,7 @@ export function createChartWriters(deps: ChartWriterDependencies): ChartWriters 
 	const core: ChartCoreDependencies = {
 		db: deps.db,
 		lock: (key) => acquireChartInsertLock(deps.redis, key),
+		limitSave: promiseLimit<void>(chartSaveConcurrency(deps.databasePoolSize)),
 		logger: deps.logger as Logger,
 	};
 
