@@ -62,3 +62,38 @@ test('closes the notification and resolves waitUntil when focus fails', async ()
 	expect(focus).toHaveBeenCalledOnce();
 	expect(close).toHaveBeenCalledOnce();
 });
+
+test('opens the invited room when an invitation notification is clicked', async () => {
+	let notificationClick: ((event: unknown) => void) | undefined;
+	vi.stubGlobal(
+		'addEventListener',
+		vi.fn((type: string, listener: (event: unknown) => void) => {
+			if (type === 'notificationclick') {
+				notificationClick = listener;
+			}
+		}),
+	);
+	openClient.mockResolvedValue(null);
+	await import('@/sw.js');
+	const close = vi.fn();
+	let lifetime: Promise<void> | undefined;
+
+	notificationClick?.({
+		action: '',
+		notification: {
+			data: {
+				type: 'notification',
+				userId: 'me',
+				body: { type: 'chatRoomInvitationReceived', user: { id: 'inviter' }, invitation: { roomId: 'room' } },
+			},
+			close,
+		},
+		waitUntil: (promise: Promise<void>) => {
+			lifetime = promise;
+		},
+	});
+	await lifetime;
+
+	expect(openClient).toHaveBeenCalledWith('push', '/chat/room/room', 'me');
+	expect(close).toHaveBeenCalledOnce();
+});

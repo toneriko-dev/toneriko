@@ -239,7 +239,7 @@ export async function receivesNotification(
  * 既読にならないまま 2 秒たてば未読の知らせ (unreadNotification) を流す。クライアントの未読数のバッジはこれで増える。
  * redisId は通知を保存したストリームの ID。
  */
-export function scheduleUnreadNotification(
+function scheduleUnreadNotification(
 	deps: Pick<NotificationDependencies, 'redis' | 'publishMainStream'>,
 	userId: MiUser['id'],
 	redisId: string,
@@ -257,8 +257,30 @@ export function scheduleUnreadNotification(
 }
 
 /**
- * 保存して配信と Push 送信をし、既読にならないまま 2 秒たてば未読の知らせを流す。
- * packed は配信用の形 (保存する形と違う種類だけ渡す)。
+ * 保存した通知の配信と Push 送信をし、既読にならないまま 2 秒たてば未読の知らせを流す。
+ * どの種類の通知もここを通し、配信・Push・未読のどれかだけが抜けないようにする。
+ * packed は i/notifications が返す形で渡す。
+ */
+export async function deliverNotification(
+	deps: NotificationDependencies,
+	userId: MiUser['id'],
+	redisId: string,
+	packed: PushNotificationsTypes['notification'],
+	options: { delayUnread?: boolean; pushDeps?: PushNotificationDependencies } = {},
+): Promise<void> {
+	deps.publishMainStream?.(userId, 'notification', packed);
+	void pushSwNotification(options.pushDeps ?? deps, userId, 'notification', packed);
+	if (options.delayUnread === false) {
+		const latestReadNotificationId = await deps.redis.get(`latestReadNotification:${userId}`);
+		if (latestReadNotificationId && latestReadNotificationId >= redisId) return;
+		deps.publishMainStream?.(userId, 'unreadNotification', packed);
+		return;
+	}
+	scheduleUnreadNotification(deps, userId, redisId, packed);
+}
+
+/**
+ * 保存して deliverNotification で知らせる。packed は配信用の形 (保存する形と違う種類だけ渡す)。
  */
 export async function publishNotification(
 	deps: NotificationDependencies,
@@ -268,15 +290,7 @@ export async function publishNotification(
 	options: { delayUnread?: boolean } = {},
 ): Promise<void> {
 	const redisId = await xaddNotification(deps, userId, notification);
-	deps.publishMainStream?.(userId, 'notification', packed);
-	void pushSwNotification(deps, userId, 'notification', packed);
-	if (options.delayUnread === false) {
-		const latestReadNotificationId = await deps.redis.get(`latestReadNotification:${userId}`);
-		if (latestReadNotificationId && latestReadNotificationId >= redisId) return;
-		deps.publishMainStream?.(userId, 'unreadNotification', packed);
-		return;
-	}
-	scheduleUnreadNotification(deps, userId, redisId, packed);
+	await deliverNotification(deps, userId, redisId, packed, options);
 }
 
 function createSimpleNotification(
