@@ -754,11 +754,16 @@ async function fetchDeliverableQuestion(
 	return visibility == null ? null : { note: { ...note, visibility }, author };
 }
 
+/**
+ * フォロワーとリレーのほかに結果を届ける相手。引用元の作者には、公開か home の投稿のときだけ届ける。
+ * フォロワー限定の投稿は、引用されただけでは読めない。
+ */
 async function listDirectRecipientsOfQuestion(db: MiDrizzleDatabase, note: MiNote): Promise<MiUser[]> {
+	const quotedUserId = note.visibility === 'followers' ? null : note.renoteUserId;
 	const recipientIds =
 		note.visibility === 'specified'
 			? note.visibleUserIds
-			: [...note.mentions, ...[note.replyUserId, note.renoteUserId].filter((id) => id != null)];
+			: [...note.mentions, ...[note.replyUserId, quotedUserId].filter((id) => id != null)];
 	return await listUsersByIdsFromDatabase(db, recipientIds, { includeSuspended: true });
 }
 
