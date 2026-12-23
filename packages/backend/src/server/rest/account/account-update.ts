@@ -480,6 +480,34 @@ async function publicAccountChanged(
 	}
 }
 
+/**
+ * ローカルの利用者をロックして変更し、連合先に見える内容が変わったときだけ、配送の予定を同じ transaction で保存する。
+ * `deps.db` には transaction を渡し、確定後に publishAccountUpdateDeliveryAfterCommit を呼ぶ。
+ */
+export async function saveAccountAndEnqueueDelivery(
+	deps: AccountUpdateDependencies,
+	userId: MiUser['id'],
+	save: (before: AccountSnapshot) => Promise<void>,
+): Promise<{ before: AccountSnapshot; after: AccountSnapshot; accountUpdateOutboxId: string | null }> {
+	// 並行する保存と順に処理し、それぞれの保存が変えた内容を、直前の状態との差として確かめられるようにする。
+	const before = {
+		user: (await lockUserByIdInDatabase(deps.db, userId)) as MiLocalUser,
+		profile: await lockUserProfileByUserIdInDatabase(deps.db, userId),
+	};
+	await save(before);
+	const after = {
+		user: (await fetchUserByIdOrFailFromDatabase(deps.db, userId)) as MiLocalUser,
+		profile: await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, userId),
+	};
+	return {
+		before,
+		after,
+		accountUpdateOutboxId: (await publicAccountChanged(deps, before, after))
+			? await enqueueAccountUpdateDeliveryInOutbox(deps.db, deps.config, userId)
+			: null,
+	};
+}
+
 export async function handleQueueAcceptAllFollowRequests(
 	deps: AccountUpdateDependencies,
 	data: DbJobMap['acceptAllFollowRequests'],
@@ -903,39 +931,33 @@ export async function handleApiIUpdate(
 	void updateUsertags(deps, user, tags).catch(() => {});
 
 	const linkVerificationId = profileUpdates.fields === undefined ? null : genId();
-	// 並行する保存と順に処理し、それぞれの保存が変えた内容を、直前の状態との差として確かめられるようにする。
 	const saved = await deps.db.transaction(async (transaction) => {
 		const tx = transaction as MiDrizzleDatabase;
-		const lockedUser = (await lockUserByIdInDatabase(tx, user.id)) as MiLocalUser;
-		const lockedProfile = await lockUserProfileByUserIdInDatabase(tx, user.id);
-
-		await updateUserInDatabase(tx, user.id, updates);
-
-		if (linkVerificationId != null) {
-			// 欄に残る URL の印は、確認し直した結果が出るまで残す。
-			const urls = new Set(newFields.map((field) => field.value));
-			profileUpdates.verifiedLinks = lockedProfile.verifiedLinks.filter((url) => urls.has(url));
-			await deps.redis.set(linkVerificationKey(user.id), linkVerificationId, 'EX', LINK_VERIFICATION_TTL_SECONDS);
-		}
-		if (Object.keys(profileUpdates).length > 0) {
-			await updateUserProfileInDatabase(tx, user.id, profileUpdates);
-		}
-
-		const freshUser = (await fetchUserByIdOrFailFromDatabase(tx, user.id)) as MiLocalUser;
-		const updatedProfile = await fetchUserProfileByUserIdOrFailFromDatabase(tx, user.id);
-		const changed = await publicAccountChanged(
+		const { before, after, accountUpdateOutboxId } = await saveAccountAndEnqueueDelivery(
 			{ ...deps, db: tx },
-			{ user: lockedUser, profile: lockedProfile },
-			{ user: freshUser, profile: updatedProfile },
+			user.id,
+			async ({ profile: lockedProfile }) => {
+				await updateUserInDatabase(tx, user.id, updates);
+
+				if (linkVerificationId != null) {
+					// 欄に残る URL の印は、確認し直した結果が出るまで残す。
+					const urls = new Set(newFields.map((field) => field.value));
+					profileUpdates.verifiedLinks = lockedProfile.verifiedLinks.filter((url) => urls.has(url));
+					await deps.redis.set(linkVerificationKey(user.id), linkVerificationId, 'EX', LINK_VERIFICATION_TTL_SECONDS);
+				}
+				if (Object.keys(profileUpdates).length > 0) {
+					await updateUserProfileInDatabase(tx, user.id, profileUpdates);
+				}
+			},
 		);
 
 		return {
-			freshUser,
-			updatedProfile,
-			accountUpdateOutboxId: changed ? await enqueueAccountUpdateDeliveryInOutbox(tx, deps.config, user.id) : null,
+			freshUser: after.user,
+			updatedProfile: after.profile,
+			accountUpdateOutboxId,
 			// 鍵の解除と一括承認ジョブは同じ transaction で確定し、どちらか一方だけが残らないようにする。
 			acceptAllOutboxId:
-				lockedUser.isLocked && !freshUser.isLocked
+				before.user.isLocked && !after.user.isLocked
 					? await enqueueAcceptAllFollowRequestsInOutbox(tx, deps.config, user)
 					: null,
 		};

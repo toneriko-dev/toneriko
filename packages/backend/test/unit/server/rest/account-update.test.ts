@@ -35,6 +35,11 @@ import {
 	iUpdateParamDef,
 	renderPerson,
 } from '@/server/rest/account/account-update.js';
+import { handleApiAdminUpdateProxyAccount } from '@/server/rest/admin/admin-accounts.js';
+import {
+	handleApiAdminUnsetUserAvatar,
+	handleApiAdminUnsetUserBanner,
+} from '@/server/rest/admin/admin-user-maintenance.js';
 import { endpointMetas } from '@/server/rest/contracts/i.js';
 import type { ContractErrors } from '@/server/rest/endpoint-contract.js';
 import { ApiError } from '@/server/rest/error.js';
@@ -559,5 +564,75 @@ describe('i/update のリンク確認', () => {
 		const verified = await person();
 		await updateUserProfileInDatabase(runtime.db, user.id, { verifiedLinks: [] });
 		expect(await person()).toStrictEqual(verified);
+	});
+});
+
+describe('管理者によるプロフィールの変更の配送', () => {
+	const images = [
+		{ name: 'アイコン', column: 'avatarId', key: 'icon', unset: handleApiAdminUnsetUserAvatar },
+		{ name: 'バナー', column: 'bannerId', key: 'image', unset: handleApiAdminUnsetUserBanner },
+	] as const;
+
+	test.each(images)('$name の解除を、キューが止まっていても届ける', async ({ column, key, unset }) => {
+		const { user, deps, queue, update, person, expectDeliveries } = await setup();
+		const moderator = await createLocalUser();
+		await update({ [column]: await createImage(user) });
+		await expectDeliveries(1);
+		const before = await person();
+
+		queue.rejects = true;
+		await unset(deps, moderator, { userId: user.id });
+
+		const after = await person();
+		expect(after[key]).not.toEqual(before[key]);
+		const deliveries = await expectDeliveries(1);
+		expect(deliveries.map(({ to }) => to).sort()).toEqual([PERSONAL_INBOX, SHARED_INBOX]);
+		for (const { content } of deliveries) {
+			expect((JSON.parse(content) as { object: Record<string, unknown> }).object[key]).toEqual(after[key]);
+		}
+
+		await unset(deps, moderator, { userId: user.id });
+		await expectDeliveries(0);
+	});
+
+	test.each(images)('リモートの利用者の$name の解除は、保存だけして届けない', async ({ column, unset }) => {
+		const { deps } = await setup();
+		const moderator = await createLocalUser();
+		const id = genId();
+		await createUserWithProfileAndPublickeyInDatabase(runtime.db, {
+			user: {
+				id,
+				username: `remote${id}`,
+				usernameLower: `remote${id}`,
+				host: 'shared.example.test',
+				uri: `https://shared.example.test/users/${id}`,
+				inbox: `https://shared.example.test/users/${id}/inbox`,
+			},
+			profile: { userId: id },
+		});
+		await updateUserInDatabase(runtime.db, id, { [column]: await createImage(moderator) });
+
+		await unset(deps, moderator, { userId: id });
+
+		expect((await fetchUserByIdOrFailFromDatabase(runtime.db, id))[column]).toBeNull();
+		expect(await countScheduledAccountUpdates(runtime.db, id)).toBe(0);
+	});
+
+	test('プロキシアカウントの説明は、変わったときだけ届ける', async () => {
+		const { deps, queue } = await setup();
+		const moderator = await createLocalUser();
+		const update = async (params: { description?: string | null }) =>
+			await handleApiAdminUpdateProxyAccount(deps, moderator, params);
+		const description = `proxy ${genId()}`;
+
+		queue.rejects = true;
+		const proxy = await update({ description });
+		expect(proxy.description).toBe(description);
+		expect(await countScheduledAccountUpdates(runtime.db, proxy.id)).toBe(1);
+		await clearAccountUpdates(runtime.db, proxy.id);
+
+		await update({ description });
+		await update({});
+		expect(await countScheduledAccountUpdates(runtime.db, proxy.id)).toBe(0);
 	});
 });
