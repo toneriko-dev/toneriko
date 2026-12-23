@@ -596,7 +596,7 @@ async function deleteFollowingWithSideEffects(
 }
 
 /** フォローと解除、承認と拒否は、同じ 2 人の間で最後の操作だけを相手に届ける。 */
-export function followOrderingKey(follower: Pick<MiUser, 'id'>, followee: Pick<MiUser, 'id'>): string {
+function followOrderingKey(follower: Pick<MiUser, 'id'>, followee: Pick<MiUser, 'id'>): string {
 	return `follow:${follower.id}:${followee.id}`;
 }
 
