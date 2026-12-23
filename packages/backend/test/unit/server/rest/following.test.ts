@@ -20,6 +20,7 @@ import {
 	fetchFollowRequestFromDatabase,
 } from '@/core/user/follow-request-store.js';
 import { fetchFollowingByFollowerIdAndFolloweeIdFromDatabase } from '@/core/user/following-store.js';
+import { blocking } from '@/db/schema/blocking.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import { userKeypair } from '@/db/schema/user-keypair.js';
 import {
@@ -252,14 +253,24 @@ test('一括承認は、承認と同じ transaction で、鍵を外した actor 
 	}
 });
 
-test('一括承認の途中で鍵を掛け直すと、残りの申請は承認を待つ', async () => {
+test.each([
+	{ title: '鍵を掛け直す', values: { isLocked: true }, blocks: false },
+	{ title: '凍結する', values: { isSuspended: true }, blocks: false },
+	{ title: 'アカウントの削除を始める', values: { isDeleted: true }, blocks: false },
+	{ title: '申請した相手をブロックする', values: { isLocked: false }, blocks: true },
+])('一括承認の途中で $title と、残りの申請は承認しない', async ({ values, blocks }) => {
 	const followee = (await createUser()) as MiLocalUser;
 	const followers = [(await createUser(true))!, (await createUser())!];
 	for (const follower of followers) await request(follower, followee);
 	const locked = Promise.withResolvers<number>();
 	const release = Promise.withResolvers<void>();
 	const relocking = runtime.db.transaction(async (transaction) => {
-		await updateUserInDatabase(transaction as typeof runtime.db, followee.id, { isLocked: true });
+		await updateUserInDatabase(transaction as typeof runtime.db, followee.id, values);
+		if (blocks) {
+			await transaction
+				.insert(blocking)
+				.values(followers.map((follower) => ({ id: genId(), blockerId: followee.id, blockeeId: follower.id })));
+		}
 		const { rows } = await transaction.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
 		locked.resolve(rows[0]!.pid);
 		await release.promise;

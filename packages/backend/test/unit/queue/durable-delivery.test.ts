@@ -188,6 +188,8 @@ describe('durable delivery', () => {
 		await runtime.db.delete(queueOutbox);
 		// 残ったリレーには、後のテストの投稿の削除も届く。
 		for (const { id } of await listRelaysFromDatabase(runtime.db)) await deleteRelayFromDatabase(runtime.db, id);
+		// 残ったフォローの共有 inbox には、アカウントの削除も届く。
+		await runtime.db.delete(following);
 		await runtime.deliverQueue.obliterate({ force: true });
 		await runtime.postScheduledNoteQueue.obliterate({ force: true });
 	});
