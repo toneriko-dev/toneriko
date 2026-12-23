@@ -6,7 +6,6 @@
 import type { Params } from '../validation.js';
 import { z } from 'zod';
 import type { Config } from '@/config.js';
-import { enqueueDeliverJob } from '@/core/queue/deliver-queue.js';
 import { addRelayWithSideEffects, removeRelayWithSideEffects } from '@/core/relay/relay-logic.js';
 import {
 	listRelaysByStatusFromDatabaseCached,
@@ -130,8 +129,7 @@ export async function handleApiAdminRelaysAdd(
 					},
 					'relay',
 				),
-			enqueueDeliver: (user, content, to, isSharedInbox) =>
-				enqueueDeliverJob(deps.deliverQueue, deps.config, user, content, to, isSharedInbox),
+			deliverQueue: deps.deliverQueue,
 		},
 		ps.inbox,
 	);
@@ -155,8 +153,7 @@ export async function handleApiAdminRelaysRemove(
 					},
 					'relay',
 				),
-			enqueueDeliver: (user, content, to, isSharedInbox) =>
-				enqueueDeliverJob(deps.deliverQueue, deps.config, user, content, to, isSharedInbox),
+			deliverQueue: deps.deliverQueue,
 		},
 		ps.inbox,
 	);

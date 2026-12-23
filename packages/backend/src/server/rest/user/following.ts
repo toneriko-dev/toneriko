@@ -9,7 +9,7 @@ import { toPunyNullable } from '@/misc/to-puny.js';
 import { z } from 'zod';
 import { omitUndefined } from '@/misc/clone.js';
 import type * as Redis from 'ioredis';
-import { createDeliverJob, enqueueDeliverJob } from '@/core/queue/deliver-queue.js';
+import { createDeliverJob } from '@/core/queue/deliver-queue.js';
 import { commitWithDeliveries, enqueueDbJobInOutbox } from '@/core/queue/queue-outbox-store.js';
 import type { DeliveryEnqueuer } from '@/core/queue/queue-outbox-store.js';
 import {
@@ -21,7 +21,6 @@ import { blockingExistsInDatabase } from '@/core/user/blocking-store.js';
 import {
 	createFollowRequestInDatabase,
 	deleteFollowRequestByIdFromDatabase,
-	deleteFollowRequestFromDatabase,
 	fetchFollowRequestFromDatabase,
 	followRequestExistsInDatabase,
 	listAllFollowRequestsByFolloweeIdFromDatabase,
@@ -244,7 +243,7 @@ export function renderUndo(config: Config, object: string | IObject, user: { id:
 	};
 }
 
-export function renderReject(config: Config, object: string | IObject, user: { id: MiUser['id'] }): IReject {
+function renderReject(config: Config, object: string | IObject, user: { id: MiUser['id'] }): IReject {
 	return {
 		type: 'Reject',
 		actor: genLocalUserUri(config, user.id),
@@ -373,18 +372,9 @@ export async function publishUnfollowToLocalFollower(
 	await enqueueUserWebhook(deps, follower.id, 'unfollow', packedFollowee);
 }
 
-async function deliverFollowActivity(
-	deps: FollowingDependencies,
-	follower: MiUser,
-	followee: MiUser,
-	requestId?: string | null,
-): Promise<void> {
-	if (!isLocalUser(follower) || !isRemoteUser(followee)) {
-		return;
-	}
-
-	const content = addActivityContext(deps.config, renderFollow(deps.config, follower, followee, requestId));
-	enqueueDeliverJob(deps.deliverQueue, deps.config, follower, content as IActivity, followee.inbox, false);
+/** 申請の元になった Follow の ID。ローカルの利用者が送った Follow の ID は、申請の行の ID から決まる。 */
+function followActivityId(config: Config, follower: MiUser, request: FollowRequestRow): string | null {
+	return request.requestId ?? (isLocalUser(follower) ? `${config.instance.url}/follows/${request.id}` : null);
 }
 
 export async function createFollowRequestWithSideEffects(
@@ -394,20 +384,34 @@ export async function createFollowRequestWithSideEffects(
 	withReplies?: boolean,
 	requestId?: string,
 ): Promise<void> {
-	await deleteFollowRequestFromDatabase(deps.db, follower.id, followee.id);
-
-	const followRequest = await createFollowRequestInDatabase(deps.db, {
-		id: genId(),
-		followerId: follower.id,
-		followeeId: followee.id,
-		withReplies,
-		requestId,
-		followerHost: follower.host,
-		followerInbox: isRemoteUser(follower) ? follower.inbox : undefined,
-		followerSharedInbox: isRemoteUser(follower) ? follower.sharedInbox : undefined,
-		followeeHost: followee.host,
-		followeeInbox: isRemoteUser(followee) ? followee.inbox : undefined,
-		followeeSharedInbox: isRemoteUser(followee) ? followee.sharedInbox : undefined,
+	await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
+		await lockFollowingUserPairInDatabase(db, follower.id, followee.id);
+		const previous = await fetchFollowRequestFromDatabase(db, follower.id, followee.id);
+		if (previous != null) await deleteFollowRequestByIdFromDatabase(db, previous.id);
+		// 返事を待つ間のやり直しは、同じ Follow をもう一度送る。ID を変えると、相手に取り消せない申請が残る。
+		const resent = isLocalUser(follower) && isRemoteUser(followee) ? previous : null;
+		const followRequest = await createFollowRequestInDatabase(db, {
+			id: resent?.id ?? genId(),
+			followerId: follower.id,
+			followeeId: followee.id,
+			withReplies,
+			requestId: requestId ?? resent?.requestId ?? undefined,
+			followerHost: follower.host,
+			followerInbox: isRemoteUser(follower) ? follower.inbox : undefined,
+			followerSharedInbox: isRemoteUser(follower) ? follower.sharedInbox : undefined,
+			followeeHost: followee.host,
+			followeeInbox: isRemoteUser(followee) ? followee.inbox : undefined,
+			followeeSharedInbox: isRemoteUser(followee) ? followee.sharedInbox : undefined,
+		});
+		if (isLocalUser(follower) && isRemoteUser(followee)) {
+			const content = addActivityContext(
+				deps.config,
+				renderFollow(deps.config, follower, followee, followActivityId(deps.config, follower, followRequest)),
+			);
+			await enqueueDelivery(createDeliverJob(deps.config, follower, content as IActivity, followee.inbox, false), {
+				orderingKey: followOrderingKey(follower, followee),
+			});
+		}
 	});
 
 	if (isLocalUser(followee)) {
@@ -421,15 +425,6 @@ export async function createFollowRequestWithSideEffects(
 			}),
 		);
 		trackPromise(createNotifierNotification(deps, followee.id, follower, { type: 'receiveFollowRequest' }));
-	}
-
-	if (isLocalUser(follower) && isRemoteUser(followee)) {
-		await deliverFollowActivity(
-			deps,
-			follower,
-			followee,
-			requestId ?? `${deps.config.instance.url}/follows/${followRequest.id}`,
-		);
 	}
 }
 
@@ -503,7 +498,7 @@ async function deleteFollowingWithSideEffects(
 	return true;
 }
 
-/** フォローと解除、承認と拒否は、同じ 2 人の間で最後の操作だけを相手に届ける。 */
+/** フォローと解除、承認と拒否は、同じ 2 人の間で、行った順に相手へ届ける。 */
 function followOrderingKey(follower: Pick<MiUser, 'id'>, followee: Pick<MiUser, 'id'>): string {
 	return `follow:${follower.id}:${followee.id}`;
 }
@@ -604,7 +599,22 @@ export async function insertFollowingWithSideEffects(
 	return true;
 }
 
-export async function deliverAcceptForFollow(
+/** フォローが既にある相手からの要求を承認する。拒否や解除と競合しても、確定した順に届ける。 */
+export async function acceptExistingFollow(
+	deps: FollowingDependencies,
+	follower: MiUser,
+	followee: MiUser,
+	requestId?: string,
+): Promise<void> {
+	await deps.db.transaction(async (transaction) => {
+		const db = transaction as MiDrizzleDatabase;
+		await lockFollowingUserPairInDatabase(db, follower.id, followee.id);
+		await deliverAcceptForFollow({ ...deps, db }, follower, followee, requestId);
+	});
+}
+
+/** 2 人の行をロックした transaction の中で呼ぶ。 */
+async function deliverAcceptForFollow(
 	deps: FollowingDependencies,
 	follower: MiUser,
 	followee: MiUser,
@@ -625,7 +635,7 @@ export async function deliverAcceptForFollow(
 	const job = createDeliverJob(deps.config, followee, content as IActivity, follower.inbox, false);
 	if (job == null) throw new Error('Accepted remote Follow has no delivery destination');
 	job.data.followStateGuard = { followerId: follower.id, followeeId: followee.id, followingId: relationship.id };
-	await registerFollowAcceptanceDeliveryInDatabase(deps.db, identity, job);
+	await registerFollowAcceptanceDeliveryInDatabase(deps.db, identity, job, followOrderingKey(follower, followee));
 }
 
 // 移行前に承認済みのフォローは、移行後の鍵アカウントでも自動承認する。
@@ -931,6 +941,34 @@ export async function enqueueAcceptAllFollowRequestsInOutbox(
 	);
 }
 
+/** 2 人の行をロックした transaction の中で呼ぶ。申請がなければ何も送らず false を返す。 */
+export async function deleteFollowRequestAndEnqueueDelivery(
+	config: Config,
+	db: MiDrizzleDatabase,
+	enqueueDelivery: DeliveryEnqueuer,
+	follower: MiUser,
+	followee: MiUser,
+): Promise<boolean> {
+	const request = await fetchFollowRequestFromDatabase(db, follower.id, followee.id);
+	if (request == null) return false;
+	await deleteFollowRequestByIdFromDatabase(db, request.id);
+	await enqueueFollowCancelDelivery(
+		config,
+		enqueueDelivery,
+		follower,
+		followee,
+		followActivityId(config, follower, request),
+	);
+	return true;
+}
+
+async function cancelFollowRequest(deps: FollowingDependencies, follower: MiUser, followee: MiUser): Promise<boolean> {
+	return await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
+		await lockFollowingUserPairInDatabase(db, follower.id, followee.id);
+		return await deleteFollowRequestAndEnqueueDelivery(deps.config, db, enqueueDelivery, follower, followee);
+	});
+}
+
 export async function handleApiFollowingRequestsCancel(
 	deps: FollowingDependencies,
 	me: MiLocalUser,
@@ -939,22 +977,9 @@ export async function handleApiFollowingRequestsCancel(
 	const follower = me;
 	const followee = await fetchTargetUserOrThrow(deps, params.userId, followingRequestsCancelNoSuchUserError);
 
-	if (isRemoteUser(followee)) {
-		const content = addActivityContext(
-			deps.config,
-			renderUndo(deps.config, renderFollow(deps.config, follower, followee), follower),
-		);
-		if (isLocalUser(follower)) {
-			enqueueDeliverJob(deps.deliverQueue, deps.config, follower, content as IActivity, followee.inbox, false);
-		}
-	}
-
-	const requestExists = await followRequestExistsInDatabase(deps.db, follower.id, followee.id);
-	if (!requestExists) {
+	if (!(await cancelFollowRequest(deps, follower, followee))) {
 		throw followingRequestsCancelFollowRequestNotFoundError();
 	}
-
-	await deleteFollowRequestFromDatabase(deps.db, follower.id, followee.id);
 
 	if (isLocalUser(followee)) {
 		deps.publishMainStream?.(
@@ -977,23 +1002,7 @@ export async function handleApiFollowingRequestsReject(
 	const followee = me;
 	const follower = await fetchTargetUserOrThrow(deps, params.userId, followingRequestsRejectNoSuchUserError);
 
-	const request = await fetchFollowRequestFromDatabase(deps.db, follower.id, followee.id);
-
-	if (isRemoteUser(follower)) {
-		const content = addActivityContext(
-			deps.config,
-			renderReject(
-				deps.config,
-				renderFollow(deps.config, follower, followee, request?.requestId ?? undefined),
-				followee,
-			),
-		);
-		enqueueDeliverJob(deps.deliverQueue, deps.config, followee, content as IActivity, follower.inbox, false);
-	}
-
-	if (request != null) {
-		await deleteFollowRequestByIdFromDatabase(deps.db, request.id);
-	}
+	await cancelFollowRequest(deps, follower, followee);
 
 	if (isLocalUser(follower)) {
 		await publishUnfollowToLocalFollower(deps, follower, followee);

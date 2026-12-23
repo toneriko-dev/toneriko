@@ -91,14 +91,7 @@ import type { NotesDeleteDependencies } from '@/server/rest/note/notes-delete.js
 import { createNoteReaction, deleteNoteReaction } from '@/server/rest/note/notes-reactions.js';
 import type { NotesReactionsDependencies } from '@/server/rest/note/notes-reactions.js';
 import { isVisibleForMe, packNote } from '@/core/note/note-packing.js';
-import {
-	blockUser,
-	cancelFollowRequest,
-	remoteReject,
-	unblock,
-	unfollow,
-	undoFollow,
-} from '@/server/rest/account/account-blocking.js';
+import { blockUser, remoteReject, unblock, unfollow, undoFollow } from '@/server/rest/account/account-blocking.js';
 import type { AccountBlockingDependencies } from '@/server/rest/account/account-blocking.js';
 import { followWithSideEffects } from '../../queue/handlers/relationship.js';
 import type { QueueRelationshipDependencies } from '../../queue/handlers/relationship.js';

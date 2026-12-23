@@ -10,27 +10,24 @@ import {
 	blockingExistsInDatabase,
 	fetchBlockingByBlockerIdAndBlockeeIdFromDatabase,
 } from '@/core/user/blocking-store.js';
-import { followingExistsInDatabase } from '@/core/user/following-store.js';
+import { followingExistsInDatabase, lockFollowingUserPairInDatabase } from '@/core/user/following-store.js';
 import { deleteFollowRequestFromDatabase, followRequestExistsInDatabase } from '@/core/user/follow-request-store.js';
 import { hasAcceptedFollowInDatabase } from '@/core/user/follow-acceptance-store.js';
 import { isDuplicateKeyValueError } from '@/misc/is-duplicate-key-value-error.js';
 import { IdentifiableError } from '@/misc/identifiable-error.js';
 import { omitUndefined } from '@/misc/clone.js';
-import type { IActivity } from '@/core/activitypub/type.js';
-import { enqueueDeliverJob } from '@/core/queue/deliver-queue.js';
+import { commitWithDeliveries } from '@/core/queue/queue-outbox-store.js';
 import type { MiLocalUser, MiRemoteUser, MiUser } from '@/models/User.js';
 import type { RelationshipJobData } from '@/core/queue/types.js';
 import { blockUser, unblock, unfollow } from '@/server/rest/account/account-blocking.js';
 import type { AccountBlockingDependencies } from '@/server/rest/account/account-blocking.js';
 import {
-	addActivityContext,
+	acceptExistingFollow,
 	createFollowRequestWithSideEffects,
-	deliverAcceptForFollow,
+	enqueueFollowCancelDelivery,
 	insertFollowingWithSideEffects,
 	isLocalUser,
 	isRemoteUser,
-	renderFollow,
-	renderReject,
 } from '@/server/rest/user/following.js';
 import type { FollowingDependencies } from '@/server/rest/user/following.js';
 import { validateAlsoKnownAs } from '@/server/rest/activitypub/ap-person.js';
@@ -69,11 +66,10 @@ export async function followWithSideEffects(
 		return 'ok: follow activity already accepted';
 	if (isRemoteUser(follower) && isLocalUser(followee) && (blocked || followee.isSuspended)) {
 		// リモート側にアクターが残っていても、凍結中・ブロック中のフォロー要求は承認しない。
-		const content = addActivityContext(
-			deps.config,
-			renderReject(deps.config, renderFollow(deps.config, follower, followee, requestId), followee),
-		);
-		enqueueDeliverJob(deps.deliverQueue, deps.config, followee, content as IActivity, follower.inbox, false);
+		await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
+			await lockFollowingUserPairInDatabase(db, follower.id, followee.id);
+			await enqueueFollowCancelDelivery(deps.config, enqueueDelivery, follower, followee, requestId);
+		});
 		return followee.isSuspended ? 'rejected: suspended' : 'rejected: blocked';
 	} else if (isRemoteUser(follower) && isLocalUser(followee) && blocking) {
 		// リモート側のフォロー要求を解除の意思とみなし、このサーバーに残る相手からのブロック行を削除する。
@@ -90,7 +86,7 @@ export async function followWithSideEffects(
 	if (await followingExistsInDatabase(deps.db, follower.id, followee.id)) {
 		if (isRemoteUser(follower) && isLocalUser(followee)) {
 			// 既存の関係に対する別 ID の要求も、承認と配送登録を一度だけ確定する。
-			await deliverAcceptForFollow(deps, follower, followee, requestId);
+			await acceptExistingFollow(deps, follower, followee, requestId);
 			return 'ok: already following';
 		}
 		if (isLocalUser(follower)) {
@@ -146,7 +142,7 @@ export async function followWithSideEffects(
 		);
 	} catch (err) {
 		if (isDuplicateKeyValueError(err) && isRemoteUser(follower) && isLocalUser(followee)) {
-			await deliverAcceptForFollow(deps, follower, followee, requestId);
+			await acceptExistingFollow(deps, follower, followee, requestId);
 			if (await followRequestExistsInDatabase(deps.db, follower.id, followee.id)) {
 				await deleteFollowRequestFromDatabase(deps.db, follower.id, followee.id);
 			}

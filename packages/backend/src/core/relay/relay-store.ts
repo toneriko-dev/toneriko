@@ -18,7 +18,7 @@ type UpdateResultLike = {
 const RELAY_CACHE_TTL_MS = 1000 * 60;
 const relaysByStatusCache = new Map<string, { rows: RelayRow[]; cachedAt: number }>();
 
-function invalidateRelayCache(): void {
+export function invalidateRelayCache(): void {
 	relaysByStatusCache.clear();
 }
 
@@ -61,10 +61,12 @@ export async function fetchRelayByInboxFromDatabase(
 	return row ?? null;
 }
 
-export async function deleteRelayFromDatabase(db: MiDrizzleDatabase, id: MiRelay['id']): Promise<void> {
-	await db.delete(relay).where(eq(relay.id, id));
+/** 削除したら true。transaction の中で呼んだときは、確定後に invalidateRelayCache も呼ぶ。 */
+export async function deleteRelayFromDatabase(db: MiDrizzleDatabase, id: MiRelay['id']): Promise<boolean> {
+	const deleted = await db.delete(relay).where(eq(relay.id, id)).returning({ id: relay.id });
 
 	invalidateRelayCache();
+	return deleted.length > 0;
 }
 
 export async function listRelaysFromDatabase(db: MiDrizzleDatabase): Promise<RelayRow[]> {
