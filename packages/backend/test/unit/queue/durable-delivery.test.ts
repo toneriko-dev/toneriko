@@ -78,6 +78,7 @@ import { fetchUserProfileByUserIdOrFailFromDatabase } from '@/core/user/user-pro
 import * as systemAccountRuntime from '@/core/system-account/system-account-runtime.js';
 import { note } from '@/db/schema/note.js';
 import { userNotePining } from '@/db/schema/user-note-pining.js';
+import { poll } from '@/db/schema/poll.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import { relay } from '@/db/schema/relay.js';
 import { userKeypair } from '@/db/schema/user-keypair.js';
@@ -1379,12 +1380,38 @@ describe('durable delivery', () => {
 		describe('作者が過去の投稿の公開範囲を狭めたとき', () => {
 			const restrict = async (local: MiLocalUser, values: Partial<typeof user.$inferInsert>) =>
 				await runtime.db.update(user).set(values).where(eq(user.id, local.id));
-			const expectNoPublicAudience = () => {
+			const expectFollowersOnlyAudience = (local: MiLocalUser, mentioned: MiUser[] = []) => {
+				const audience = {
+					to: [`${config.instance.url}/users/${local.id}/followers`],
+					cc: mentioned.map(({ uri }) => uri),
+				};
 				for (const { activity } of received) {
-					for (const { to, cc } of [activity, activity.object] as { to: string[]; cc: string[] }[]) {
-						expect([...to, ...cc].filter((audience) => audience.endsWith('#Public'))).toEqual([]);
-					}
+					expect(activity).toMatchObject({ ...audience, object: audience });
 				}
+			};
+			const mentioning = (...users: MiUser[]) => ({
+				mentions: users.map(({ id }) => id),
+				mentionedRemoteUsers: JSON.stringify(users.map(({ uri, username, host }) => ({ uri, username, host }))),
+			});
+			/** 配送の予定を増やさずに、票数だけを変える。 */
+			const setVotes = async (noteId: string, votes: number[]) =>
+				await runtime.db.update(poll).set({ votes }).where(eq(poll.noteId, noteId));
+			const createQuotingPoll = async (local: MiLocalUser, quoted: MiUser, attributes = {}) => {
+				const renoteId = genId();
+				await createNoteInDatabase(runtime.db, {
+					id: renoteId,
+					userId: quoted.id,
+					userHost: quoted.host,
+					uri: `${quoted.uri}/notes/${renoteId}`,
+					text: 'target',
+					visibility: 'public',
+				});
+				return await createLocalPoll(local, {
+					renoteId,
+					renoteUserId: quoted.id,
+					renoteUserHost: quoted.host,
+					...attributes,
+				});
 			};
 			const addRelay = async () => {
 				const inbox = `http://127.0.0.1:${receiverPort}/relay-${genId()}`;
@@ -1420,8 +1447,7 @@ describe('durable delivery', () => {
 				await restrict(local, { makeNotesFollowersOnlyBefore: Math.floor(Date.now() / 1000) + 60 });
 				await startWorkers();
 				expect(await receivedResults(1)).toEqual({ [new URL(follower.inbox).pathname]: [[1, 0]] });
-				const { to, cc } = received[0]!.activity as unknown as { to: string[]; cc: string[] };
-				expect([...to, ...cc]).toEqual([`${config.instance.url}/users/${local.id}/followers`]);
+				expectFollowersOnlyAudience(local);
 				await expectNothingLeft();
 			}, 20_000);
 
@@ -1436,10 +1462,11 @@ describe('durable delivery', () => {
 				await vote(deps, local, noteId, 0);
 				await vi.waitFor(() => expect(received).toHaveLength(2), { timeout: 15_000 });
 				await restrict(local, { makeNotesFollowersOnlyBefore: Math.floor(Date.now() / 1000) + 60 });
+				await setVotes(noteId, [1, 2]);
 				respond = async () => 202;
 				received = [];
-				expect(await receivedResults(1)).toEqual({ [new URL(follower.inbox).pathname]: [[1, 0]] });
-				expectNoPublicAudience();
+				expect(await receivedResults(1)).toEqual({ [new URL(follower.inbox).pathname]: [[1, 2]] });
+				expectFollowersOnlyAudience(local);
 				await expectNothingLeft();
 			}, 20_000);
 
@@ -1456,7 +1483,7 @@ describe('durable delivery', () => {
 				await addFollower(local, removed);
 				await addFollower(local, sharing, shared);
 				await addRelay();
-				const noteId = await createLocalPoll(local, { mentions: [mentioned.id] });
+				const noteId = await createLocalPoll(local, mentioning(mentioned));
 				await vote({ ...deps, ...outage }, local, noteId, 0);
 				await runtime.db.delete(queueOutbox);
 				await handleQueueDeliverQuestionUpdate(deps, { noteId });
@@ -1465,14 +1492,63 @@ describe('durable delivery', () => {
 				await restrict(local, { makeNotesFollowersOnlyBefore: Math.floor(Date.now() / 1000) + 60 });
 				await runtime.db.delete(following).where(eq(following.followerId, removed.id));
 				await runtime.db.delete(following).where(eq(following.followerId, sharing.id));
+				await setVotes(noteId, [1, 2]);
 				await startWorkers();
 				expect(await receivedResults(2)).toEqual({
-					[new URL(follower.inbox).pathname]: [[1, 0]],
-					[new URL(mentioned.inbox).pathname]: [[1, 0]],
+					[new URL(follower.inbox).pathname]: [[1, 2]],
+					[new URL(mentioned.inbox).pathname]: [[1, 2]],
 				});
-				expectNoPublicAudience();
+				expectFollowersOnlyAudience(local, [mentioned]);
 				await expectNothingLeft();
 			}, 20_000);
+
+			test.each(
+				(['作る前', '作った後'] as const).flatMap((timing) =>
+					(['引用しただけの相手', 'フォロワー', 'メンション先', '返信先'] as const).map((relation) => ({
+						timing,
+						relation,
+					})),
+				),
+			)(
+				'宛先ごとの配送を $timing にフォロワー限定の投稿になったら、引用元の作者には、読める相手のときだけ送る ($relation)',
+				async ({ timing, relation }) => {
+					const local = await createLocalUser();
+					const [follower, quoted] = [await createRemoteUser(), await createRemoteUser()];
+					await addFollower(local, follower);
+					if (relation === 'フォロワー') await addFollower(local, quoted);
+					const mentioned = relation === 'メンション先' ? [quoted] : [];
+					const noteId = await createQuotingPoll(local, quoted, {
+						...mentioning(...mentioned),
+						...(relation === '返信先' ? { replyUserId: quoted.id, replyUserHost: quoted.host } : {}),
+					});
+					await vote({ ...deps, ...outage }, local, noteId, 0);
+					if (timing === '作った後') {
+						await runtime.db.delete(queueOutbox);
+						await handleQueueDeliverQuestionUpdate(deps, { noteId });
+						expect(await runtime.db.select().from(queueOutbox)).toHaveLength(2);
+					}
+					await restrict(local, { makeNotesFollowersOnlyBefore: Math.floor(Date.now() / 1000) + 60 });
+					await setVotes(noteId, [1, 2]);
+					await startWorkers();
+					const readers = relation === '引用しただけの相手' ? [follower] : [follower, quoted];
+					expect(await receivedResults(readers.length)).toEqual(
+						Object.fromEntries(readers.map(({ inbox }) => [new URL(inbox).pathname, [[1, 2]]])),
+					);
+					expectFollowersOnlyAudience(local, mentioned);
+					await expectNothingLeft();
+				},
+				20_000,
+			);
+
+			test.each(['public', 'home'] as const)('範囲が %s のままなら、引用しただけの相手にも送る', async (visibility) => {
+				const local = await createLocalUser();
+				const quoted = await createRemoteUser();
+				const noteId = await createQuotingPoll(local, quoted, { visibility });
+				await vote({ ...deps, ...outage }, local, noteId, 0);
+				await startWorkers();
+				expect(await receivedResults(1)).toEqual({ [new URL(quoted.inbox).pathname]: [[1, 0]] });
+				await expectNothingLeft();
+			});
 
 			test.each(['public', 'home'] as const)(
 				'送る直前にフォロワー限定の投稿 (元は %s) になっても、広い範囲の本文を送らない',
@@ -1490,6 +1566,7 @@ describe('durable delivery', () => {
 							send: async (...args: Parameters<typeof send>) => {
 								if (bodies.length === 0) {
 									await restrict(local, { makeNotesFollowersOnlyBefore: Math.floor(Date.now() / 1000) + 60 });
+									await setVotes(noteId, [1, 2]);
 								}
 								bodies.push(args[1]?.body as string);
 								return await send(...args);
@@ -1498,10 +1575,10 @@ describe('durable delivery', () => {
 					});
 					await workers.start();
 					await vote(deps, local, noteId, 0);
-					expect(await receivedResults(1)).toEqual({ [new URL(follower.inbox).pathname]: [[1, 0]] });
+					expect(await receivedResults(1)).toEqual({ [new URL(follower.inbox).pathname]: [[1, 2]] });
 					// 組み立てた本文には Public が入っていたが、送らずに作り直した。
 					expect(bodies[0]).toContain('#Public');
-					expectNoPublicAudience();
+					expectFollowersOnlyAudience(local);
 					await expectNothingLeft();
 				},
 				20_000,
