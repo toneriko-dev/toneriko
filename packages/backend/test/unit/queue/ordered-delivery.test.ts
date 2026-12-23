@@ -139,6 +139,9 @@ type Fault = (typeof FAULTS)[number];
 /** 失敗が確定した予定を、管理者が再試行する時期。 */
 const RETRIES = ['しない', 'すぐ', '次の予定が発行中', '後の予定が終わった後'] as const;
 
+/** 操作の確定から次の発行と掃除までの間に、キューに残っているジョブを worker が始めるか。 */
+const WORKER_TIMINGS = ['発行と掃除の後', '操作の確定の直後'] as const;
+
 type Scenario = {
 	key: string;
 	operations: readonly Operation[];
@@ -148,12 +151,20 @@ type Scenario = {
 	/** 次の操作までに進める段の数。0 ならすべての操作を先に登録する。 */
 	gap: number;
 	retry: (typeof RETRIES)[number];
+	worker: (typeof WORKER_TIMINGS)[number];
 	label: string;
 	rows: { id: string; activityId: string; type: ActivityType; subject: string }[];
 	faulted: boolean;
 	failedAt: number | null;
+	/** 再試行を受け付けたか。 */
 	retried: boolean | null;
+	/** 再試行した時点で、後の操作と食い違っていたか。 */
+	outdatedAtRetry: boolean;
+	/** 送信を始めた予定と、発行中に止まって、始めたかどうかが分からない予定。 */
+	attempted: Set<string>;
 	received: string[];
+	/** 同じ対象への新しい操作が確定した後に、送信を始めた古い操作。 */
+	outdated: string[];
 };
 
 const isFinalFailure = (fault: Fault) =>
@@ -167,21 +178,28 @@ function listScenarios(): Scenario[] {
 			for (const fault of FAULTS) {
 				for (const gap of operations.length === 1 ? [0] : [0, 1, 2, 3]) {
 					for (const retry of isFinalFailure(fault) ? RETRIES : (['しない'] as const)) {
-						const names = operations.map(([type, subject]) => `${type} ${subject}`).join(' → ');
-						scenarios.push({
-							key: `follow:${genId()}`,
-							operations,
-							target,
-							fault,
-							gap,
-							retry,
-							label: `${names} / ${target + 1} 番目: ${fault} / 間隔 ${gap} / 再試行 ${retry}`,
-							rows: [],
-							faulted: false,
-							failedAt: null,
-							retried: null,
-							received: [],
-						});
+						// すべての操作を先に登録するなら、その間に発行済みのジョブはない。
+						for (const worker of gap === 0 ? WORKER_TIMINGS.slice(0, 1) : WORKER_TIMINGS) {
+							const names = operations.map(([type, subject]) => `${type} ${subject}`).join(' → ');
+							scenarios.push({
+								key: `follow:${genId()}`,
+								operations,
+								target,
+								fault,
+								gap,
+								retry,
+								worker,
+								label: `${names} / ${target + 1} 番目: ${fault} / 間隔 ${gap} / 再試行 ${retry} / worker は${worker}`,
+								rows: [],
+								faulted: false,
+								failedAt: null,
+								retried: null,
+								outdatedAtRetry: false,
+								attempted: new Set(),
+								received: [],
+								outdated: [],
+							});
+						}
 					}
 				}
 			}
@@ -190,7 +208,7 @@ function listScenarios(): Scenario[] {
 	return scenarios;
 }
 
-const STEPS = 24;
+const STEPS = 30;
 
 describe('同じ相手への操作の配送は、停止・失敗・再試行がどこで起きても', () => {
 	let config: Config;
@@ -204,6 +222,15 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 	const overlapped = new Set<string | null>();
 
 	const jobIdOf = (row: { id: string }) => `outbox-${row.id}`;
+
+	/** 新しい予定が、対象の同じ予定か、逆の結果を伝える予定なら、古い予定はもう要らない。 */
+	const isOutdated = ({ rows }: Pick<Scenario, 'rows'>, index: number) =>
+		rows
+			.slice(index + 1)
+			.some(({ type, subject }) => subject === rows[index]!.subject || cancels(type) !== cancels(rows[index]!.type));
+	/** 対象が同じ新しい予定があるか。 */
+	const isSuperseded = ({ rows }: Scenario, index: number) =>
+		rows.slice(index + 1).some(({ subject }) => subject === rows[index]!.subject);
 
 	type Conversation = Pick<Scenario, 'key' | 'operations' | 'rows'>;
 
@@ -232,20 +259,21 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 		const faulty = scenario.rows.indexOf(row) === scenario.target && !scenario.faulted;
 		const fault = faulty ? scenario.fault : 'なし';
 		if (faulty) scenario.faulted = true;
-		if (fault === '送った後、結果を記録する前に停止') {
-			scenario.received.push(row.activityId);
-			return;
-		}
 		const final = isFinalFailure(fault);
 		const fails = final || fault === '1 回失敗して、キューが再試行';
+		const stopped = fault === '送った後、結果を記録する前に停止';
 		let state: JobState = 'completed';
 		try {
 			await runOutboxDelivery(
 				runtime.db,
 				{ id: jobId, attempt: 1, isFinalError: () => final },
 				async () => {
+					scenario.attempted.add(row.id);
+					if (isSuperseded(scenario, scenario.rows.indexOf(row))) scenario.outdated.push(row.activityId);
+					if (final) scenario.failedAt = step;
 					if (fails) throw new Error('refused');
 					scenario.received.push(row.activityId);
+					if (stopped) throw new Error('stopped');
 					return 'Success';
 				},
 				(error) => {
@@ -253,9 +281,8 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 				},
 			);
 		} catch {
-			state = fails && !final ? 'waiting' : 'failed';
+			state = (fails && !final) || stopped ? 'waiting' : 'failed';
 		}
-		if (final) scenario.failedAt = step;
 		if (fault.endsWith('ジョブが終わる前に停止')) state = 'waiting';
 		queue.jobs.set(jobId, state);
 	}
@@ -263,10 +290,46 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 	async function retry(scenario: Scenario): Promise<void> {
 		const { id } = scenario.rows[scenario.target]!;
 		const [row] = await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, id));
+		// 送らないまま打ち消された予定は、相手に何も伝えていないので、食い違いの相手にならない。
+		const told = scenario.rows.filter(
+			(other, index) => index <= scenario.target || scenario.attempted.has(other.id) || !isSuperseded(scenario, index),
+		);
+		scenario.outdatedAtRetry = isOutdated({ rows: told }, scenario.target);
 		// 後の予定が届いて、再試行の対象から外れていることがある。
 		scenario.retried =
 			row != null &&
 			(await retryQueueOutboxDeadLetter({ ...runtime, deliverQueue }, id, row.revision).catch(() => false));
+	}
+
+	/** キューで実行を待つジョブを、停止と失敗を挟みながら 1 回ずつ実行する。 */
+	async function work(scenario: Scenario, step: number): Promise<void> {
+		for (const [index, row] of scenario.rows.entries()) {
+			if (queue.jobs.get(jobIdOf(row)) !== 'waiting') continue;
+			const { fault, target } = scenario;
+			if (index === target && !scenario.faulted && fault.startsWith('取得した後')) {
+				scenario.faulted = true;
+				await stopWhilePublishing(row.id, false);
+				continue;
+			}
+			if (index === target && !scenario.faulted && fault.startsWith('キューに登録した後')) {
+				scenario.faulted = true;
+				await stopWhilePublishing(row.id, true);
+				continue;
+			}
+			// 失敗した予定の再試行が、次の予定の発行中の停止と重なる。
+			if (
+				scenario.retry === '次の予定が発行中' &&
+				index > target &&
+				scenario.failedAt != null &&
+				scenario.retried == null
+			) {
+				await stopWhilePublishing(row.id, false);
+				scenario.attempted.add(row.id);
+				await retry(scenario);
+				continue;
+			}
+			await runJob(scenario, row, step);
+		}
 	}
 
 	/** 各シナリオを、同じデータベースの上で同時に 1 段ずつ進める。 */
@@ -289,6 +352,7 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 				const { operations, gap } = scenario;
 				const due = gap === 0 ? operations.length : Math.min(operations.length, Math.floor(step / gap) + 1);
 				while (scenario.rows.length < due) await enqueue(scenario);
+				if (scenario.worker === '操作の確定の直後') await work(scenario, step);
 				if (scenario.failedAt == null || scenario.retried != null) return;
 				const waited = step - scenario.failedAt;
 				if (scenario.retry === 'すぐ' || (scenario.retry === '後の予定が終わった後' && waited > 12))
@@ -309,32 +373,7 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 			for (const { key } of inFlight) overlapped.add(key);
 
 			await each(async (scenario) => {
-				for (const [index, row] of scenario.rows.entries()) {
-					if (queue.jobs.get(jobIdOf(row)) !== 'waiting') continue;
-					const { fault, target } = scenario;
-					if (index === target && !scenario.faulted && fault.startsWith('取得した後')) {
-						scenario.faulted = true;
-						await stopWhilePublishing(row.id, false);
-						continue;
-					}
-					if (index === target && !scenario.faulted && fault.startsWith('キューに登録した後')) {
-						scenario.faulted = true;
-						await stopWhilePublishing(row.id, true);
-						continue;
-					}
-					// 失敗した予定の再試行が、次の予定の発行中の停止と重なる。
-					if (
-						scenario.retry === '次の予定が発行中' &&
-						index > target &&
-						scenario.failedAt != null &&
-						scenario.retried == null
-					) {
-						await stopWhilePublishing(row.id, false);
-						await retry(scenario);
-						continue;
-					}
-					await runJob(scenario, row, step);
-				}
+				if (scenario.worker === '発行と掃除の後') await work(scenario, step);
 			});
 		}
 		rows = await runtime.db.select().from(queueOutbox);
@@ -350,11 +389,6 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 	/** 条件に反したシナリオの説明を返す。 */
 	const violations = (broken: (scenario: Scenario) => boolean) => scenarios.filter(broken).map(({ label }) => label);
 	const rowOf = (id: string) => rows.find((row) => row.id === id);
-	/** 新しい予定が、対象の同じ予定か、逆の結果を伝える予定なら、古い予定はもう要らない。 */
-	const isOutdated = ({ rows }: Scenario, index: number) =>
-		rows
-			.slice(index + 1)
-			.some(({ type, subject }) => subject === rows[index]!.subject || cancels(type) !== cancels(rows[index]!.type));
 
 	test('起こりうる組み合わせを、すべて通る', () => {
 		expect(scenarios.length).toBeGreaterThan(1000);
@@ -401,9 +435,13 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 		expect(
 			violations((scenario) => {
 				if (scenario.failedAt == null || scenario.retried == null) return false;
-				return scenario.retried
-					? !scenario.received.includes(scenario.rows[scenario.target]!.activityId)
-					: !isOutdated(scenario, scenario.target);
+				if (scenario.retried === scenario.outdatedAtRetry) return true;
+				// 受け付けた再試行は、送る前に打ち消されないかぎり届く。
+				return (
+					scenario.retried &&
+					!isSuperseded(scenario, scenario.target) &&
+					!scenario.received.includes(scenario.rows[scenario.target]!.activityId)
+				);
 			}),
 		).toEqual([]);
 	});
@@ -416,6 +454,10 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 				return superseded && rows[0]!.activityId !== rows[1]!.activityId && received.includes(rows[0]!.activityId);
 			}),
 		).toEqual([]);
+	});
+
+	test('同じ対象への新しい操作が確定した後は、発行済みの古い操作も送り始めない', () => {
+		expect(violations(({ outdated }) => outdated.length > 0)).toEqual([]);
 	});
 
 	test('結果を記録する前に停止したときのほかは、同じ予定を 2 回送らない', () => {
