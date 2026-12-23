@@ -654,24 +654,24 @@ async function createChatMessageToUser(
 	return packedMessage;
 }
 
+/** 作成者は参加者の行を持たず、ミュートもできないので、常に含める。 */
+function listUnmutedRoomMemberIds(room: MiChatRoom, memberships: ChatRoomMembershipRow[]): MiUser['id'][] {
+	return [...memberships.filter((membership) => !membership.isMuted).map(({ userId }) => userId), room.ownerId];
+}
+
 async function createChatMessageToRoom(
 	deps: ChatDependencies,
 	fromUser: { id: MiUser['id']; host: MiUser['host'] },
 	toRoom: MiChatRoom,
 	params: { text?: string | null; file?: MiDriveFile | null; uri?: string | null },
 ): Promise<Packed<'ChatMessageLiteForRoom'>> {
-	const memberships = (await listChatRoomMembershipsByRoomIdFromDatabase(deps.db, toRoom.id))
-		.map((m) => ({
-			userId: m.userId,
-			isMuted: m.isMuted,
-		}))
-		.concat({ userId: toRoom.ownerId, isMuted: false });
+	const memberships = await listChatRoomMembershipsByRoomIdFromDatabase(deps.db, toRoom.id);
 
-	if (!memberships.some((member) => member.userId === fromUser.id)) {
+	if (fromUser.id !== toRoom.ownerId && !memberships.some((member) => member.userId === fromUser.id)) {
 		throw noSuchRoomError('8098520d-2da5-4e8f-8ee1-df78b55a4ec6');
 	}
 
-	const membershipsOtherThanMe = memberships.filter((member) => member.userId !== fromUser.id);
+	const notifieeIds = listUnmutedRoomMemberIds(toRoom, memberships).filter((userId) => userId !== fromUser.id);
 
 	const message = {
 		id: genId(),
@@ -689,12 +689,10 @@ async function createChatMessageToRoom(
 	deps.publishChatRoomStream?.(toRoom.id, 'message', packedMessage);
 
 	const writePipeline = deps.redis.pipeline();
-	for (const membership of membershipsOtherThanMe) {
-		if (membership.isMuted) {
-			continue;
-		}
-		writePipeline.set(`newRoomChatMessageExists:${membership.userId}:${toRoom.id}`, message.id);
-		writePipeline.sadd(`newChatMessagesExists:${membership.userId}`, `room:${toRoom.id}`);
+	for (const userId of notifieeIds) {
+		// 印には最初の未読のメッセージの ID を残す。既読にした後に届いた分の印と区別できる。
+		writePipeline.setnx(`newRoomChatMessageExists:${userId}:${toRoom.id}`, message.id);
+		writePipeline.sadd(`newChatMessagesExists:${userId}`, `room:${toRoom.id}`);
 	}
 	await writePipeline.exec();
 
@@ -703,28 +701,37 @@ async function createChatMessageToRoom(
 		unrefDelay(3000)
 			.then(async () => {
 				const readPipeline = deps.redis.pipeline();
-				for (const membership of membershipsOtherThanMe) {
-					readPipeline.get(`newRoomChatMessageExists:${membership.userId}:${toRoom.id}`);
+				for (const userId of notifieeIds) {
+					readPipeline.get(`newRoomChatMessageExists:${userId}:${toRoom.id}`);
 				}
 				const markers = await readPipeline.exec();
 				if (markers == null) {
 					throw new Error('redis error');
 				}
 
-				if (markers.every((marker) => marker[1] == null)) {
+				// 印がこのメッセージより新しければ、このメッセージは既読にされ、その後に別のメッセージが届いている。
+				const unreadUserIds = notifieeIds.filter((_, i) => {
+					const marker = markers[i]![1] as string | null;
+					return marker != null && marker <= message.id;
+				});
+				if (unreadUserIds.length === 0) {
+					return;
+				}
+
+				// 待つ間のミュートと退出に従うため、参加者を読み直す。
+				const currentUserIds = new Set(
+					listUnmutedRoomMemberIds(toRoom, await listChatRoomMembershipsByRoomIdFromDatabase(deps.db, toRoom.id)),
+				);
+				const targetUserIds = unreadUserIds.filter((userId) => currentUserIds.has(userId));
+				if (targetUserIds.length === 0) {
 					return;
 				}
 
 				const packedMessageForTo = await packChatMessageDetailed(deps, inserted);
 
-				for (let i = 0; i < membershipsOtherThanMe.length; i++) {
-					const marker = markers[i]![1];
-					if (marker == null) {
-						continue;
-					}
-
-					deps.publishMainStream?.(membershipsOtherThanMe[i]!.userId, 'newChatMessage', packedMessageForTo);
-					void pushChatNotification(deps, membershipsOtherThanMe[i]!.userId, packedMessageForTo);
+				for (const userId of targetUserIds) {
+					deps.publishMainStream?.(userId, 'newChatMessage', packedMessageForTo);
+					void pushChatNotification(deps, userId, packedMessageForTo);
 				}
 			})
 			.catch(() => {}),
@@ -758,7 +765,23 @@ export async function readRoomChatMessage(
 }
 
 async function readAllChatMessages(deps: ChatDependencies, readerId: MiUser['id']): Promise<void> {
-	await deps.redis.pipeline().del(`newChatMessagesExists:${readerId}`).exec();
+	const unreadChats = await deps.redis.smembers(`newChatMessagesExists:${readerId}`);
+	if (unreadChats.length === 0) {
+		return;
+	}
+
+	const markers = unreadChats.map((chat) => {
+		const [kind, id] = chat.split(':');
+		return kind === 'room'
+			? `newRoomChatMessageExists:${readerId}:${id}`
+			: `newUserChatMessageExists:${readerId}:${id}`;
+	});
+	// 読み出した後に届いた相手の未読を消さないよう、集合は丸ごと消さない。印と集合の片方だけが残らないよう、まとめて消す。
+	await deps.redis
+		.multi()
+		.del(...markers)
+		.srem(`newChatMessagesExists:${readerId}`, ...unreadChats)
+		.exec();
 }
 
 export async function hasPermissionToViewRoomTimeline(
