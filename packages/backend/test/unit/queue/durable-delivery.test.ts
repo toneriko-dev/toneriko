@@ -572,6 +572,92 @@ describe('durable delivery', () => {
 			}
 		}, 40_000);
 
+		test('送る直前で止まった worker がロックを失うと、新しい内容が届いた後に、古い内容を送らない', async () => {
+			const local = await createLocalUser();
+			const remote = await createRemoteUser();
+			await addFollower(local, remote);
+			const release = Promise.withResolvers<void>();
+			const paused = vi.fn();
+			const { send } = runtime.httpRequestService;
+			workers = createQueueWorkers({
+				...deps,
+				httpRequestService: {
+					...runtime.httpRequestService,
+					send: async (...args: Parameters<typeof send>) => {
+						if ((args[1]?.body as string).includes('Osaka')) {
+							paused();
+							await release.promise;
+						}
+						return await send(...args);
+					},
+				},
+			});
+			await workers.start();
+			await updateProfile(deps, local, { location: 'Osaka' });
+			await vi.waitFor(() => expect(paused).toHaveBeenCalled(), { timeout: 15_000 });
+			// ロックの期限が切れた状態。
+			const [stopped] = await runtime.deliverQueue.getJobs(['active']);
+			const client = (await runtime.deliverQueue.getBackend().client) as unknown as Redis;
+			expect(await client.del(`${runtime.deliverQueue.toKey(stopped!.id!)}:lock`)).toBe(1);
+			await updateProfile(deps, local, { location: 'Kyoto' });
+			expect(await receivedLocations(1)).toEqual({ [new URL(remote.inbox).pathname]: ['Kyoto'] });
+			release.resolve();
+			await delay(1500);
+			expect(await receivedLocations(1)).toEqual({ [new URL(remote.inbox).pathname]: ['Kyoto'] });
+		}, 40_000);
+
+		test.each([
+			{ from: '共有 inbox', to: '個別の inbox', switchTo: null },
+			{ from: '個別の inbox', to: '共有 inbox', switchTo: 'shared' },
+		])(
+			'再試行を待つ間に宛先が変わっても ( $from から $to )、古い内容は後から届かない',
+			async ({ switchTo }) => {
+				config.queues.backoff.initialDelayMs = 4000;
+				try {
+					const local = await createLocalUser();
+					const remote = await createRemoteUser();
+					const shared = `http://127.0.0.1:${receiverPort}/shared-${genId()}`;
+					await addFollower(local, remote, switchTo == null ? shared : null);
+					respond = async () => 503;
+					await startWorkers();
+					await updateProfile(deps, local, { location: 'Osaka' });
+					await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
+					respond = async () => 202;
+					received = [];
+					await runtime.db
+						.update(following)
+						.set({ followerSharedInbox: switchTo == null ? null : shared })
+						.where(eq(following.followeeId, local.id));
+					await updateProfile(deps, local, { location: 'Kyoto' });
+					await receivedLocations(1);
+					await delay(5000);
+					expect(await receivedLocations(1)).toEqual({
+						[new URL(switchTo == null ? remote.inbox : shared).pathname]: ['Kyoto'],
+					});
+				} finally {
+					config.queues.backoff.initialDelayMs = 1000;
+				}
+			},
+			40_000,
+		);
+
+		test('新しい予定に置き換えた仕事は、キューにも残さない', async () => {
+			const local = await createLocalUser();
+			await updateProfile(deps, local, { location: 'Osaka' });
+			const [old] = await vi.waitFor(async () => {
+				const rows = await runtime.db.select().from(queueOutbox);
+				expect(rows).toMatchObject([{ state: 'published' }]);
+				return rows;
+			});
+			expect(await runtime.dbQueue.getJob(`outbox-${old!.id}`)).toBeDefined();
+			await updateProfile(deps, local, { location: 'Kyoto' });
+			await dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+			expect(await runtime.dbQueue.getJob(`outbox-${old!.id}`)).toBeUndefined();
+			const rows = await runtime.db.select().from(queueOutbox);
+			expect(rows).toHaveLength(1);
+			await runtime.dbQueue.getJob(`outbox-${rows[0]!.id}`).then(async (job) => await job?.remove());
+		});
+
 		test('同時に変えても、最後に届くのは最後に保存した内容になる', async () => {
 			const local = await createLocalUser();
 			const remote = await createRemoteUser();

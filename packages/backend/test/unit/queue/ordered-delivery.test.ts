@@ -266,8 +266,16 @@ describe('同じ相手への操作の配送は、停止・失敗・再試行が�
 		try {
 			await runOutboxDelivery(
 				runtime.db,
-				{ id: jobId, attempt: 1, isFinalError: () => final },
-				async () => {
+				{
+					id: jobId,
+					attempt: 1,
+					isFinalError: () => final,
+					signal: new AbortController().signal,
+					extendLock: async () => true,
+				},
+				async (right) => {
+					const reason = await right!.confirm();
+					if (reason != null) return reason;
 					scenario.attempted.add(row.id);
 					if (isSuperseded(scenario, scenario.rows.indexOf(row))) scenario.outdated.push(row.activityId);
 					if (final) scenario.failedAt = step;

@@ -5,9 +5,11 @@
 
 import { generateKeyPairSync } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { and, eq, sql } from 'drizzle-orm';
 import { loadConfig } from '@/config.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
+import { enqueueAccountUpdateDeliveryInOutbox } from '@/core/account/account-update-delivery.js';
 import { createAvatarDecorationInDatabase } from '@/core/avatar-decoration/avatar-decoration-store.js';
 import { createDriveFileInDatabase } from '@/core/drive/drive-file-store.js';
 import { createPageInDatabase } from '@/core/page/page-store.js';
@@ -22,11 +24,17 @@ import {
 	fetchUserProfileByUserIdOrFailFromDatabase,
 	updateUserProfileInDatabase,
 } from '@/core/user/user-profile-store.js';
+import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import { emoji } from '@/db/schema/emoji.js';
 import { userKeypair } from '@/db/schema/user-keypair.js';
 import { genId } from '@/misc/id/gen-id.js';
 import type { MiLocalUser } from '@/models/User.js';
-import { handleApiIUpdate, iUpdateParamDef, renderPerson } from '@/server/rest/account/account-update.js';
+import {
+	handleApiIUpdate,
+	handleQueueDeliverAccountUpdate,
+	iUpdateParamDef,
+	renderPerson,
+} from '@/server/rest/account/account-update.js';
 import { endpointMetas } from '@/server/rest/contracts/i.js';
 import type { ContractErrors } from '@/server/rest/endpoint-contract.js';
 import { ApiError } from '@/server/rest/error.js';
@@ -323,6 +331,91 @@ describe('i/update の配送', () => {
 		const scheduled = await countScheduledAccountUpdates(runtime.db, user.id);
 		const deliveries = await expectDeliveries(scheduled);
 		expect(deliveries.map(({ content }) => JSON.parse(content).object['vcard:Address'])).toEqual([saved, saved]);
+	});
+
+	test('続けて予定を保存しても、発行を待つ予定は最新の 1 つだけになる', async () => {
+		const { user, deps, expectDeliveries } = await setup();
+		const outboxIds: string[] = [];
+		for (let i = 0; i < 5; i++) {
+			outboxIds.push(
+				await deps.db.transaction(
+					async (transaction) =>
+						await enqueueAccountUpdateDeliveryInOutbox(transaction as typeof deps.db, deps.config, user.id),
+				),
+			);
+		}
+		const rows = await runtime.db
+			.select({ id: queueOutbox.id })
+			.from(queueOutbox)
+			.where(eq(queueOutbox.orderingKey, `accountUpdate:${user.id}`));
+		expect(rows).toEqual([{ id: outboxIds.at(-1) }]);
+		expect(await expectDeliveries(1)).toHaveLength(2);
+	});
+
+	test('名前と説明を一緒に変えている間に送る Actor は、いつも同じ保存の組になる', async () => {
+		const { user, deps, update } = await setup();
+		await update({ name: 'v0', description: 'v0' });
+		const saved = new AbortController();
+		const saves = (async () => {
+			for (let i = 1; i <= 60; i++) await update({ name: `v${i}`, description: `v${i}` });
+		})().finally(() => saved.abort());
+		const pairs: [string, string][] = [];
+		const read = async () => {
+			while (!saved.signal.aborted) {
+				await deps.db
+					.transaction(async (transaction) => {
+						const db = transaction as typeof deps.db;
+						await handleQueueDeliverAccountUpdate({ ...deps, db }, { user: { id: user.id } });
+						const { content } = (await listAccountUpdateDeliveries(db, user.id)).at(-1)!;
+						const { object } = JSON.parse(content) as { object: { name: string; _misskey_summary: string } };
+						pairs.push([object.name, object._misskey_summary]);
+						throw new Error('rollback');
+					})
+					.catch((error: Error) => {
+						if (error.message !== 'rollback') throw error;
+					});
+			}
+		};
+		await Promise.all([saves, read(), read()]);
+		await clearAccountUpdates(runtime.db, user.id);
+		expect(pairs.length).toBeGreaterThan(10);
+		expect(pairs.filter(([name, summary]) => name !== summary)).toEqual([]);
+	});
+
+	test.each([
+		{ title: '読み込んだ後に掛かった鍵を外す保存は、一括承認を予定する', known: false, saved: true, scheduled: 1 },
+		{ title: '読み込んだ後に外れた鍵を外す保存は、一括承認を予定しない', known: true, saved: false, scheduled: 0 },
+	])('$title', async ({ known, saved, scheduled }) => {
+		const { user, queue, update } = await setup();
+		await updateUserInDatabase(runtime.db, user.id, { isLocked: known });
+		const locked = Promise.withResolvers<number>();
+		const release = Promise.withResolvers<void>();
+		const saving = runtime.db.transaction(async (transaction) => {
+			await updateUserInDatabase(transaction as typeof runtime.db, user.id, { isLocked: saved });
+			const { rows } = await transaction.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+			locked.resolve(rows[0]!.pid);
+			await release.promise;
+		});
+		const pid = await locked.promise;
+		// 一括承認の予定を、キューに渡さずに残す。
+		queue.rejects = true;
+		const unlocking = update({ isLocked: false });
+		// 利用者を読み込み、利用者の行のロックを待つまで進める。
+		await vi.waitFor(async () => {
+			const { rows } = await runtime.db.execute<{ waiting: number }>(
+				sql`SELECT count(*)::integer AS waiting FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))`,
+			);
+			expect(rows[0]!.waiting).toBeGreaterThan(0);
+		});
+		release.resolve();
+		await saving;
+		await unlocking;
+		const jobs = and(
+			eq(queueOutbox.name, 'acceptAllFollowRequests'),
+			sql`${queueOutbox.data} -> 'user' ->> 'id' = ${user.id}`,
+		);
+		expect(await runtime.db.delete(queueOutbox).where(jobs).returning()).toHaveLength(scheduled);
+		await clearAccountUpdates(runtime.db, user.id);
 	});
 
 	test('キューが受け取りを拒否しても、設定と配送の予定を保存して応答する', async () => {

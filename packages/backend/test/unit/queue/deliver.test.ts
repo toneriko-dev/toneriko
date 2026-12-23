@@ -16,6 +16,7 @@ import {
 import { fetchOrCreateSystemAccountInDatabase } from '@/core/system-account/system-account-logic.js';
 import { genId } from '@/misc/id/gen-id.js';
 import { StatusError } from '@/misc/status-error.js';
+import { DeliveryRightLostError } from '@/core/queue/delivery-right.js';
 import { handleQueueDeliver } from '@/queue/handlers/deliver.js';
 import type { QueueDeliverDependencies } from '@/queue/handlers/deliver.js';
 import type { MiLocalUser } from '@/models/User.js';
@@ -173,6 +174,30 @@ describe('hono-queue-deliver', () => {
 		expect(await deliverTo([`${host}:8443`], `https://${host}:9443/inbox`)).toBe('skip (blocked)');
 		expect(await deliverTo([`${host}:8443`], `https://${host}/inbox`)).toBe('skip (blocked)');
 		expect(send).not.toHaveBeenCalled();
+	});
+
+	test('ジョブのロックを失って中断した通信は、相手の失敗として扱わない', async () => {
+		const host = `honoqueuedeliver-lost-${genId()}.example.com`;
+		const controller = new AbortController();
+		const send = vi.fn(async (_url: string, args?: { signal?: AbortSignal }) => {
+			controller.abort();
+			args!.signal!.throwIfAborted();
+			throw new Error('unreachable');
+		});
+		await expect(
+			handleQueueDeliver(
+				{ ...federatedDeps, httpRequestService: { ...federatedDeps.httpRequestService, send } },
+				{
+					user: { id: actor.id },
+					content: '{}',
+					digest: 'SHA-256=dummy',
+					to: `https://${host}/inbox`,
+					isSharedInbox: false,
+				},
+				{ signal: controller.signal, confirm: async () => null },
+			),
+		).rejects.toBeInstanceOf(DeliveryRightLostError);
+		expect(await fetchInstanceByHostFromDatabase(runtime.db, host)).toBeNull();
 	});
 
 	test('4xx(リトライ不可)エラーの場合はUnrecoverableErrorを投げる', async () => {

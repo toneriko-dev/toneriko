@@ -12,6 +12,8 @@ import type * as Redis from 'ioredis';
 import { addDbJobs, addDeliverJobs } from '@/core/queue/queues.js';
 import { enqueueDeliveryQueueCleanupInDatabase } from '@/core/queue/delivery-queue-cleanup-store.js';
 import type { DbJobBulkInput, DbQueue, DeliverJobInput, DeliverQueue } from '@/core/queue/queues.js';
+import { DeliveryRightLostError } from '@/core/queue/delivery-right.js';
+import type { DeliveryRight } from '@/core/queue/delivery-right.js';
 import { queueOutbox, queueOutboxOrderingSequence } from '@/db/schema/queue-outbox.js';
 import type {
 	QueueOutboxDeadLetterReason,
@@ -514,11 +516,30 @@ export async function enqueueDbJobInOutbox<K extends OutboxDbJobName>(
 	name: K,
 	data: OutboxDbDataMap[K],
 	opts: Bull.BulkJobOptions,
-	/** 同じ key の仕事を 1 つずつ順に実行する。subject も同じなら、まだ実行していない古い仕事は新しい仕事に置き換わる。 */
+	/** 同じ key の仕事を 1 つずつ順に実行する。subject も同じなら、まだ実行していない古い仕事は新しい仕事に置き換える。 */
 	ordering?: { key: string; subject: string },
 ): Promise<string> {
 	const id = genId();
-	if (ordering != null) await lockOrderingKey(db, ordering.key);
+	if (ordering != null) {
+		await lockOrderingKey(db, ordering.key);
+		// 発行の前なら、行を消すだけで置き換えられる。発行済みの古い仕事は removeSupersededDeliveries が取り除く。
+		await db.delete(queueOutbox).where(
+			inArray(
+				queueOutbox.id,
+				db
+					.select({ id: queueOutbox.id })
+					.from(queueOutbox)
+					.where(
+						and(
+							eq(queueOutbox.orderingKey, ordering.key),
+							eq(queueOutbox.orderingSubject, ordering.subject),
+							eq(queueOutbox.state, 'ready'),
+						),
+					)
+					.for('update', { skipLocked: true }),
+			),
+		);
+	}
 	await db.insert(queueOutbox).values({
 		id,
 		queue: QUEUE.DB,
@@ -849,10 +870,14 @@ export async function enqueueDeliverJobInOutbox(
  * 1. 番号は、キーをロックして末尾に付ける。古い番号の行は減るだけなので、先頭かどうかの判定は後から覆らない。
  * 2. 発行するのは、失敗が確定した行を除いて先頭の行だけ。
  * 3. 対象が同じ新しい行があれば、古い行は発行も再試行もせずに消す。発行済みのジョブも、送信を始める前に確かめる。
- * 4. 失敗が確定した行の再試行は、末尾に並び直す。新しい行と食い違うなら再試行しない。
+ * 4. 失敗が確定した行の再試行は、新しい行と食い違うならしない。後ろに終わっていない行があれば、末尾に並び直す。
+ * 5. リクエストを送る直前に、ジョブのロックを延長してから、行が残っていて新しい行がないことを確かめる。
+ *    3 の削除はロックがある間は待つので、確かめた後に登録された行が、送信中の行を追い越すことはない。
  *
- * キーの「#」より後ろは、同じ内容をまとめて登録するときの宛先を表す。宛先の数だけロックを取ると PostgreSQL の
- * ロック表を使い切るので、「#」より前が同じキーは 1 つのロックを共有する。
+ * 1 回の変更を多くの宛先へ送るときは、相手のサーバーごとに順番を守る。キーの「#」より後ろがサーバーを表す。
+ * 相手は、共有 inbox と個別の inbox のどちらに届いても同じデータを変えるので、inbox ごとに分けると、宛先が
+ * 切り替わったときに順番を守れない。同じ変更の行は番号も同じにして、互いに待たせず、置き換えもしない。
+ * サーバーの数だけロックを取ると PostgreSQL のロック表を使い切るので、「#」より前が同じキーは 1 つのロックを共有する。
  */
 const nextOrderingSequence = sql`nextval(${queueOutboxOrderingSequence.seqName}::regclass)`;
 
@@ -882,7 +907,7 @@ function orderingSubjectOf(content: string): string | null {
 	return typeof target['id'] === 'string' ? target['id'] : null;
 }
 
-/** 同じ内容の配送を、宛先ごとに順番を守る行として登録する。同じ orderingGroup の配送だけが、互いに順番を持つ。 */
+/** 1 回の変更を伝える配送を、相手のサーバーごとに順番を守る行として登録する。同じ orderingGroup の配送だけが、互いに順番を持つ。 */
 export async function enqueueOrderedDeliverJobsInOutbox(
 	db: MiDrizzleDatabase,
 	jobs: DeliverJobInput[],
@@ -891,6 +916,8 @@ export async function enqueueOrderedDeliverJobsInOutbox(
 	if (jobs.length === 0) return;
 	await lockOrderingKey(db, orderingGroup);
 	const orderingSubject = orderingSubjectOf(jobs[0]!.data.content);
+	const { rows } = await db.execute<{ sequence: string }>(sql`SELECT ${nextOrderingSequence}::text AS sequence`);
+	const orderingSequence = sql`${rows[0]!.sequence}::bigint`;
 	for (let index = 0; index < jobs.length; index += 250) {
 		await db.insert(queueOutbox).values(
 			jobs.slice(index, index + 250).map((job) => {
@@ -900,8 +927,8 @@ export async function enqueueOrderedDeliverJobsInOutbox(
 					queue: QUEUE.DELIVER,
 					name: 'deliver',
 					kind: 'job' as const,
-					orderingKey: `${orderingGroup}#${createHash('sha256').update(job.data.to).digest('hex').slice(0, 32)}`,
-					orderingSequence: nextOrderingSequence,
+					orderingKey: `${orderingGroup}#${createHash('sha256').update(new URL(job.data.to).host).digest('hex').slice(0, 32)}`,
+					orderingSequence,
 					orderingSubject,
 					data: { name: job.name, data: job.data },
 					opts: job.opts ?? {},
@@ -1308,9 +1335,12 @@ async function publishClaimedDeliverRows(
 /**
  * 同じ対象への新しい操作 (フォローの解除など) に置き換わった配送を取り除き、再試行を待たずに新しい操作を送る。
  * 送信中のジョブはキューのロックで削除できないので、その試行が終わるまで残り、新しい操作の発行も待つ。
- * DB キューの仕事は、行がなければ何もせずに終わり、実行中は行をロックしているので、行だけを消す。
  */
-async function removeSupersededDeliveries(db: MiDrizzleDatabase, deliverQueue: DeliverQueue): Promise<void> {
+async function removeSupersededDeliveries(
+	db: MiDrizzleDatabase,
+	dbQueue: DbQueue,
+	deliverQueue: DeliverQueue,
+): Promise<void> {
 	// 新しい操作は発行されるまで ready に留まるので、件数の少ない ready の行から探す。
 	const older = aliasedTable(queueOutbox, 'older');
 	const candidates = await db
@@ -1345,8 +1375,9 @@ async function removeSupersededDeliveries(db: MiDrizzleDatabase, deliverQueue: D
 			.for('update', { skipLocked: true });
 		// 削除できない間は行を残し、次のポーリングでやり直す。存在しないジョブの削除は成功として返る。
 		const removals = await Promise.allSettled(
-			rows.map(async (row) =>
-				row.queue === QUEUE.DB ? 1 : await deliverQueue.remove(outboxJobId(row), { removeChildren: false }),
+			rows.map(
+				async (row) =>
+					await (row.queue === QUEUE.DB ? dbQueue : deliverQueue).remove(outboxJobId(row), { removeChildren: false }),
 			),
 		);
 		const removedIds = rows.flatMap((row, index) => {
@@ -1489,6 +1520,34 @@ async function discardSupersededDelivery(db: MiDrizzleDatabase, id: string): Pro
 	});
 }
 
+/** 配送のジョブのロックが切れるまでの時間。処理している間は、BullMQ が半分の間隔で延長する。 */
+export const DELIVERY_LOCK_MS = 30_000;
+
+function deliveryRight(
+	db: MiDrizzleDatabase,
+	outboxId: string,
+	job: { signal: AbortSignal; extendLock: () => Promise<boolean> },
+): DeliveryRight {
+	return {
+		signal: job.signal,
+		confirm: async () => {
+			const extendedAt = Date.now();
+			let owned: boolean;
+			try {
+				owned = await job.extendLock();
+			} catch (error) {
+				throw new DeliveryRightLostError({ cause: error });
+			}
+			if (!owned) throw new DeliveryRightLostError();
+			if (await discardSupersededDelivery(db, outboxId)) return 'skip (superseded)';
+			if ((await fetchQueueOutboxByIdFromDatabase(db, outboxId)) == null) return 'skip (already settled)';
+			// 確かめている間に止まっていたら、ロックが残っているとは限らない。
+			if (Date.now() - extendedAt >= DELIVERY_LOCK_MS / 2) throw new DeliveryRightLostError();
+			return null;
+		},
+	};
+}
+
 /**
  * outbox から発行した配送を実行し、終了をジョブの終了より先に SQL へ記録する。
  * 通常の配送の件数制限はキュー全体の終了記録を消すので、キューに残る記録だけでは終わった配送を見分けられない。
@@ -1496,8 +1555,16 @@ async function discardSupersededDelivery(db: MiDrizzleDatabase, id: string): Pro
  */
 export async function runOutboxDelivery(
 	db: MiDrizzleDatabase,
-	job: { id: string; attempt: number; isFinalError: (error: unknown) => boolean },
-	deliver: () => Promise<string>,
+	job: {
+		id: string;
+		attempt: number;
+		isFinalError: (error: unknown) => boolean;
+		/** ジョブのロックを失うと中断される。 */
+		signal: AbortSignal;
+		/** ジョブのロックを DELIVERY_LOCK_MS だけ延ばす。失っていれば false を返す。 */
+		extendLock: () => Promise<boolean>;
+	},
+	deliver: (right?: DeliveryRight) => Promise<string>,
 	onRecordError: (error: unknown) => void,
 ): Promise<string> {
 	if (!job.id.startsWith('outbox-')) return await deliver();
@@ -1516,9 +1583,9 @@ export async function runOutboxDelivery(
 	if (row.orderingKey != null && (await discardSupersededDelivery(db, row.id))) return 'skip (superseded)';
 	let result: string;
 	try {
-		result = await deliver();
+		result = await deliver(row.orderingKey == null ? undefined : deliveryRight(db, row.id, job));
 	} catch (error) {
-		if (job.isFinalError(error)) {
+		if (!(error instanceof DeliveryRightLostError) && job.isFinalError(error)) {
 			await record(
 				async () =>
 					await db
@@ -1705,7 +1772,7 @@ export async function dispatchQueueOutbox(
 		rows: rows.filter((row) => row.queue === QUEUE.DB),
 		leaseToken,
 	});
-	await removeSupersededDeliveries(db, deliverQueue);
+	await removeSupersededDeliveries(db, dbQueue, deliverQueue);
 	return await dispatchReadyOutbox(db, dbQueue, deliverQueue);
 }
 
@@ -1756,6 +1823,7 @@ export async function retryDeadLetterOutboxInDatabase(
 			.where(and(eq(queueOutbox.id, id), eq(queueOutbox.state, 'deadLetter'), eq(queueOutbox.revision, revision)))
 			.for('update');
 		if (row == null) return false;
+		let moveToTail = false;
 		if (row.orderingKey != null && row.orderingSequence != null) {
 			await lockOrderingKey(tx, row.orderingKey);
 			const newer = await tx
@@ -1765,6 +1833,7 @@ export async function retryDeadLetterOutboxInDatabase(
 					and(eq(queueOutbox.orderingKey, row.orderingKey), gt(queueOutbox.orderingSequence, row.orderingSequence)),
 				);
 			if (newer.some((other) => isOutdatedBy(row, other))) return false;
+			moveToTail = newer.some((other) => other.state !== 'deadLetter');
 		}
 		await tx
 			.update(queueOutbox)
@@ -1778,7 +1847,7 @@ export async function retryDeadLetterOutboxInDatabase(
 				leaseExpiresAt: null,
 				updatedAt: new Date(),
 				revision: sql`${queueOutbox.revision} + 1`,
-				...(row.orderingKey == null ? {} : { orderingSequence: nextOrderingSequence }),
+				...(moveToTail ? { orderingSequence: nextOrderingSequence } : {}),
 			})
 			.where(eq(queueOutbox.id, id));
 		return true;
