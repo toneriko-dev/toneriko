@@ -20,27 +20,15 @@ export type ClientCommonDataDependencies = {
 	db: MiDrizzleDatabase;
 };
 
-type ClientAssetState = {
-	frontendAssetsFetched: boolean;
-	frontendViteFiles: ViteFiles | null;
-	frontendBootloaderJs: string | null;
-	frontendBootloaderCss: string | null;
-	frontendEmbedViteFiles: ViteFiles | null;
-	frontendEmbedBootloaderJs: string | null;
-	frontendEmbedBootloaderCss: string | null;
-};
-
-function initialAssetState(): ClientAssetState {
-	return {
-		frontendAssetsFetched: false,
-		frontendViteFiles: null,
-		frontendBootloaderJs: null,
-		frontendBootloaderCss: null,
-		frontendEmbedViteFiles: null,
-		frontendEmbedBootloaderJs: null,
-		frontendEmbedBootloaderCss: null,
-	};
-}
+type ClientAssets = Pick<
+	CommonData,
+	| 'frontendViteFiles'
+	| 'frontendBootloaderJs'
+	| 'frontendBootloaderCss'
+	| 'frontendEmbedViteFiles'
+	| 'frontendEmbedBootloaderJs'
+	| 'frontendEmbedBootloaderCss'
+>;
 
 export function collectViteAssetFiles(manifest: Manifest): ViteFiles {
 	const entryFile = Object.values(manifest).find((chunk) => chunk.isEntry);
@@ -97,14 +85,9 @@ export function collectViteAssetFiles(manifest: Manifest): ViteFiles {
 	};
 }
 
-async function prepareFrontendAssets(deps: ClientCommonDataDependencies, state: ClientAssetState): Promise<void> {
-	if (state.frontendAssetsFetched) {
-		return;
-	}
-	state.frontendAssetsFetched = true;
-
-	const frontendViteBuilt = resolve(deps.config.runtime.rootDir, 'built/_frontend_vite_');
-	const frontendEmbedViteBuilt = resolve(deps.config.runtime.rootDir, 'built/_frontend_embed_vite_');
+async function readFrontendAssets(config: Config): Promise<ClientAssets> {
+	const frontendViteBuilt = resolve(config.runtime.rootDir, 'built/_frontend_vite_');
+	const frontendEmbedViteBuilt = resolve(config.runtime.rootDir, 'built/_frontend_embed_vite_');
 	const [bootJs, bootCss, embedBootJs, embedBootCss] = await Promise.all([
 		fsp.readFile(resolve(frontendViteBuilt, 'loader/boot.js'), 'utf-8').catch(() => null),
 		fsp.readFile(resolve(frontendViteBuilt, 'loader/style.css'), 'utf-8').catch(() => null),
@@ -112,29 +95,41 @@ async function prepareFrontendAssets(deps: ClientCommonDataDependencies, state: 
 		fsp.readFile(resolve(frontendEmbedViteBuilt, 'loader/style.css'), 'utf-8').catch(() => null),
 	]);
 
-	if (deps.config.runtime.frontendManifestExists) {
+	let frontendViteFiles: ViteFiles | null = null;
+	if (config.runtime.frontendManifestExists) {
 		const manifestContent = await fsp.readFile(resolve(frontendViteBuilt, 'manifest.json'), 'utf-8').catch(() => null);
-		state.frontendViteFiles = manifestContent ? collectViteAssetFiles(JSON.parse(manifestContent)) : null;
+		frontendViteFiles = manifestContent ? collectViteAssetFiles(JSON.parse(manifestContent)) : null;
 	}
 
-	if (deps.config.runtime.frontendEmbedManifestExists) {
+	let frontendEmbedViteFiles: ViteFiles | null = null;
+	if (config.runtime.frontendEmbedManifestExists) {
 		const manifestContent = await fsp
 			.readFile(resolve(frontendEmbedViteBuilt, 'manifest.json'), 'utf-8')
 			.catch(() => null);
-		state.frontendEmbedViteFiles = manifestContent ? collectViteAssetFiles(JSON.parse(manifestContent)) : null;
+		frontendEmbedViteFiles = manifestContent ? collectViteAssetFiles(JSON.parse(manifestContent)) : null;
 	}
 
-	state.frontendBootloaderJs = bootJs;
-	state.frontendBootloaderCss = bootCss;
-	state.frontendEmbedBootloaderJs = embedBootJs;
-	state.frontendEmbedBootloaderCss = embedBootCss;
+	return {
+		frontendViteFiles,
+		frontendBootloaderJs: bootJs,
+		frontendBootloaderCss: bootCss,
+		frontendEmbedViteFiles,
+		frontendEmbedBootloaderJs: embedBootJs,
+		frontendEmbedBootloaderCss: embedBootCss,
+	};
 }
 
 export function createClientCommonDataLoader(deps: ClientCommonDataDependencies): () => Promise<CommonData> {
-	const state = initialAssetState();
+	// 読み込みの Promise を共有し、読み込み中に来た要求も完了を待つ。失敗は残さず、次の要求で読み直す。
+	let assetsPromise: Promise<ClientAssets> | undefined;
+	const loadAssets = (): Promise<ClientAssets> =>
+		(assetsPromise ??= readFrontendAssets(deps.config).catch((error: unknown) => {
+			assetsPromise = undefined;
+			throw error;
+		}));
 
 	return async () => {
-		await prepareFrontendAssets(deps, state);
+		const assets = await loadAssets();
 
 		return {
 			version: deps.config.runtime.version,
@@ -162,12 +157,7 @@ export function createClientCommonDataLoader(deps: ClientCommonDataDependencies)
 			),
 			now: Date.now(),
 			federationEnabled: deps.meta.federation !== 'none',
-			frontendViteFiles: state.frontendViteFiles,
-			frontendBootloaderJs: state.frontendBootloaderJs,
-			frontendBootloaderCss: state.frontendBootloaderCss,
-			frontendEmbedViteFiles: state.frontendEmbedViteFiles,
-			frontendEmbedBootloaderJs: state.frontendEmbedBootloaderJs,
-			frontendEmbedBootloaderCss: state.frontendEmbedBootloaderCss,
+			...assets,
 		};
 	};
 }
