@@ -3254,7 +3254,6 @@ _controlPanel:
   perLocalUserUserTimelineCacheMax: "ローカルユーザーのユーザータイムラインに保持する件数"
   perRemoteUserUserTimelineCacheMax: "リモートユーザーのユーザータイムラインに保持する件数"
   perUserHomeTimelineCacheMax: "ユーザーごとのホームタイムラインに保持する件数"
-  perUserListTimelineCacheMax: "リストのタイムラインに保持する件数"
   perfServerMachineStats: "オフにすると、CPU・メモリ・ディスクの使用状況を集めず、サーバー情報にも出しません。"
   perfIdenticon: "オフにすると、アイコンを設定していないユーザーのアイコンを生成せず、共通の画像を使います。"
   perfChartsForRemoteUser: "オフにすると、リモートユーザーのノート・リアクションなどをユーザーごとのチャートに数えません。"

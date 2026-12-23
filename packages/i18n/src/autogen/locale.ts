@@ -12201,10 +12201,6 @@ export interface Locale extends ILocale {
          */
         "perUserHomeTimelineCacheMax": string;
         /**
-         * リストのタイムラインに保持する件数
-         */
-        "perUserListTimelineCacheMax": string;
-        /**
          * オフにすると、CPU・メモリ・ディスクの使用状況を集めず、サーバー情報にも出しません。
          */
         "perfServerMachineStats": string;
