@@ -112,6 +112,8 @@ export function createBunSqlClient(
 	options: { idleTimeoutSeconds?: number; prepare?: boolean } = {},
 ): SQL {
 	return new SQL(buildConnectionUrl(config), {
+		// Bun.sql は URL の DB 名より環境変数 PGDATABASE を優先する。オプションの DB 名は環境変数に負けない。
+		database: config.database.primary.name,
 		max: maxConnections,
 		idleTimeout: options.idleTimeoutSeconds ?? Math.ceil(config.database.pool.idleConnectionTimeoutMs / 1000),
 		connectionTimeout: Math.ceil(config.database.pool.connectionTimeoutMs / 1000),

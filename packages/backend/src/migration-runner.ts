@@ -9,6 +9,7 @@ import { resolve } from 'node:path';
 import type { ReservedSQL } from 'bun';
 import { loadConfig } from './config.js';
 import type { Config } from './config.js';
+import { assertTestDatabase } from './misc/test-database.js';
 
 const MIGRATION_ADVISORY_LOCK_ID = 0x4d_49_53_53;
 const MIGRATION_LOCK_TIMEOUT = '60s';
@@ -181,11 +182,17 @@ export async function reconcileNoteTextIndex(config: Config): Promise<'created' 
 	});
 }
 
+async function assertConnectedToTestDatabase(client: ReservedSQL, config: Config): Promise<void> {
+	const [row] = (await client.unsafe('SELECT current_database() AS name')) as { name: string }[];
+	assertTestDatabase(row?.name, config);
+}
+
 export async function resetDatabase(config: Config): Promise<void> {
 	if (process.env['NODE_ENV'] !== 'test') {
 		throw new Error('Database reset is only allowed in the test environment.');
 	}
 	await withMigrationSession(config, async (client) => {
+		await assertConnectedToTestDatabase(client, config);
 		await client.unsafe('DROP SCHEMA IF EXISTS public CASCADE');
 		await client.unsafe('CREATE SCHEMA public');
 		await client.unsafe('GRANT ALL ON SCHEMA public TO public');
@@ -228,6 +235,7 @@ export async function truncateDatabase(config: Config, seed: DatabaseSeed): Prom
 		throw new Error('Database reset is only allowed in the test environment.');
 	}
 	await withMigrationSession(config, async (client) => {
+		await assertConnectedToTestDatabase(client, config);
 		const tables = (await client.unsafe(listPublicTablesQuery)) as { name: string }[];
 		await client.unsafe(`TRUNCATE ${tables.map(({ name }) => name).join(', ')} RESTART IDENTITY CASCADE`);
 		for (const { table, rows } of seed) {

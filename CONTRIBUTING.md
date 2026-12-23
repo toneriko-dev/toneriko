@@ -153,11 +153,14 @@ bun scripts/ensure-test-config.mjs
 
 The browser E2E startup commands also preserve an existing `.config/test.yml`. For a fresh Devcontainer setup, `bun scripts/ensure-test-config.mjs .config/playwright-devcontainer.yml` selects that template. If the test configuration already exists, check its connection settings before switching environments; startup does not replace it.
 
+The Devcontainer creates the `test-misskey` database only when its PostgreSQL volume is initialized. For an existing volume, create it once with `CREATE DATABASE "test-misskey";`, and change `database.primary.name` in an existing `.config/test.yml` to `test-misskey`.
+
 2. Start DB and Valkey servers for testing:
 ```sh
 docker compose -f packages/backend/test/compose.yml up
 ```
 Instead, you can prepare an empty (data can be erased) DB and edit `.config/test.yml` appropriately.
+The database name must contain `test` as a word separated by `-` or `_` (e.g. `test-misskey`). Resetting stops without deleting anything if the connected database is not the configured one or its name does not match.
 
 3. Run all tests:
 ```sh

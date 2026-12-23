@@ -229,7 +229,7 @@ describe('antenna cache version', () => {
 		const beforeReset = (await currentVersion())!;
 		expect((await listActiveAntennasFromDatabaseCachedByVersion(db, beforeReset)).map((a) => a.id)).toContain(old.id);
 
-		await resetDb(db);
+		await resetDb(db, loadConfig());
 		const afterReset = await expectAdvancedFrom(beforeReset);
 		expect(afterReset.ids).toEqual([]);
 

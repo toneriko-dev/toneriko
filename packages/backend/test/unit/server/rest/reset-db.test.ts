@@ -5,6 +5,7 @@
 
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import type * as Redis from 'ioredis';
+import type { Config } from '@/config.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { MiMeta } from '@/models/Meta.js';
 import { createApiShellApp } from '@/server/rest/shell.js';
@@ -36,6 +37,7 @@ function createDeps() {
 
 	return {
 		deps: {
+			config: { database: { primary: { name: 'test-misskey' } } } as Config,
 			db: {} as MiDrizzleDatabase,
 			meta,
 			redis: { flushdb } as unknown as Redis.Redis,
@@ -62,6 +64,16 @@ describe('handleApiResetDb', () => {
 		expect(flushdb).not.toHaveBeenCalled();
 		expect(resetDbMock).not.toHaveBeenCalled();
 		expect(fetchMetaFromDatabaseMock).not.toHaveBeenCalled();
+	});
+
+	test('keeps Valkey when the database is not a test database', async () => {
+		const { deps, flushdb } = createDeps();
+		resetDbMock.mockRejectedValue(new Error('not a test database'));
+
+		await expect(handleApiResetDb(deps, {})).rejects.toThrow('not a test database');
+
+		expect(resetDbMock).toHaveBeenCalledWith(deps.db, deps.config);
+		expect(flushdb).not.toHaveBeenCalled();
 	});
 
 	test('api shell route returns no content after reset', async () => {
