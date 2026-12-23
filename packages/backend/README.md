@@ -98,20 +98,27 @@ schema を変えるときは `db:generate` を、特殊な DDL は `db:generate:
 
 更新:
 
-1. 古い server と queue worker を、すべて止めます。worker は SIGTERM で止め、実行中のジョブが終わるのを待ちます。キューと `queue_outbox` に残っている仕事は、そのままで構いません。新しい worker が引き継ぎます。
-2. `bun run migrate` で migration を適用します。
-3. すべての server と queue worker を新しい版で起動します。
+1. 前の版が動いている間に、管理画面のジョブキューの `deliver` で、遅延中のジョブを `follow` と `block` で検索します。前の版はフォローやブロックの配送を順番の情報なしで登録しているので、残したまま更新すると、更新後の解除より後に届くことがあります。残っていれば、「遅延中のジョブをすべて今すぐ実行」でもう一度送ります。相手のサーバーが止まっていて残る分は、更新してもこの順番を守れません。
+2. 古い server と queue worker を、すべて SIGTERM で止め、実行中のジョブが終わるのを待ちます。ほかに残っている仕事は、新しい worker が引き継ぎます。
+3. `bun run migrate` で migration を適用します。
+4. すべての server と queue worker を新しい版で起動します。
 
 前の版に戻す:
 
-1. 新しい server をすべて止めます。queue worker は、新しい版のまま動かします。
-2. 新しい版だけが扱える行がなくなるまで待ちます。次の SQL が 0 を返せば、なくなっています。`deadLetter` の行は待っても減らないので、管理画面のジョブキューで、再試行するか破棄します。
+1. 管理画面のジョブキューで、デッドレターの `broadcastActivity` を再試行するか破棄します。前の版では扱えません。
+2. すべての server と queue worker を SIGTERM で止め、queue worker だけを新しい版で起動します (`MK_ONLY_QUEUE=1`)。HTTP を受け付けないので、送信待ちの仕事は、受け取り済みの処理からしか増えません。
+3. 次の SQL が行を返さなくなるまで待ち、queue worker を SIGTERM で止めて、もう一度 SQL を実行します。止めるまでの間に増えた行があるか、終了コードが 0 でなければ、2 からやり直します。
 
    ```sql
-   SELECT count(*) FROM queue_outbox WHERE name = 'broadcastActivity' OR "orderingKey" IS NOT NULL;
+   SELECT name, state, count(*) FROM queue_outbox
+   WHERE name IN ('broadcastActivity')
+     OR "orderingKey" IN (SELECT "orderingKey" FROM queue_outbox GROUP BY 1 HAVING count(*) > 1)
+   GROUP BY 1, 2;
    ```
 
-3. queue worker を止め、server と queue worker を前の版で起動します。追加した列とシーケンスは残します。前の版は使いません。
+4. server と queue worker を前の版で起動します。追加した列とシーケンスは残します。前の版は使いません。
+
+`name` が `deliver` の行は、同じ相手への配送が 2 件以上残っていることを示します。相手のサーバーが止まっていると減りません。待たずに戻すこともできますが、順番が入れ替わって届くことがあります。1 件だけなら前の版が引き継ぎます。
 
 ## テスト
 
