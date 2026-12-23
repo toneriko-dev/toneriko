@@ -484,6 +484,8 @@ export async function enqueueActivityBroadcastInOutbox(
 		activity: Record<string, unknown>;
 		visibility: MiNote['visibility'];
 		directRecipients: Pick<MiUser, 'inbox' | 'sharedInbox'>[];
+		/** 指定すると、値が同じ活動を、宛先ごとに登録した順で届ける。 */
+		orderingGroup?: string;
 	},
 ): Promise<string> {
 	const followers = isDeliveredToFollowers(broadcast.visibility)
@@ -497,13 +499,20 @@ export async function enqueueActivityBroadcastInOutbox(
 		inboxes: inboxes.filter(([, isShared]) => !isShared).map(([inbox]) => inbox),
 		sharedInboxes: inboxes.filter(([, isShared]) => isShared).map(([inbox]) => inbox),
 		relayInboxes: relays.map((relay) => relay.inbox),
+		...(broadcast.orderingGroup == null ? {} : { orderingGroup: broadcast.orderingGroup }),
 	};
-	return await enqueueDbJobInOutbox(db, 'broadcastActivity', data, {
-		attempts: 12,
-		backoff: { type: 'exponential', delay: 1000 },
-		removeOnComplete: true,
-		removeOnFail: false,
-	});
+	return await enqueueDbJobInOutbox(
+		db,
+		'broadcastActivity',
+		data,
+		{
+			attempts: 12,
+			backoff: { type: 'exponential', delay: 1000 },
+			removeOnComplete: true,
+			removeOnFail: false,
+		},
+		broadcast.orderingGroup == null ? undefined : { key: broadcast.orderingGroup, subject: null },
+	);
 }
 
 /** 予定を保存した transaction の確定後に呼ぶ。 */
@@ -527,11 +536,24 @@ export async function handleQueueBroadcastActivity(
 	const user = await fetchUserByIdFromDatabase(deps.db, data.user.id);
 	if (user == null || user.host != null) return;
 
-	const activity = renderOnce(() => data.activity);
 	const inboxes = new Map([
 		...data.inboxes.map((inbox) => [inbox, false] as const),
 		...data.sharedInboxes.map((inbox) => [inbox, true] as const),
 	]);
+	if (data.orderingGroup != null) {
+		const jobs = [
+			...createInboxJobs(deps.config, user, data.activity, inboxes),
+			...(await createRelayJobs(deps, user, data.activity, data.relayInboxes)),
+		];
+		await enqueueOrderedDeliverJobsInOutbox(
+			deps.db,
+			jobs.map((job) => ({ ...job, data: { ...job.data, skipIfSenderDeleted: true } })),
+			data.orderingGroup,
+			'inbox',
+		);
+		return;
+	}
+	const activity = renderOnce(() => data.activity);
 	await enqueueActivityToInboxes(deps, user, activity, inboxes, `broadcast-${jobId}`);
 	await enqueueActivityToRelays(
 		deps,
