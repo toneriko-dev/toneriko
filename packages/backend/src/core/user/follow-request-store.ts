@@ -73,14 +73,6 @@ export async function createFollowRequestInDatabase(
 	return row;
 }
 
-export async function deleteFollowRequestFromDatabase(
-	db: MiDrizzleDatabase,
-	followerId: MiUser['id'],
-	followeeId: MiUser['id'],
-): Promise<void> {
-	await db.delete(followRequest).where(followRequestCondition(followerId, followeeId));
-}
-
 export async function deleteFollowRequestsByFolloweeIdFromDatabase(
 	db: MiDrizzleDatabase,
 	followeeId: MiUser['id'],

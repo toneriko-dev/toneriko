@@ -84,6 +84,7 @@ import { parseApiParams } from '@/server/rest/validation.js';
 import { handleApiNotesDelete } from '@/server/rest/note/notes-delete.js';
 import { handleApiNotesPollsVote } from '@/server/rest/note/notes-polls-vote.js';
 import {
+	acceptFollowRequest,
 	handleApiFollowingCreate,
 	handleApiFollowingDelete,
 	handleApiFollowingRequestsAccept,
@@ -1078,6 +1079,62 @@ describe('durable delivery', () => {
 			);
 			expect(result).toEqual({ status: 'fulfilled', value: 'ok: follow request created' });
 			expect(await relations(remote, local)).toEqual({ ...none, request: true });
+		});
+
+		/** ロックを待たせている間に、対象の利用者が申請を承認する。 */
+		const approve = (follower: MiUser, followee: MiUser) => async (db: RuntimeDependencies['db']) =>
+			await acceptFollowRequest({ ...deps, db }, followee, follower);
+
+		test.each([
+			{
+				name: 'API',
+				follow: (me: MiLocalUser, target: MiUser): Promise<unknown> =>
+					handleApiFollowingCreate(deps, me, { userId: target.id }),
+				reason: { code: 'ALREADY_FOLLOWING' },
+			},
+			{
+				name: 'ジョブ',
+				follow: (me: MiLocalUser, target: MiUser): Promise<unknown> =>
+					followWithSideEffects(deps, me, target as MiRemoteUser),
+				reason: { message: 'already following' },
+			},
+		])('申請のやり直しは、先に承認されていれば、新しい申請を作らない: $name', async ({ follow, reason }) => {
+			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+			await handleApiFollowingCreate({ ...deps, ...outage }, local, { userId: remote.id });
+			const sent = await pendingActivities();
+			const result = await runWhileLocked(approve(local, remote), [local, remote], () => follow(local, remote));
+			expect(result).toMatchObject({ status: 'rejected', reason });
+			expect(await relations(local, remote)).toEqual({ following: true, request: false, followersCount: 1 });
+			expect(await pendingActivities()).toEqual(sent);
+		});
+
+		test('承認と同時に届いた別の Follow は、申請として残さず、それぞれに承認を返す', async () => {
+			const [created, remote] = [await createLocalUser(), await createRemoteUser()];
+			await lockAccount(created)(runtime.db);
+			const local = (await fetchUserByIdOrFailFromDatabase(runtime.db, created.id)) as MiLocalUser;
+			const stopped = { ...deps, ...outage };
+			const [first, second] = [`${remote.uri}/follows/1`, `${remote.uri}/follows/2`];
+			await followWithSideEffects(stopped, remote as MiRemoteUser, local, { requestId: first });
+			const result = await runWhileLocked(approve(remote, local), [local, remote], () =>
+				followWithSideEffects(stopped, remote as MiRemoteUser, local, { requestId: second }),
+			);
+			expect(result).toEqual({ status: 'fulfilled', value: 'ok: already following' });
+			expect(await relations(remote, local)).toEqual({ following: true, request: false, followersCount: 1 });
+			expect((await pendingActivities()).map(({ type, object }) => [type, object.id])).toEqual([
+				['Accept', first],
+				['Accept', second],
+			]);
+		});
+
+		test('承認の要らない相手への同時のフォローは、1 件だけ成立する', async () => {
+			const [me, target] = [await createLocalUser(), await createLocalUser()];
+			const result = await runWhileLocked(
+				async (db) => await createFollowingInDatabase(db, { id: genId(), followerId: me.id, followeeId: target.id }),
+				[me, target],
+				() => handleApiFollowingCreate(deps, me, { userId: target.id }),
+			);
+			expect(result).toMatchObject({ status: 'rejected', reason: { code: 'ALREADY_FOLLOWING' } });
+			expect(await relations(me, target)).toEqual({ ...none, following: true });
 		});
 	});
 

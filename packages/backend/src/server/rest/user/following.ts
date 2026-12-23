@@ -398,6 +398,8 @@ async function assertFollowConditionsUnchanged(
 	if (
 		current == null ||
 		current.isSuspended !== followee.isSuspended ||
+		// 先に承認されていれば、新しい申請は返事を受け取れないまま残る。
+		(await followingExistsInDatabase(db, follower.id, followee.id)) ||
 		(await blockingExistsInDatabase(db, follower.id, followee.id)) ||
 		(await blockingExistsInDatabase(db, followee.id, follower.id))
 	) {
