@@ -299,7 +299,7 @@ async function acceptFollowFromAp(
 	}
 
 	try {
-		await acceptFollowRequest(deps, actor, follower);
+		await acceptFollowRequest(deps, actor, follower, activity.id);
 	} catch (error) {
 		// 承認済みの再配送だけを冪等に扱い、未申請・解除済みは拒否する。
 		// 応答喪失の再送で Accept が同時に処理されると、両方がリクエストを見つけて INSERT し、後着側は
@@ -708,8 +708,7 @@ async function rejectFollowFromAp(
 		return await relayRejected(deps, match[1]!, actor);
 	}
 
-	await remoteReject(deps, actor, follower);
-	return 'ok';
+	return (await remoteReject(deps, actor, follower, activity.id)) ? 'ok' : 'skip: answers another follow';
 }
 
 async function removeFromAp(

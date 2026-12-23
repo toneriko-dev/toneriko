@@ -26,10 +26,11 @@ import type { DeliverJobData } from '@/core/queue/types.js';
 import { retryQueueJob, retryQueueOutboxDeadLetter } from '@/core/queue/queue-admin-logic.js';
 import { enqueueDeliverJobInOutbox, publishAfterCommit } from '@/core/queue/queue-outbox-store.js';
 import { enqueueActivityBroadcastInOutbox, handleQueueBroadcastActivity } from '@/core/activitypub/notes-ap.js';
-import type { IActivity } from '@/core/activitypub/type.js';
+import type { IAccept, IActivity, IReject } from '@/core/activitypub/type.js';
 import { createBlockingInDatabase, blockingExistsInDatabase } from '@/core/user/blocking-store.js';
 import {
 	createFollowingInDatabase,
+	fetchFollowingByFollowerIdAndFolloweeIdFromDatabase,
 	followingExistsInDatabase,
 	lockFollowingUserPairInDatabase,
 } from '@/core/user/following-store.js';
@@ -68,6 +69,7 @@ import { genRsaKeyPair } from '@/misc/gen-key-pair.js';
 import { genId } from '@/misc/id/gen-id.js';
 import type { MiLocalUser, MiRemoteUser, MiUser } from '@/models/User.js';
 import { followWithSideEffects } from '@/queue/handlers/relationship.js';
+import { performOneActivity } from '@/server/activitypub/inbox-dispatch.js';
 import { createQueueWorkers } from '@/queue/worker.js';
 import type { QueueShellDependencies, QueueWorkers } from '@/queue/worker.js';
 import { blockUser, handleApiBlockingCreate, handleApiBlockingDelete } from '@/server/rest/account/account-blocking.js';
@@ -683,37 +685,6 @@ describe('durable delivery', () => {
 		expect(skipped).not.toHaveBeenCalled();
 	});
 
-	/** 2 人の行をロックした transaction が確定した後の状態で、操作を確定させる。 */
-	async function runWhileLocked<T>(
-		change: (db: RuntimeDependencies['db']) => Promise<unknown>,
-		[a, b]: [MiUser, MiUser],
-		run: () => Promise<T>,
-		/** 操作を始めさせる前に、ロックした transaction で行う変更。 */
-		prepare: (db: RuntimeDependencies['db']) => Promise<unknown> = async () => {},
-	): Promise<PromiseSettledResult<T>> {
-		const locked = Promise.withResolvers<void>();
-		const ready = Promise.withResolvers<void>();
-		const changing = runtime.db.transaction(async (transaction) => {
-			const tx = transaction as RuntimeDependencies['db'];
-			await lockFollowingUserPairInDatabase(tx, a.id, b.id);
-			await prepare(tx);
-			locked.resolve();
-			await ready.promise;
-			await change(tx);
-		});
-		await locked.promise;
-		const running = Promise.allSettled([run()]);
-		await vi.waitFor(async () => {
-			const waiting = await runtime.db.execute(
-				sql`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
-			);
-			expect(waiting).toHaveLength(1);
-		});
-		ready.resolve();
-		await changing;
-		return (await running)[0];
-	}
-
 	describe('通常の配送がキューの終了記録を消したとき', () => {
 		/** 配送を 1 件終わらせ、outbox との照合より先に、件数の上限を超える通常の配送を終わらせる。 */
 		async function settleBeforeReconciliation(status: number, count: number): Promise<string> {
@@ -747,6 +718,37 @@ describe('durable delivery', () => {
 			expect(await runtime.db.select().from(queueOutbox)).toMatchObject([{ state: 'deadLetter' }]);
 		});
 	});
+
+	/** 2 人の行をロックした transaction が確定した後の状態で、操作を確定させる。 */
+	async function runWhileLocked<T>(
+		change: (db: RuntimeDependencies['db']) => Promise<unknown>,
+		[a, b]: [MiUser, MiUser],
+		run: () => Promise<T>,
+		/** 操作を始めさせる前に、ロックした transaction で行う変更。 */
+		prepare: (db: RuntimeDependencies['db']) => Promise<unknown> = async () => {},
+	): Promise<PromiseSettledResult<T>> {
+		const locked = Promise.withResolvers<void>();
+		const ready = Promise.withResolvers<void>();
+		const changing = runtime.db.transaction(async (transaction) => {
+			const tx = transaction as RuntimeDependencies['db'];
+			await lockFollowingUserPairInDatabase(tx, a.id, b.id);
+			await prepare(tx);
+			locked.resolve();
+			await ready.promise;
+			await change(tx);
+		});
+		await locked.promise;
+		const running = Promise.allSettled([run()]);
+		await vi.waitFor(async () => {
+			const waiting = await runtime.db.execute(
+				sql`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+			);
+			expect(waiting).toHaveLength(1);
+		});
+		ready.resolve();
+		await changing;
+		return (await running)[0];
+	}
 
 	/** 送信待ちの activity を、登録した順に返す。 */
 	async function pendingActivities(): Promise<{ id: string; type: string; object: { id?: string } }[]> {
@@ -819,6 +821,91 @@ describe('durable delivery', () => {
 		);
 	});
 
+	test('申請をやり直しても元の申請と同じ Follow を送り、取り消すと相手に申請が残らない', async () => {
+		const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+		const stopped = { ...deps, ...outage };
+		await handleApiFollowingCreate(stopped, local, { userId: remote.id });
+		await handleApiFollowingCreate(stopped, local, { userId: remote.id });
+		const [first, second] = await pendingActivities();
+		expect(second!.id).toBe(first!.id);
+		await handleApiFollowingRequestsCancel(stopped, local, { userId: remote.id });
+		await startWorkers();
+		await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
+		expect(receivedReferences().map(([type, , target]) => [type, target])).toEqual([['Undo', first!.id]]);
+	});
+
+	describe('相手からの返答は、それが指す Follow にだけ効く', () => {
+		const answer = async (type: 'Accept' | 'Reject', remote: MiUser, local: MiUser, followId: string) =>
+			await performOneActivity(
+				deps,
+				remote as MiRemoteUser,
+				{
+					type,
+					id: `${remote.uri}/${type}/${genId()}`,
+					actor: remote.uri!,
+					object: {
+						type: 'Follow',
+						id: followId,
+						actor: `${config.instance.url}/users/${local.id}`,
+						object: remote.uri!,
+					},
+				} as IAccept | IReject,
+				new Set(),
+			);
+
+		/** 申請し、取り消してから、もう一度申請する。それぞれの Follow の ID を返す。 */
+		async function followTwice(local: MiLocalUser, remote: MiUser): Promise<[string, string]> {
+			const stopped = { ...deps, ...outage };
+			await handleApiFollowingCreate(stopped, local, { userId: remote.id });
+			await handleApiFollowingRequestsCancel(stopped, local, { userId: remote.id });
+			await handleApiFollowingCreate(stopped, local, { userId: remote.id });
+			const follows = (await pendingActivities()).filter(({ type }) => type === 'Follow');
+			return [follows[0]!.id, follows[1]!.id];
+		}
+
+		test.each(['Accept', 'Reject'] as const)('取り消した申請への %s は、今の申請を変えない', async (type) => {
+			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+			const [previous, current] = await followTwice(local, remote);
+			const answered = answer(type, remote, local, previous);
+			if (type === 'Accept') await expect(answered).rejects.toMatchObject({ code: 'NO_FOLLOW_REQUEST' });
+			else expect(await answered).toBe('skip: answers another follow');
+			expect(await requestExists(local, remote)).toBe(true);
+			expect(await followingExistsInDatabase(runtime.db, local.id, remote.id)).toBe(false);
+
+			await answer(type, remote, local, current);
+			expect(await requestExists(local, remote)).toBe(false);
+			expect(await followingExistsInDatabase(runtime.db, local.id, remote.id)).toBe(type === 'Accept');
+		});
+
+		test('取り消した申請への Reject は、今のフォローを解除しない', async () => {
+			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+			const [previous, current] = await followTwice(local, remote);
+			await answer('Accept', remote, local, current);
+			await answer('Reject', remote, local, previous);
+			expect(await followingExistsInDatabase(runtime.db, local.id, remote.id)).toBe(true);
+			await answer('Reject', remote, local, current);
+			expect(await followingExistsInDatabase(runtime.db, local.id, remote.id)).toBe(false);
+		});
+
+		test.each([
+			{ name: '元の Follow の ID が保存されていないフォロー', known: false },
+			{ name: '相手が独自に付けた ID を指す返答', known: true },
+		])('$name は、2 人の組だけで照合して解除する', async ({ known }) => {
+			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+			const own = `${config.instance.url}/follows/${genId()}`;
+			await createFollowingInDatabase(runtime.db, {
+				id: genId(),
+				followerId: local.id,
+				followeeId: remote.id,
+				requestId: known ? own : null,
+				followeeHost: remote.host,
+				followeeInbox: remote.inbox,
+			});
+			await answer('Reject', remote, local, known ? `${remote.uri}/follows/1` : own);
+			expect(await followingExistsInDatabase(runtime.db, local.id, remote.id)).toBe(false);
+		});
+	});
+
 	describe('成立したフォローの解除', () => {
 		const delivered = async (count: number) => {
 			await vi.waitFor(() => expect(received).toHaveLength(count), { timeout: 15_000 });
@@ -853,6 +940,35 @@ describe('durable delivery', () => {
 			});
 		});
 
+		test.each([
+			{ name: '自分からの解除', byFollower: true },
+			{ name: 'フォロワーの解除', byFollower: false },
+		])('$name は、処理の途中で解除されて新しく成立したフォローを残す', async ({ byFollower }) => {
+			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
+			const [follower, followee] = byFollower ? [local, remote] : [remote, local];
+			const establish = async (db: RuntimeDependencies['db']) => {
+				const id = genId();
+				await createFollowingInDatabase(db, { id, followerId: follower.id, followeeId: followee.id });
+				return id;
+			};
+			await establish(runtime.db);
+			let current: string | undefined;
+			const unfollow = byFollower ? handleApiFollowingDelete : handleApiFollowingInvalidate;
+			const result = await runWhileLocked(
+				async (db) => {
+					await db.delete(following).where(eq(following.followerId, follower.id));
+					current = await establish(db);
+				},
+				[local, remote],
+				() => unfollow(deps, local, { userId: remote.id }),
+			);
+			expect(result).toMatchObject({ status: 'rejected' });
+			expect(
+				(await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(runtime.db, follower.id, followee.id))?.id,
+			).toBe(current);
+			expect(await pendingTypes()).toEqual([]);
+		});
+
 		test('元の Follow の ID が保存されていない関係は、2 人の ID から決まる Follow を指して届く', async () => {
 			const [local, remote] = [await createLocalUser(), await createRemoteUser()];
 			const operation = await operations['フォロー解除']!(local, remote);
@@ -863,19 +979,6 @@ describe('durable delivery', () => {
 				object: { id: `${config.instance.url}/follows/${local.id}/${remote.id}` },
 			});
 		});
-	});
-
-	test('申請をやり直しても元の申請と同じ Follow を送り、取り消すと相手に申請が残らない', async () => {
-		const [local, remote] = [await createLocalUser(), await createRemoteUser()];
-		const stopped = { ...deps, ...outage };
-		await handleApiFollowingCreate(stopped, local, { userId: remote.id });
-		await handleApiFollowingCreate(stopped, local, { userId: remote.id });
-		const [first, second] = await pendingActivities();
-		expect(second!.id).toBe(first!.id);
-		await handleApiFollowingRequestsCancel(stopped, local, { userId: remote.id });
-		await startWorkers();
-		await vi.waitFor(async () => expect(await pendingTypes()).toEqual([]), { timeout: 15_000 });
-		expect(receivedReferences().map(([type, , target]) => [type, target])).toEqual([['Undo', first!.id]]);
 	});
 
 	test('拒否が届く前に新しい申請を承認すると、拒否と承認が、それぞれの申請を指して順に届く', async () => {

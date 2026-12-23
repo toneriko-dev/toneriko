@@ -520,16 +520,20 @@ async function decrementFollowing(deps: FollowingDependencies, follower: MiUser,
 	}
 }
 
-/** 2 人の行をロックした transaction の中で呼ぶ。フォローがなければ何も送らず false を返す。 */
+/**
+ * 2 人の行をロックした transaction の中で呼ぶ。フォローがなければ何も送らず false を返す。
+ * expectedId を渡すと、それより後に成立したフォローは解除しない。
+ */
 export async function deleteFollowingAndEnqueueDelivery(
 	config: Config,
 	db: MiDrizzleDatabase,
 	enqueueDelivery: DeliveryEnqueuer,
 	follower: MiUser,
 	followee: MiUser,
+	expectedId?: string,
 ): Promise<boolean> {
 	const following = await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(db, follower.id, followee.id);
-	if (following == null) return false;
+	if (following == null || (expectedId != null && following.id !== expectedId)) return false;
 	if (!(await deleteFollowingAndUpdateUserCountsByIdFromDatabase(db, following.id, follower.id, followee.id))) {
 		return false;
 	}
@@ -541,10 +545,11 @@ async function deleteFollowingWithSideEffects(
 	deps: FollowingDependencies,
 	follower: MiUser,
 	followee: MiUser,
+	followingId: string,
 ): Promise<boolean> {
 	const deleted = await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
 		await lockFollowingUserPairInDatabase(db, follower.id, followee.id);
-		return await deleteFollowingAndEnqueueDelivery(deps.config, db, enqueueDelivery, follower, followee);
+		return await deleteFollowingAndEnqueueDelivery(deps.config, db, enqueueDelivery, follower, followee, followingId);
 	});
 	if (!deleted) {
 		return false;
@@ -860,7 +865,7 @@ export async function handleApiFollowingDelete(
 		throw followingDeleteNotFollowingError();
 	}
 
-	if (!(await deleteFollowingWithSideEffects(deps, follower, followee))) {
+	if (!(await deleteFollowingWithSideEffects(deps, follower, followee, following.id))) {
 		throw followingDeleteNotFollowingError();
 	}
 
@@ -922,21 +927,36 @@ export async function handleApiFollowingInvalidate(
 		throw followingInvalidateNotFollowingError();
 	}
 
-	if (!(await deleteFollowingWithSideEffects(deps, follower, followee))) {
+	if (!(await deleteFollowingWithSideEffects(deps, follower, followee, following.id))) {
 		throw followingInvalidateNotFollowingError();
 	}
 
 	return await packUserLite(deps, follower);
 }
 
-/** フォローリクエストが存在しない場合は例外を投げる。 */
+/**
+ * 相手からの返答が、別の Follow を指しているか。このサーバーが付けた形の ID だけを比べる。
+ * 相手が付けた ID や、元の Follow の ID が分からない関係では見分けられないので、2 人の組だけで照合する。
+ */
+export function answersAnotherFollow(config: Config, followId: string | null, answeredId: string | undefined): boolean {
+	const prefix = `${config.instance.url}/follows/`;
+	if (followId == null || !answeredId?.startsWith(prefix) || answeredId.slice(prefix.length).includes('/'))
+		return false;
+	return answeredId !== followId;
+}
+
+/** フォローリクエストが存在しない場合は例外を投げる。answeredId は、相手からの承認が指す Follow の ID。 */
 export async function acceptFollowRequest(
 	deps: FollowingDependencies,
 	followee: MiUser,
 	follower: MiUser,
+	answeredId?: string,
 ): Promise<void> {
 	const request = await fetchFollowRequestFromDatabase(deps.db, follower.id, followee.id);
-	if (request == null) {
+	if (
+		request == null ||
+		answersAnotherFollow(deps.config, followActivityId(deps.config, follower, request), answeredId)
+	) {
 		throw followingRequestsAcceptNoFollowRequestError();
 	}
 
