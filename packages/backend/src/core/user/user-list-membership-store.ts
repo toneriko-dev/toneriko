@@ -3,9 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { and, asc, count, desc, eq, inArray, sql, getTableName } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
-import { defineCachedQueryPlan } from '@/db/prepared.js';
 import { userListMembership } from '@/db/schema/user-list-membership.js';
 import type { UserListMembershipInsert, UserListMembershipRow } from '@/db/schema/user-list-membership.js';
 import { userList } from '@/db/schema/user-list.js';
@@ -73,33 +72,6 @@ export async function fetchUserListMembershipByUserIdAndUserListIdFromDatabase(
 		.limit(1);
 
 	return row ?? null;
-}
-
-const userListMembershipForFanoutByUserIdPlan = defineCachedQueryPlan((db) => {
-	const selection = {
-		userListId: userListMembership.userListId,
-		userListUserId: userListMembership.userListUserId,
-		withReplies: userListMembership.withReplies,
-	};
-	return {
-		query: db
-			.select(selection)
-			.from(userListMembership)
-			.where(eq(userListMembership.userId, sql.placeholder('userId'))),
-		selection,
-		metadata: { type: 'select', tables: [getTableName(userListMembership)] },
-	};
-});
-
-/**
- * ノート投稿時のファンアウト配信先判定向け。
- * userListId / userListUserId (リストオーナーの非正規化ID) / withReplies のみを取得する。
- */
-export async function listUserListMembershipsForFanoutByUserIdFromDatabase(
-	db: MiDrizzleDatabase,
-	userId: MiUser['id'],
-): Promise<Pick<UserListMembershipRow, 'userListId' | 'userListUserId' | 'withReplies'>[]> {
-	return await userListMembershipForFanoutByUserIdPlan.execute(db, { userId });
 }
 
 export async function listUserListMembershipsByUserIdFromDatabase(

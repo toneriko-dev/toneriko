@@ -67,10 +67,7 @@ import {
 	listNoteThreadMutedUserIdsFromDatabase,
 	noteThreadMutingExistsInDatabase,
 } from '@/core/note/note-thread-muting-store.js';
-import {
-	listUserListIdsContainingUserFromDatabase,
-	listUserListMembershipsForFanoutByUserIdFromDatabase,
-} from '@/core/user/user-list-membership-store.js';
+import { listUserListIdsContainingUserFromDatabase } from '@/core/user/user-list-membership-store.js';
 import { listUserProfilesByUserIdsFromDatabase } from '@/core/user/user-profile-store.js';
 import {
 	fetchUserByIdFromDatabase,
@@ -1408,7 +1405,6 @@ async function pushNoteToFanoutTimelines(
 	const r = new FanoutTimelinePush(note.id);
 
 	if (note.channelId) {
-		r.add(`channelTimeline:${note.channelId}`, deps.config.limits.channelTimelineNotes);
 		r.add(
 			`userTimelineWithChannel:${user.id}`,
 			note.userHost == null ? deps.meta.perLocalUserUserTimelineCacheMax : deps.meta.perRemoteUserUserTimelineCacheMax,
@@ -1422,20 +1418,10 @@ async function pushNoteToFanoutTimelines(
 			}
 		}
 	} else {
-		let [followings, userListMemberships] = await Promise.all([
-			listFollowersForNoteDeliveryForRequest(deps.db, user.id).then((followers) =>
-				followers.filter((follower) => follower.followerHost == null && !follower.isFollowerHibernated),
-			),
-			listUserListMembershipsForFanoutByUserIdFromDatabase(deps.db, user.id),
-		]);
-		const followerIdSet = new Set(followings.map((following) => following.followerId));
+		const followings = (await listFollowersForNoteDeliveryForRequest(deps.db, user.id)).filter(
+			(follower) => follower.followerHost == null && !follower.isFollowerHibernated,
+		);
 		const visibleUserIdSet = new Set(note.visibleUserIds);
-
-		if (note.visibility === 'followers') {
-			userListMemberships = userListMemberships.filter(
-				(x) => x.userListUserId === user.id || followerIdSet.has(x.userListUserId),
-			);
-		}
 
 		for (const following of followings) {
 			if (note.visibility === 'specified' && !visibleUserIdSet.has(following.followerId)) {
@@ -1448,24 +1434,6 @@ async function pushNoteToFanoutTimelines(
 			r.add(`homeTimeline:${following.followerId}`, deps.meta.perUserHomeTimelineCacheMax);
 			if (note.fileIds.length > 0) {
 				r.add(`homeTimelineWithFiles:${following.followerId}`, deps.meta.perUserHomeTimelineCacheMax / 2);
-			}
-		}
-
-		for (const membership of userListMemberships) {
-			if (
-				note.visibility === 'specified' &&
-				note.userId !== membership.userListUserId &&
-				!visibleUserIdSet.has(membership.userListUserId)
-			) {
-				continue;
-			}
-			if (isReply(note, membership.userListUserId) && !membership.withReplies) {
-				continue;
-			}
-
-			r.add(`userListTimeline:${membership.userListId}`, deps.meta.perUserListTimelineCacheMax);
-			if (note.fileIds.length > 0) {
-				r.add(`userListTimelineWithFiles:${membership.userListId}`, deps.meta.perUserListTimelineCacheMax / 2);
 			}
 		}
 
