@@ -64,6 +64,16 @@ function truncateNotificationBody<T extends keyof PushNotificationsTypes>(
 					},
 				}
 			: {}),
+		// 表示に使わない項目を除く。ルームの説明だけで、Push の本文の上限 (暗号化後に 4,096 バイト) を超えることがある。
+		...('invitation' in body && body.invitation
+			? {
+					invitation: {
+						...(body.invitation as Packed<'ChatRoomInvitation'>),
+						user: undefined,
+						room: { ...(body.invitation as Packed<'ChatRoomInvitation'>).room, description: undefined },
+					},
+				}
+			: {}),
 	};
 }
 

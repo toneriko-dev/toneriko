@@ -10,11 +10,31 @@ import { getAccountFromId } from '@/scripts/get-account-from-id.js';
 import { swLang } from '@/scripts/lang.js';
 import { getUserName } from '@/scripts/get-user-name.js';
 
+const EMPTY_NOTIFICATION_TAG = 'read_notification';
+
 const closeNotificationsByTags = async (tags: string[]): Promise<void> => {
 	for (const n of (await Promise.all(tags.map((tag) => globalThis.registration.getNotifications({ tag })))).flat()) {
 		n.close();
 	}
 };
+
+// 表示した直後に getNotifications() を呼ぶと、OS への表示が済んでいない通知の記録を Chromium が消すことがある。
+const waitUntilDisplayed = () => new Promise<void>((resolve) => setTimeout(resolve, 1000));
+
+let latestDisplay = 0;
+
+/** 残っている汎用の通知を閉じる。Push を受けたのに表示が 0 件だとブラウザが代わりの通知を出すので、ほかの通知がなければ残す。 */
+async function closeEmptyNotification(): Promise<void> {
+	const notifications = await globalThis.registration.getNotifications();
+	if (notifications.every((n) => n.tag === EMPTY_NOTIFICATION_TAG)) {
+		return;
+	}
+	for (const n of notifications) {
+		if (n.tag === EMPTY_NOTIFICATION_TAG) {
+			n.close();
+		}
+	}
+}
 
 const iconUrl = (name: BadgeNames): string => `/static-assets/tabler-badges/${name}.png`;
 
@@ -24,7 +44,14 @@ export async function createNotification<K extends keyof PushNotificationDataMap
 	const n = await composeNotification(data);
 
 	if (n) {
-		return globalThis.registration.showNotification(...n);
+		const display = ++latestDisplay;
+		await globalThis.registration.showNotification(...n);
+		await waitUntilDisplayed();
+		// 待つ間に始まった表示があれば、閉じるのはその表示に任せる。
+		if (display === latestDisplay) {
+			await closeEmptyNotification();
+		}
+		return;
 	}
 	console.error('Could not compose notification', data);
 	return createEmptyNotification();
@@ -221,6 +248,17 @@ async function composeNotification(
 						},
 					];
 
+				case 'chatRoomInvitationReceived':
+					return [
+						i18n.ts._notification.chatRoomInvitationReceived,
+						{
+							body: data.body.invitation.room.name,
+							icon: data.body.invitation.room.owner.avatarUrl ?? undefined,
+							badge: iconUrl('messages'),
+							data,
+						},
+					];
+
 				case 'login':
 					return [
 						i18n.ts._notification.login,
@@ -328,11 +366,12 @@ async function composeNotification(
 
 export async function createEmptyNotification(): Promise<void> {
 	const i18n = await (swLang.i18n ?? swLang.fetchLocale());
+	latestDisplay++;
 	await globalThis.registration.showNotification(new URL(origin).host, {
 		body: `Toneriko v${_VERSION_}`,
 		silent: true,
 		badge: iconUrl('null'),
-		tag: 'read_notification',
+		tag: EMPTY_NOTIFICATION_TAG,
 		actions: [
 			{
 				action: 'markAllAsRead',
@@ -345,13 +384,7 @@ export async function createEmptyNotification(): Promise<void> {
 		],
 		data: {},
 	});
-	return new Promise<void>((res) => {
-		setTimeout(async () => {
-			try {
-				await closeNotificationsByTags(['user_visible_auto_notification']);
-			} finally {
-				res();
-			}
-		}, 1000);
-	});
+	await waitUntilDisplayed();
+	// 通知を表示しなかった Push の後に Chromium が自動で出した通知 (このタグが付く) が残っていれば閉じる。
+	await closeNotificationsByTags(['user_visible_auto_notification']);
 }

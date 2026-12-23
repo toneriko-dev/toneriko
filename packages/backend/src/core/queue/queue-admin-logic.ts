@@ -28,13 +28,14 @@ import {
 	fetchQueueOutboxStats,
 	listDeadLetterQueueOutboxFromDatabase,
 	retryDeadLetterOutboxInDatabase,
+	settleDeliveries,
 } from '@/core/queue/queue-outbox-store.js';
 import {
-	enqueueDeliveryQueueCleanupInDatabase,
 	fetchDeliveryQueueCleanupByJobIdFromDatabase,
 	fetchDeliveryQueueCleanupStats,
 } from '@/core/queue/delivery-queue-cleanup-store.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
+import type { QueueOutboxRow } from '@/db/schema/queue-outbox.js';
 
 export const QUEUE_TYPES = [
 	'system',
@@ -97,6 +98,17 @@ async function lockDeliverOutbox(db: MiDrizzleDatabase, jobId: string) {
 		.for('update');
 }
 
+/** 届いた配送か。失敗の記録が SQL に残っていれば、キューのジョブが正常に終わっていても届いていない。 */
+async function isAcknowledged(
+	db: MiDrizzleDatabase,
+	jobId: string,
+	rows: QueueOutboxRow[],
+	jobState: string | undefined,
+): Promise<boolean> {
+	if (jobState === 'completed' && !rows.some((row) => row.state === 'deadLetter')) return true;
+	return (await fetchDeliveryQueueCleanupByJobIdFromDatabase(db, jobId)) != null;
+}
+
 async function prepareDeliveryRemoval(deps: AdminQueueDependencies, jobId: string, apply: boolean) {
 	return await deps.db.transaction(async (transaction) => {
 		const tx = transaction as MiDrizzleDatabase;
@@ -107,10 +119,10 @@ async function prepareDeliveryRemoval(deps: AdminQueueDependencies, jobId: strin
 			throw new QueueJobNotTerminalError();
 		}
 		if (apply && rows.length > 0) {
-			await enqueueDeliveryQueueCleanupInDatabase(tx, [jobId]);
-			for (const row of rows) {
-				await tx.delete(queueOutbox).where(eq(queueOutbox.id, row.id));
-			}
+			await settleDeliveries(
+				tx,
+				rows.map((row) => row.id),
+			);
 		}
 		return job;
 	});
@@ -120,10 +132,9 @@ async function prepareDeliveryPromotion(deps: AdminQueueDependencies, jobId: str
 	await deps.db.transaction(async (transaction) => {
 		const tx = transaction as MiDrizzleDatabase;
 		const rows = await lockDeliverOutbox(tx, jobId);
-		const receipt = await fetchDeliveryQueueCleanupByJobIdFromDatabase(tx, jobId);
 		const job = await deps.deliverQueue.getJob(jobId);
 		const state = await job?.getState();
-		if (receipt != null || state === 'completed') {
+		if (await isAcknowledged(tx, jobId, rows, state)) {
 			throw new QueueJobAlreadyAcknowledgedError();
 		}
 		if (rows.some((row) => row.state === 'deadLetter')) {
@@ -334,10 +345,9 @@ export async function retryQueueJob(deps: AdminQueueDependencies, queueType: Que
 		await deps.db.transaction(async (transaction) => {
 			const tx = transaction as MiDrizzleDatabase;
 			const rows = await lockDeliverOutbox(tx, jobId);
-			const receipt = await fetchDeliveryQueueCleanupByJobIdFromDatabase(tx, jobId);
 			const job = await deps.deliverQueue.getJob(jobId);
 			const state = await job?.getState();
-			if (receipt != null || state === 'completed') {
+			if (await isAcknowledged(tx, jobId, rows, state)) {
 				throw new QueueJobAlreadyAcknowledgedError();
 			}
 			if (rows.length > 0) {
@@ -348,12 +358,12 @@ export async function retryQueueJob(deps: AdminQueueDependencies, queueType: Que
 					await job?.promote();
 					return;
 				}
-				await job?.remove();
 				for (const row of rows) {
 					if (!(await retryDeadLetterOutboxInDatabase(tx, row.id, row.revision))) {
 						throw new QueueJobNotTerminalError();
 					}
 				}
+				await job?.remove();
 				return;
 			}
 			if (job != null) {
@@ -422,14 +432,10 @@ export async function retryQueueOutboxDeadLetter(
 			}
 			const jobId = current.externalJobId ?? `outbox-${current.id}`;
 			const job = await deps.deliverQueue.getJob(jobId);
-			if (
-				(await fetchDeliveryQueueCleanupByJobIdFromDatabase(tx, jobId)) != null ||
-				(await job?.getState()) === 'completed'
-			) {
-				return false;
-			}
+			if (await isAcknowledged(tx, jobId, [current], await job?.getState())) return false;
+			if (!(await retryDeadLetterOutboxInDatabase(tx, id, revision))) return false;
 			await job?.remove();
-			return await retryDeadLetterOutboxInDatabase(tx, id, revision);
+			return true;
 		});
 	}
 	if (outbox.queue === 'db') {
@@ -456,10 +462,7 @@ export async function abandonQueueOutboxDeadLetter(
 			}
 			const jobId = current.externalJobId ?? `outbox-${current.id}`;
 			const job = await deps.deliverQueue.getJob(jobId);
-			await enqueueDeliveryQueueCleanupInDatabase(tx, [jobId]);
-			if (!(await abandonDeadLetterOutboxInDatabase(tx, id, revision))) {
-				throw new Error('The locked delivery outbox item could not be abandoned.');
-			}
+			await settleDeliveries(tx, [id]);
 			return { job };
 		});
 		if (removed == null) return false;
