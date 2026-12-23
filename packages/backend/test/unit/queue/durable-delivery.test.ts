@@ -37,6 +37,7 @@ import {
 	createUserWithProfileAndPublickeyInDatabase,
 	fetchUserByIdOrFailFromDatabase,
 } from '@/core/user/user-store.js';
+import { createNote } from '@/core/note/note-creation-service.js';
 import { createNoteInDatabase, fetchNoteByIdFromDatabase } from '@/core/note/note-store.js';
 import { following } from '@/db/schema/following.js';
 import { createPollInDatabase, fetchPollByNoteIdOrFailFromDatabase } from '@/core/note/poll-store.js';
@@ -484,6 +485,7 @@ describe('durable delivery', () => {
 		const outboxId = await enqueueActivityBroadcastInOutbox(runtime.db, {
 			user: { id: local.id },
 			activity: { id: `${config.instance.url}/${genId()}`, type: 'Delete' },
+			visibility: 'public',
 			directRecipients: [],
 		});
 		// 宛先のジョブを登録した後、保存した行を片付ける前に止まった状態。
@@ -496,6 +498,118 @@ describe('durable delivery', () => {
 		await startWorkers();
 		await expectDeliveredOnce({ path: new URL(remote.inbox).pathname, type: 'Delete' });
 	});
+
+	test.each([
+		{ visibility: 'public', renote: false, audience: ['follower', 'relay'] },
+		{ visibility: 'home', renote: false, audience: ['follower'] },
+		{ visibility: 'followers', renote: false, audience: ['follower'] },
+		{ visibility: 'followers', renote: true, audience: ['follower'] },
+		{ visibility: 'specified', renote: false, audience: ['visibleUser'] },
+	] as const)(
+		'投稿の削除は、投稿を配った相手に届く ($visibility, リノート: $renote)',
+		async ({ visibility, renote, audience }) => {
+			const local = await createLocalUser();
+			const [author, follower, visibleUser] = [
+				await createRemoteUser(),
+				await createRemoteUser(),
+				await createRemoteUser(),
+			];
+			await operations['投稿の削除']!(local, follower);
+			const relayInbox = `http://127.0.0.1:${receiverPort}/relay-${genId()}`;
+			await createRelayInDatabase(runtime.db, { id: genId(), inbox: relayInbox, status: 'accepted' });
+			const targetId = genId();
+			await createNoteInDatabase(runtime.db, {
+				id: targetId,
+				userId: author.id,
+				userHost: author.host,
+				uri: `${author.uri}/notes/${targetId}`,
+				text: 'target',
+				visibility: 'public',
+			});
+			const noteId = genId();
+			await createNoteInDatabase(runtime.db, {
+				id: noteId,
+				userId: local.id,
+				visibility,
+				visibleUserIds: visibility === 'specified' ? [visibleUser.id] : [],
+				...(renote
+					? { renoteId: targetId, renoteUserId: author.id, renoteUserHost: author.host }
+					: { text: 'reply', replyId: targetId, replyUserId: author.id, replyUserHost: author.host }),
+			});
+			await handleApiNotesDelete(
+				{ ...deps, ...outage },
+				local,
+				{ noteId },
+				contractErrors(notesContracts['notes/delete']),
+			);
+			await startWorkers();
+			const inboxes = { follower: follower.inbox, relay: relayInbox, visibleUser: visibleUser.inbox };
+			const expected = [author.inbox, ...audience.map((name) => inboxes[name])];
+			await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(expected.length), { timeout: 15_000 });
+			await delay(2200);
+			expect(received.map(({ path }) => path).sort()).toEqual(expected.map((inbox) => new URL(inbox).pathname).sort());
+			expect(new Set(received.map(({ activity }) => activity.type))).toEqual(new Set([renote ? 'Undo' : 'Delete']));
+		},
+	);
+
+	test.each(['public', 'home', 'followers', 'specified'] as const)(
+		'投稿の削除は、投稿の作成と同じ相手に届く (%s)',
+		async (visibility) => {
+			const local = await createLocalUser();
+			const [follower, mentioned, visibleUser, author] = [
+				await createRemoteUser(),
+				await createRemoteUser(),
+				await createRemoteUser(),
+				await createRemoteUser(),
+			];
+			await createFollowingInDatabase(runtime.db, {
+				id: genId(),
+				followerId: follower.id,
+				followeeId: local.id,
+				followerHost: follower.host,
+				followerInbox: follower.inbox,
+			});
+			const targetId = genId();
+			await createNoteInDatabase(runtime.db, {
+				id: targetId,
+				userId: author.id,
+				userHost: author.host,
+				uri: `${author.uri}/notes/${targetId}`,
+				text: 'target',
+				visibility: 'public',
+			});
+			await startWorkers();
+			const created = await createNote(deps, local, {
+				text: 'reply',
+				visibility,
+				visibleUsers: visibility === 'specified' ? [visibleUser] : [],
+				reply: await fetchNoteByIdFromDatabase(runtime.db, targetId),
+				apMentions: [mentioned],
+				files: [],
+				localOnly: false,
+				createdAt: null,
+				renote: null,
+				poll: null,
+				cw: null,
+				channel: null,
+				reactionAcceptance: null,
+			});
+			/** 新しい配送が来なくなるまで待ち、届いた相手を返す。 */
+			const audience = async (type: string) => {
+				await vi.waitFor(() => expect(received.some(({ activity }) => activity.type === type)).toBe(true), {
+					timeout: 15_000,
+				});
+				await delay(2200);
+				return received
+					.filter(({ activity }) => activity.type === type)
+					.map(({ path }) => path)
+					.sort();
+			};
+			const createdFor = await audience('Create');
+			await handleApiNotesDelete(deps, local, { noteId: created.id }, contractErrors(notesContracts['notes/delete']));
+			expect(await audience('Delete')).toEqual(createdFor);
+		},
+	);
 
 	test('投稿の削除は、配る前にフォロワーとリレーが入れ替わっても、削除した時点の相手へ届く', async () => {
 		const local = await createLocalUser();

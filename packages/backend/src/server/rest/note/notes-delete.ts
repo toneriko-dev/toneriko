@@ -60,7 +60,12 @@ export async function deleteNote(
 			? await Promise.all([
 					renderNoteDeleteOrUndoAnnounceActivity(deps, note, user),
 					resolveMentionedAndInvolvedRemoteUsers(deps, note),
-				]).then(([activity, directRecipients]) => ({ user: { id: user.id }, activity, directRecipients }))
+				]).then(([activity, directRecipients]) => ({
+					user: { id: user.id },
+					activity,
+					visibility: note.visibility,
+					directRecipients,
+				}))
 			: null;
 
 	void deps.chartWriters.notesChart.update(note, false);
