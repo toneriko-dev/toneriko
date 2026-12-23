@@ -29,6 +29,13 @@
       "when": 1797955778067,
       "tag": "0003_truncate_user_emojis",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797989008179,
+      "tag": "0004_daffy_tusk",
+      "breakpoints": true
     }
   ]
 }

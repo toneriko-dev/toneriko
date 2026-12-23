@@ -8,6 +8,12 @@ import { CONTEXT } from '@/core/activitypub/misc/contexts.js';
 import { ApRequestCreator } from '@/core/activitypub/ap-request.js';
 import { shouldOmitOutgoingReplyReference } from '@/core/activitypub/interop/reply.js';
 import { queueRetentionOptions } from '@/core/queue/const.js';
+import {
+	enqueueInlineDbJobInOutbox,
+	publishAfterCommit,
+	runInlineDbOutboxJobs,
+} from '@/core/queue/queue-outbox-store.js';
+import type { InlineDbOutboxJob } from '@/core/queue/queue-outbox-store.js';
 import { createJsonLd } from '@/core/activitypub/json-ld.js';
 import { createDeliverJob, enqueueDeliverJob } from '@/core/queue/deliver-queue.js';
 import type { IActivity } from '@/core/activitypub/type.js';
@@ -35,6 +41,7 @@ import type { HttpRequestService } from '@/core/net/http-request-service.js';
 import { createMfmService } from '@/core/mfm/mfm-service.js';
 import type { Config } from '@/config.js';
 import { deepClone } from '@/misc/clone.js';
+import { genId } from '@/misc/id/gen-id.js';
 import { parseId } from '@/misc/id/parse-id.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { MiMeta } from '@/models/entities.js';
@@ -43,7 +50,7 @@ import type { MiEmoji } from '@/models/Emoji.js';
 import type { IMentionedRemoteUsers, MiNote } from '@/models/Note.js';
 import { parseMfmCached } from '@/misc/mfm-parse-cache.js';
 import type { MiUser } from '@/models/User.js';
-import type { DeliverJobData } from '@/core/queue/types.js';
+import type { DbBroadcastActivityJobData, DeliverJobData } from '@/core/queue/types.js';
 
 export type NoteApDependencies = {
 	config: Pick<Config, 'instance' | 'queues' | 'media'>;
@@ -350,7 +357,7 @@ export async function deliverNoteActivity(
 	author: { id: MiUser['id'] },
 	render: ActivityRenderer,
 	options: {
-		directRecipients: MiUser[];
+		directRecipients: Pick<MiUser, 'inbox' | 'sharedInbox'>[];
 		deliverToFollowers: boolean;
 		jobIdPrefix?: string;
 	},
@@ -412,6 +419,55 @@ export async function deliverNoteActivity(
 			},
 		})),
 	);
+}
+
+/**
+ * 元の投稿などを消す transaction で、組み立て済みの activity を配る予定を保存する。
+ * 宛先のうちフォロワーとリレーは、件数が多くても保存と応答を遅らせないよう実行時に読む。
+ */
+export async function enqueueActivityBroadcastInOutbox(
+	db: MiDrizzleDatabase,
+	broadcast: Omit<DbBroadcastActivityJobData, 'deliveryId'>,
+): Promise<BroadcastOutboxJob> {
+	const data: DbBroadcastActivityJobData = { ...broadcast, deliveryId: genId() };
+	const job = await enqueueInlineDbJobInOutbox(db, 'broadcastActivity', data, {
+		attempts: 12,
+		backoff: { type: 'exponential', delay: 1000 },
+		removeOnComplete: true,
+		removeOnFail: false,
+	});
+	return { job, data };
+}
+
+type BroadcastOutboxJob = { job: InlineDbOutboxJob; data: DbBroadcastActivityJobData };
+
+/** 予定を保存した transaction の確定後に呼ぶ。 */
+export function publishActivityBroadcastAfterCommit(
+	deps: RelayDeliverDependencies,
+	{ job, data }: BroadcastOutboxJob,
+): void {
+	publishAfterCommit(`activity broadcast ${job.outboxId}`, async () => {
+		await runInlineDbOutboxJobs(deps.db, [job], async (db) => {
+			await handleQueueBroadcastActivity({ ...deps, db }, data);
+		});
+	});
+}
+
+export async function handleQueueBroadcastActivity(
+	deps: RelayDeliverDependencies,
+	data: DbBroadcastActivityJobData,
+): Promise<void> {
+	// 送信者が削除済みなら署名できない。アカウントの Delete が、投稿の削除も相手に伝える。
+	const user = await fetchUserByIdFromDatabase(deps.db, data.user.id);
+	if (user == null || user.host != null) return;
+
+	const activity = renderOnce(() => data.activity);
+	await deliverNoteActivity(deps, user, activity, {
+		directRecipients: data.directInboxes,
+		deliverToFollowers: true,
+		jobIdPrefix: `broadcast-${data.deliveryId}`,
+	});
+	await deliverToRelays(deps, { id: user.id, host: null }, activity, `broadcast-relay-${data.deliveryId}`);
 }
 
 export async function resolveRemoteRecipient(deps: NoteApDependencies, userId: MiUser['id']): Promise<MiUser | null> {

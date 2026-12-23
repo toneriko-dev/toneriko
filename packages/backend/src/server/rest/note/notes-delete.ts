@@ -15,15 +15,15 @@ import {
 } from '@/core/note/note-store.js';
 import { fetchUserByIdOrFailFromDatabase } from '@/core/user/user-store.js';
 import { misskeyId } from '@/misc/zod-params.js';
+import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { MiNote } from '@/models/Note.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
 import { ApiError } from '../error.js';
 import type { NoteStreamPublisher } from '../../../core/events.js';
 import {
-	deliverNoteActivity,
-	deliverToRelays,
+	enqueueActivityBroadcastInOutbox,
+	publishActivityBroadcastAfterCommit,
 	renderNoteDeleteOrUndoAnnounceActivity,
-	renderOnce,
 	resolveMentionedAndInvolvedRemoteUsers,
 } from '../../../core/activitypub/notes-ap.js';
 import type { RelayDeliverDependencies } from '../../../core/activitypub/notes-ap.js';
@@ -54,20 +54,18 @@ export async function deleteNote(
 
 	deps.publishNoteStream?.(note, 'deleted', { deletedAt });
 
-	if (user.host == null && !note.localOnly) {
-		// アクティビティ生成の失敗は削除を失敗させ、ネットワーク配送だけをバックグラウンドで行う。
-		const rendered = await renderNoteDeleteOrUndoAnnounceActivity(deps, note, user);
-		const activity = renderOnce(() => rendered);
-		(async () => {
-			const directRecipients = await resolveMentionedAndInvolvedRemoteUsers(deps, note);
-			await deliverNoteActivity(deps, user, activity, {
-				directRecipients,
-				deliverToFollowers: true,
-			});
-
-			void deliverToRelays(deps, { id: user.id, host: null }, activity).catch(() => {});
-		})().catch(() => {});
-	}
+	// 削除後は activity の材料と、返信・リノートした相手を読めない。組み立ての失敗は削除を失敗させる。
+	const broadcast =
+		user.host == null && !note.localOnly
+			? await Promise.all([
+					renderNoteDeleteOrUndoAnnounceActivity(deps, note, user),
+					resolveMentionedAndInvolvedRemoteUsers(deps, note),
+				]).then(([activity, recipients]) => ({
+					user: { id: user.id },
+					activity,
+					directInboxes: recipients.map(({ inbox, sharedInbox }) => ({ inbox, sharedInbox })),
+				}))
+			: null;
 
 	void deps.chartWriters.notesChart.update(note, false);
 	if (deps.meta.enableChartsForRemoteUser || user.host == null) {
@@ -85,7 +83,12 @@ export async function deleteNote(
 			.catch(() => {});
 	}
 
-	await deleteNoteAndDecrementParentRepliesCountFromDatabase(deps.db, note.id, user.id);
+	const broadcastJob = await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		const deleted = await deleteNoteAndDecrementParentRepliesCountFromDatabase(tx, note.id, user.id);
+		return deleted && broadcast != null ? await enqueueActivityBroadcastInOutbox(tx, broadcast) : null;
+	});
+	if (broadcastJob != null) publishActivityBroadcastAfterCommit(deps, broadcastJob);
 
 	if (deleter && note.userId !== deleter.id) {
 		const noteOwner = await fetchUserByIdOrFailFromDatabase(deps.db, note.userId);

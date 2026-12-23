@@ -71,6 +71,7 @@ import type { DbJobData, DbJobName } from '@/core/queue/types.js';
 import { handleQueueUserSuspensionPostEffects } from '@/server/rest/admin/admin-user-suspension.js';
 import { handleQueueAcceptAllFollowRequests } from '@/server/rest/account/account-update.js';
 import type { AdminUserSuspensionDependencies } from '@/server/rest/admin/admin-user-suspension.js';
+import { handleQueueBroadcastActivity } from '@/core/activitypub/notes-ap.js';
 import { handleQueueNotePostCreate } from '@/core/note/note-creation-service.js';
 
 export type QueueShellDependencies = QueueWebhookDeliverDependencies &
@@ -544,6 +545,7 @@ export function createQueueWorkers(
 		deleteAccount: (job) => handleQueueDeleteAccount(deps, job.data),
 		userSuspensionPostEffects: (job) => handleQueueUserSuspensionPostEffects(deps, job.data),
 		acceptAllFollowRequests: (job) => handleQueueAcceptAllFollowRequests(deps, job.data),
+		broadcastActivity: (job) => handleQueueBroadcastActivity(deps, job.data),
 		notePostCreate: (job) => {
 			if (job.id?.startsWith('outbox-') && (job.data.stage === 'fanout' || job.data.stage === 'antennas')) {
 				return runQueuedDbOutboxJob(

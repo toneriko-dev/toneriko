@@ -670,11 +670,9 @@ describe('queue outbox', () => {
 			},
 			{ removeOnComplete: true },
 		);
-		const deliveryId = await enqueueDeliverJobInOutbox(
-			runtime.db,
-			deliveryInput('queue-outbox-failed-user'),
+		const deliveryId = await enqueueDeliverJobInOutbox(runtime.db, deliveryInput('queue-outbox-failed-user'), {
 			coordinatorId,
-		);
+		});
 		const deliveryJobId = `outbox-${deliveryId}`;
 
 		const failingWorker = new Bull.Worker(
@@ -736,11 +734,9 @@ describe('queue outbox', () => {
 			{ user: { id: 'queue-outbox-acknowledgement-user' }, soft: false },
 			{ removeOnComplete: true },
 		);
-		const deliveryId = await enqueueDeliverJobInOutbox(
-			runtime.db,
-			deliveryInput('queue-outbox-acknowledgement-user'),
+		const deliveryId = await enqueueDeliverJobInOutbox(runtime.db, deliveryInput('queue-outbox-acknowledgement-user'), {
 			coordinatorId,
-		);
+		});
 		const jobId = `outbox-${deliveryId}`;
 		const coordinatorJobId = `outbox-${coordinatorId}`;
 		const effectKey = `outbox-acknowledgement-effect-${deliveryId}`;

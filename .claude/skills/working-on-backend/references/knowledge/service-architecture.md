@@ -26,6 +26,8 @@ transaction 内の操作を通常の `deps.db` に戻すと原子性を失う。
 
 [queue-outbox-store.ts](../../../../../packages/backend/src/core/queue/queue-outbox-store.ts) と各 queue handler で、永続化、queue 投入、実処理、完了記録を区別する。job ID だけで外部副作用が一度になるとはみなさない。リース失効や途中失敗の後で再実行されても、配送先・削除対象・最終状態が契約を満たすことを確認する。
 
+操作の結果を相手のサーバーへ伝える配送は、状態の変更と同じ transaction で保存する。宛先が 1 つなら `commitWithDeliveries`、フォロワーやリレーへ配るなら [notes-ap.ts](../../../../../packages/backend/src/core/activitypub/notes-ap.ts) の `enqueueActivityBroadcastInOutbox` を使う。フォローと解除のように打ち消し合う操作には `orderingKey` を付け、再試行を待つ古い操作が後から届くのを防ぐ。
+
 投稿の outbox 対象ステージと analytics は同じ完了保証ではない。後処理を移す場合は、加算の二重計上、未処理の喪失、応答後の無制限な並行書込みを確認する。成功応答が外部配送完了まで保証するという説明を加えない。
 
 公開範囲を変える処理では、配送先だけでなく取得・packing・cache・streaming からの漏洩も対象にする。検証先は [backend 検証](backend-testing.md)。

@@ -722,25 +722,26 @@ export async function deleteNotesByIdsFromDatabase(db: MiDrizzleDatabase, ids: M
 	await db.delete(note).where(inArray(note.id, ids));
 }
 
+/** 行を削除したら true。並行した削除で既に消えていれば false。 */
 export async function deleteNoteAndDecrementParentRepliesCountFromDatabase(
 	db: MiDrizzleDatabase,
 	id: MiNote['id'],
 	userId: MiUser['id'],
-): Promise<void> {
-	await db.transaction(async (tx) => {
+): Promise<boolean> {
+	return await db.transaction(async (tx) => {
 		const [deleted] = await tx
 			.delete(note)
 			.where(and(eq(note.id, id), eq(note.userId, userId)))
 			.returning({ replyId: note.replyId });
 
-		if (deleted?.replyId == null) {
-			return;
+		if (deleted == null) return false;
+		if (deleted.replyId != null) {
+			await tx
+				.update(note)
+				.set({ repliesCount: sql`${note.repliesCount} - 1` })
+				.where(eq(note.id, deleted.replyId));
 		}
-
-		await tx
-			.update(note)
-			.set({ repliesCount: sql`${note.repliesCount} - 1` })
-			.where(eq(note.id, deleted.replyId));
+		return true;
 	});
 }
 

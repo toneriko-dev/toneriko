@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { and, desc, eq, getTableName, inArray, lt, or, sql } from 'drizzle-orm';
+import { aliasedTable, and, desc, eq, getTableName, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
 import { defineQueryPlan } from '@/db/prepared.js';
 import type * as Bull from 'bullmq';
 import type * as Redis from 'ioredis';
@@ -19,6 +19,8 @@ import type {
 } from '@/db/schema/queue-outbox.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import { genId } from '@/misc/id/gen-id.js';
+import { promiseLimit } from '@/misc/promise-limit.js';
+import { trackPromise } from '@/misc/promise-tracker.js';
 import { QUEUE } from '@/core/queue/const.js';
 import type { DbJobMap, DeliverJobBulkInput, DeliverJobData } from '@/core/queue/types.js';
 
@@ -34,6 +36,7 @@ type OutboxDbJobName =
 	| 'deleteDriveFile'
 	| 'userSuspensionPostEffects'
 	| 'acceptAllFollowRequests'
+	| 'broadcastActivity'
 	| 'notePostCreate';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -175,6 +178,22 @@ function parseDbJobData(name: OutboxDbJobName, value: SerializedDbJobData): DbJo
 			return isRecord(value['user']) && typeof value['user']['id'] === 'string'
 				? (value as DbJobMap['acceptAllFollowRequests'])
 				: null;
+		case 'broadcastActivity': {
+			const directInboxes = value['directInboxes'];
+			return typeof value['deliveryId'] === 'string' &&
+				isRecord(value['user']) &&
+				typeof value['user']['id'] === 'string' &&
+				isRecord(value['activity']) &&
+				Array.isArray(directInboxes) &&
+				directInboxes.every(
+					(recipient) =>
+						isRecord(recipient) &&
+						(recipient['inbox'] === null || typeof recipient['inbox'] === 'string') &&
+						(recipient['sharedInbox'] === null || typeof recipient['sharedInbox'] === 'string'),
+				)
+				? (value as DbJobMap['broadcastActivity'])
+				: null;
+		}
 		case 'notePostCreate':
 			return typeof value['noteId'] === 'string' &&
 				typeof value['silent'] === 'boolean' &&
@@ -219,6 +238,7 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			'deleteDriveFile',
 			'userSuspensionPostEffects',
 			'acceptAllFollowRequests',
+			'broadcastActivity',
 			'notePostCreate',
 		].includes(row.name)
 	) {
@@ -284,6 +304,8 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			return { name, data: parsedData as DbJobMap['userSuspensionPostEffects'], opts };
 		case 'acceptAllFollowRequests':
 			return { name, data: parsedData as DbJobMap['acceptAllFollowRequests'], opts };
+		case 'broadcastActivity':
+			return { name, data: parsedData as DbJobMap['broadcastActivity'], opts };
 		case 'notePostCreate':
 			return { name, data: parsedData as DbJobMap['notePostCreate'], opts };
 		default:
@@ -742,7 +764,14 @@ export async function runQueuedDbOutboxJob(
 export async function enqueueDeliverJobInOutbox(
 	db: MiDrizzleDatabase,
 	job: DeliverJobInput,
-	coordinatorId?: string,
+	options: {
+		coordinatorId?: string;
+		/**
+		 * 同じ相手への打ち消し合う操作 (フォローと解除など) に共通の値。最後の操作だけを、前の送信が終わってから送る。
+		 * 状態を変える transaction で、対象の行をロックした後に登録する。
+		 */
+		orderingKey?: string;
+	} = {},
 ): Promise<string> {
 	const id = genId();
 	await db.insert(queueOutbox).values({
@@ -750,7 +779,10 @@ export async function enqueueDeliverJobInOutbox(
 		queue: QUEUE.DELIVER,
 		name: 'deliver',
 		kind: 'job',
-		coordinatorId,
+		coordinatorId: options.coordinatorId,
+		orderingKey: options.orderingKey,
+		// 既定値の CURRENT_TIMESTAMP は transaction の開始時刻で、ロックを待つと操作の順と逆になる。
+		...(options.orderingKey == null ? {} : { createdAt: sql`clock_timestamp()` }),
 		data: { name: job.name, data: job.data },
 		opts: job.opts ?? {},
 		externalJobId: `outbox-${id}`,
@@ -800,6 +832,50 @@ export async function enqueueAccountDeleteCoordinatorInOutbox(
 	return id;
 }
 
+// 即時発行は接続を 1 本ずつ使うので、キューの応答が遅いときに接続を使い切らない数に抑える。
+// 待つ間にリースが切れた行は、ポーリングが引き継ぐ。
+const EAGER_PUBLICATION_CONCURRENCY = 4;
+const limitEagerPublication = promiseLimit<void>(EAGER_PUBLICATION_CONCURRENCY);
+
+/** 確定済みの行の発行を、応答を待たせずに始める。失敗した行は SQL に残り、ポーリングで回復する。 */
+export function publishAfterCommit(label: string, publish: () => Promise<unknown>): void {
+	trackPromise(
+		limitEagerPublication(async () => {
+			await publish();
+		}).catch((error) => {
+			console.error(`Failed to eagerly publish ${label}`, error);
+		}),
+	);
+}
+
+export type DeliveryEnqueuer = (job: DeliverJobInput | null, options?: { orderingKey?: string }) => Promise<void>;
+
+/**
+ * 状態の変更と、それを相手に伝える配送の予定を、同じ transaction で確定する。
+ * `deps.db` には transaction ではない接続を渡す。確定前の行は発行できない。
+ */
+export async function commitWithDeliveries<T>(
+	deps: { db: MiDrizzleDatabase; deliverQueue: DeliverQueue },
+	task: (db: MiDrizzleDatabase, enqueueDelivery: DeliveryEnqueuer) => Promise<T>,
+): Promise<T> {
+	const outboxIds: string[] = [];
+	const result = await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		return await task(tx, async (job, options) => {
+			if (job != null) outboxIds.push(await enqueueDeliverJobInOutbox(tx, job, options));
+		});
+	});
+	if (outboxIds.length > 0) {
+		publishAfterCommit(`deliveries ${outboxIds.join(', ')}`, async () => {
+			for (const outboxId of outboxIds) {
+				const { rows, leaseToken } = await claimReadyRows(deps.db, outboxId);
+				await publishClaimedDeliverRows(deps.db, deps.deliverQueue, rows, leaseToken);
+			}
+		});
+	}
+	return result;
+}
+
 export async function publishDbOutboxRowEagerly(
 	db: MiDrizzleDatabase,
 	dbQueue: DbQueue,
@@ -838,6 +914,12 @@ async function claimReadyRows(db: MiDrizzleDatabase, outboxId?: string): Promise
 			OR NOT EXISTS (
 				SELECT 1 FROM "queue_outbox" AS child
 				WHERE child."coordinatorId" = ${queueOutbox.id}
+			)
+		) AND (
+			${queueOutbox.orderingKey} IS NULL
+			OR NOT EXISTS (
+				SELECT 1 FROM "queue_outbox" AS sibling
+				WHERE sibling."orderingKey" = ${queueOutbox.orderingKey} AND sibling."id" <> ${queueOutbox.id}
 			)
 		)`,
 				),
@@ -1029,6 +1111,100 @@ async function markDeadLetter(
 		.where(claimedWhere(ids, claimedState, leaseToken));
 }
 
+/** 検査済みの配送行を発行する。発行した件数を返す。 */
+async function publishClaimedDeliverRows(
+	db: MiDrizzleDatabase,
+	deliverQueue: DeliverQueue,
+	rows: QueueOutboxRow[],
+	leaseToken: string,
+): Promise<number> {
+	if (rows.length === 0) return 0;
+	const ids = rows.map((row) => row.id);
+	try {
+		return await withOutboxClaim(db, ids, 'publishing', leaseToken, async (tx, owned) => {
+			await addDeliverJobs(
+				deliverQueue,
+				owned.map((row) => parseDeliverOutboxJob(row)!),
+			);
+			await tx
+				.update(queueOutbox)
+				.set({
+					state: 'published',
+					availableAt: new Date(Date.now() + 1000),
+					pollIntervalMs: 1000,
+					leaseToken: null,
+					leaseExpiresAt: null,
+					lastError: null,
+					updatedAt: new Date(),
+					revision: sql`${queueOutbox.revision} + 1`,
+				})
+				.where(
+					claimedWhere(
+						owned.map((row) => row.id),
+						'publishing',
+						leaseToken,
+					),
+				);
+		});
+	} catch (error) {
+		await releaseDbOutboxJobs(
+			db,
+			ids.map((outboxId) => ({ outboxId, leaseToken })),
+			error,
+			1000,
+		);
+		return 0;
+	}
+}
+
+/**
+ * 同じ orderingKey の新しい操作に置き換わった配送を取り除く。
+ * 再試行待ちの古い操作が、新しい操作の後に相手へ届くのを防ぐ。送信中のジョブはキューのロックで削除できないので、
+ * その試行が終わるまで残り、新しい操作の発行も待つ (claimReadyRows)。
+ */
+async function removeSupersededDeliveries(db: MiDrizzleDatabase, deliverQueue: DeliverQueue): Promise<void> {
+	// 新しい操作は発行されるまで ready に留まるので、件数の少ない ready の行から探す。
+	const older = aliasedTable(queueOutbox, 'older');
+	const candidates = await db
+		.selectDistinct({ id: older.id })
+		.from(queueOutbox)
+		.innerJoin(older, eq(older.orderingKey, queueOutbox.orderingKey))
+		.where(
+			and(
+				eq(queueOutbox.state, 'ready'),
+				isNotNull(queueOutbox.orderingKey),
+				sql`(${older.createdAt}, ${older.id}) < (${queueOutbox.createdAt}, ${queueOutbox.id})`,
+			),
+		)
+		.limit(READY_BATCH_SIZE);
+	if (candidates.length === 0) return;
+	await db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		const rows = await tx
+			.select()
+			.from(queueOutbox)
+			.where(
+				and(
+					inArray(
+						queueOutbox.id,
+						candidates.map((candidate) => candidate.id),
+					),
+					sql`(${queueOutbox.leaseExpiresAt} IS NULL OR ${queueOutbox.leaseExpiresAt} <= CURRENT_TIMESTAMP)`,
+				),
+			)
+			.for('update', { skipLocked: true });
+		// 削除できない間は行を残し、次のポーリングでやり直す。存在しないジョブの削除は成功として返る。
+		const removals = await Promise.allSettled(
+			rows.map(async (row) => await deliverQueue.remove(outboxJobId(row), { removeChildren: false })),
+		);
+		const removedIds = rows.flatMap((row, index) => {
+			const removal = removals[index]!;
+			return removal.status === 'fulfilled' && removal.value === 1 ? [row.id] : [];
+		});
+		if (removedIds.length > 0) await tx.delete(queueOutbox).where(inArray(queueOutbox.id, removedIds));
+	});
+}
+
 async function dispatchReadyOutbox(
 	db: MiDrizzleDatabase,
 	dbQueue: DbQueue,
@@ -1039,14 +1215,14 @@ async function dispatchReadyOutbox(
 		return 0;
 	}
 
-	const deliverRows: { row: QueueOutboxRow; job: DeliverJobBulkInput }[] = [];
+	const deliverRows: QueueOutboxRow[] = [];
 	const dbRows: { row: QueueOutboxRow; job: DbJobBulkInput }[] = [];
 	const invalidIds: string[] = [];
 	for (const row of rows) {
 		if (row.queue === QUEUE.DELIVER) {
 			const job = parseDeliverOutboxJob(row);
 			if (job != null) {
-				deliverRows.push({ row, job });
+				deliverRows.push(row);
 				continue;
 			}
 		} else if (row.queue === QUEUE.DB) {
@@ -1062,44 +1238,7 @@ async function dispatchReadyOutbox(
 		message: 'Queue outbox payload is invalid',
 	});
 
-	let dispatched = 0;
-	if (deliverRows.length > 0) {
-		const ids = deliverRows.map(({ row }) => row.id);
-		try {
-			dispatched += await withOutboxClaim(db, ids, 'publishing', leaseToken, async (tx, owned) => {
-				await addDeliverJobs(
-					deliverQueue,
-					owned.map((row) => parseDeliverOutboxJob(row)!),
-				);
-				await tx
-					.update(queueOutbox)
-					.set({
-						state: 'published',
-						availableAt: new Date(Date.now() + 1000),
-						pollIntervalMs: 1000,
-						leaseToken: null,
-						leaseExpiresAt: null,
-						lastError: null,
-						updatedAt: new Date(),
-						revision: sql`${queueOutbox.revision} + 1`,
-					})
-					.where(
-						claimedWhere(
-							owned.map((row) => row.id),
-							'publishing',
-							leaseToken,
-						),
-					);
-			});
-		} catch (error) {
-			await releaseDbOutboxJobs(
-				db,
-				ids.map((outboxId) => ({ outboxId, leaseToken })),
-				error,
-				1000,
-			);
-		}
-	}
+	let dispatched = await publishClaimedDeliverRows(db, deliverQueue, deliverRows, leaseToken);
 
 	dispatched += await publishClaimedDbRows(
 		db,
@@ -1293,6 +1432,7 @@ export async function dispatchQueueOutbox(
 		rows: rows.filter((row) => row.queue === QUEUE.DB),
 		leaseToken,
 	});
+	await removeSupersededDeliveries(db, deliverQueue);
 	return await dispatchReadyOutbox(db, dbQueue, deliverQueue);
 }
 
