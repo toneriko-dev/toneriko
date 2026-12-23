@@ -4,7 +4,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { aliasedTable, and, asc, desc, eq, getTableName, gt, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
+import { aliasedTable, and, desc, eq, getTableName, gt, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
 import { defineQueryPlan } from '@/db/prepared.js';
 import { UnrecoverableError } from 'bullmq';
 import type * as Bull from 'bullmq';
@@ -22,8 +22,10 @@ import type {
 	QueueOutboxRow,
 } from '@/db/schema/queue-outbox.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
+import type { MiNote } from '@/models/Note.js';
 import { acquireAdvisoryTransactionLockInDatabase } from '@/misc/db-advisory-lock.js';
 import { genId } from '@/misc/id/gen-id.js';
+import { noteVisibilities } from '@/types.js';
 import { trackPromise } from '@/misc/promise-tracker.js';
 import { QUEUE } from '@/core/queue/const.js';
 import type { DbBroadcastActivityData, DbJobMap, DeliverJobBulkInput, DeliverJobData } from '@/core/queue/types.js';
@@ -106,7 +108,7 @@ type SerializedDeliverData = Record<string, unknown> & {
 	to?: unknown;
 	isSharedInbox?: unknown;
 	skipIfSenderDeleted?: unknown;
-	noteGuard?: unknown;
+	question?: unknown;
 	userStateGuard?: unknown;
 	followStateGuard?: unknown;
 };
@@ -162,8 +164,7 @@ export function parseBroadcastActivityData(value: unknown): DbBroadcastActivityD
 		isRecord(value['activity']) &&
 		isInboxList(value['inboxes']) &&
 		isInboxList(value['sharedInboxes']) &&
-		isInboxList(value['relayInboxes']) &&
-		(value['orderingGroup'] === undefined || typeof value['orderingGroup'] === 'string')
+		isInboxList(value['relayInboxes'])
 		? (value as DbBroadcastActivityData)
 		: null;
 }
@@ -427,12 +428,22 @@ function parseDeliverOutboxJob(row: QueueOutboxRow): DeliverJobBulkInput | null 
 		};
 	}
 
-	let noteGuard: DeliverJobData['noteGuard'];
-	if (data.noteGuard !== undefined) {
-		const guard = data.noteGuard;
-		if (!isRecord(guard) || typeof guard['noteId'] !== 'string' || typeof guard['publicOnly'] !== 'boolean')
+	let question: DeliverJobData['question'];
+	if (data.question !== undefined) {
+		const guard = data.question;
+		if (
+			!isRecord(guard) ||
+			typeof guard['noteId'] !== 'string' ||
+			!noteVisibilities.includes(guard['visibility'] as MiNote['visibility']) ||
+			typeof guard['toRelay'] !== 'boolean'
+		) {
 			return null;
-		noteGuard = { noteId: guard['noteId'], publicOnly: guard['publicOnly'] };
+		}
+		question = {
+			noteId: guard['noteId'],
+			visibility: guard['visibility'] as MiNote['visibility'],
+			toRelay: guard['toRelay'],
+		};
 	}
 
 	return {
@@ -446,7 +457,7 @@ function parseDeliverOutboxJob(row: QueueOutboxRow): DeliverJobBulkInput | null 
 			...(data.skipIfSenderDeleted === undefined ? {} : { skipIfSenderDeleted: data.skipIfSenderDeleted }),
 			...(userStateGuard == null ? {} : { userStateGuard }),
 			...(followStateGuard == null ? {} : { followStateGuard }),
-			...(noteGuard == null ? {} : { noteGuard }),
+			...(question == null ? {} : { question }),
 		},
 		opts: {
 			...(opts.attempts === undefined ? {} : { attempts: opts.attempts }),
@@ -534,34 +545,29 @@ export async function enqueueDbJobInOutbox<K extends OutboxDbJobName>(
 	name: K,
 	data: OutboxDbDataMap[K],
 	opts: Bull.BulkJobOptions,
-	/**
-	 * 同じ key の仕事を 1 つずつ順に実行する。subject も同じなら、まだ実行していない古い仕事は新しい仕事に置き換える。
-	 * 途中の仕事を省けないときは、subject を null にする。
-	 */
-	ordering?: { key: string; subject: string | null },
+	/** 同じ key の仕事を 1 つずつ順に実行する。subject も同じなら、まだ実行していない古い仕事は新しい仕事に置き換える。 */
+	ordering?: { key: string; subject: string },
 ): Promise<string> {
 	const id = genId();
 	if (ordering != null) {
 		await lockOrderingKey(db, ordering.key);
-		if (ordering.subject != null) {
-			// 発行の前なら、行を消すだけで置き換えられる。発行済みの古い仕事は removeSupersededDeliveries が取り除く。
-			await db.delete(queueOutbox).where(
-				inArray(
-					queueOutbox.id,
-					db
-						.select({ id: queueOutbox.id })
-						.from(queueOutbox)
-						.where(
-							and(
-								eq(queueOutbox.orderingKey, ordering.key),
-								eq(queueOutbox.orderingSubject, ordering.subject),
-								eq(queueOutbox.state, 'ready'),
-							),
-						)
-						.for('update', { skipLocked: true }),
-				),
-			);
-		}
+		// 発行の前なら、行を消すだけで置き換えられる。発行済みの古い仕事は removeSupersededDeliveries が取り除く。
+		await db.delete(queueOutbox).where(
+			inArray(
+				queueOutbox.id,
+				db
+					.select({ id: queueOutbox.id })
+					.from(queueOutbox)
+					.where(
+						and(
+							eq(queueOutbox.orderingKey, ordering.key),
+							eq(queueOutbox.orderingSubject, ordering.subject),
+							eq(queueOutbox.state, 'ready'),
+						),
+					)
+					.for('update', { skipLocked: true }),
+			),
+		);
 	}
 	await db.insert(queueOutbox).values({
 		id,
@@ -894,8 +900,6 @@ export async function enqueueDeliverJobInOutbox(
  * 2. 発行するのは、失敗が確定した行を除いて先頭の行だけ。
  * 3. 対象が同じ新しい行があれば、古い行は発行も再試行もせずに消す。発行済みのジョブも、送信を始める前に確かめる。
  * 4. 失敗が確定した行の再試行は、新しい行と食い違うならしない。後ろに終わっていない行があれば、末尾に並び直す。
- *    ピン留めと、宛先ごとの配送を作る DB の仕事は、並び直さない。後ろに終わっていない行がある間は再試行を断り、
- *    後ろの行が先に進むときに、失敗した行も元の順番で片付ける (replayPinnedChanges、takeFailedBroadcastsFromOutbox)。
  * 5. リクエストを送る直前に、ジョブのロックを延長してから、行が残っていて新しい行がないことを確かめる。
  *    3 の削除はロックがある間は待つので、確かめた後に登録された行が、送信中の行を追い越すことはない。
  *
@@ -914,23 +918,8 @@ async function lockOrderingKey(db: MiDrizzleDatabase, orderingKey: string): Prom
 function isOutdatedBy(older: QueueOutboxRow, newer: QueueOutboxRow): boolean {
 	return (
 		(older.orderingSubject != null && older.orderingSubject === newer.orderingSubject) ||
-		cancelsRelation(older) !== cancelsRelation(newer) ||
-		(pinnedNoteOf(older) != null && pinnedNoteOf(older) === pinnedNoteOf(newer))
+		cancelsRelation(older) !== cancelsRelation(newer)
 	);
-}
-
-/**
- * ピン留めの追加 (Add) と解除 (Remove) の対象の投稿。ほかの活動なら null。
- * 相手のピン留めには上限があり、途中の解除を省くと次の追加が入らないので、対象を orderingSubject にして
- * 古い操作を省くことはせず、失敗が確定した操作の再試行だけを、同じ投稿の新しい操作と比べて断る。
- */
-function pinnedNoteOf(row: QueueOutboxRow): string | null {
-	const activity: unknown = JSON.parse(parseDeliverOutboxJob(row)?.data.content ?? 'null');
-	return isRecord(activity) &&
-		(activity['type'] === 'Add' || activity['type'] === 'Remove') &&
-		typeof activity['object'] === 'string'
-		? activity['object']
-		: null;
 }
 
 /** 関係を取り消す活動 (Undo、Reject) の配送か。そうでなければ、関係を作る活動 (Follow、Accept、Block)。 */
@@ -1503,7 +1492,6 @@ async function restorePublishedRows(db: MiDrizzleDatabase, rows: QueueOutboxRow[
 /**
  * 終わった配送 (届いた、または管理者が破棄した) の行を消し、ジョブの清掃を登録する。
  * それより古い失敗のうち、今から送ると終わった配送と食い違うものも、再試行できないように一緒に消す。
- * ピン留めが届いたときは、それより古い失敗をすべて片付ける。
  */
 export async function settleDeliveries(db: MiDrizzleDatabase, ids: string[], cleanupDelayMs = 0): Promise<void> {
 	if (ids.length === 0) return;
@@ -1511,8 +1499,7 @@ export async function settleDeliveries(db: MiDrizzleDatabase, ids: string[], cle
 		.delete(queueOutbox)
 		.where(and(inArray(queueOutbox.id, ids), eq(queueOutbox.queue, QUEUE.DELIVER)))
 		.returning();
-	const cleaned = settled.map(outboxJobId);
-	const outdatedJobIds: string[] = [];
+	const outdated: QueueOutboxRow[] = [];
 	for (const row of settled) {
 		if (row.orderingKey == null || row.orderingSequence == null) continue;
 		const failures = await db
@@ -1528,93 +1515,12 @@ export async function settleDeliveries(db: MiDrizzleDatabase, ids: string[], cle
 			// 終わった行もこの行も新しい順にロックし、同じ相手の別の行を同時に終わらせてもデッドロックさせない。
 			.orderBy(desc(queueOutbox.orderingSequence))
 			.for('update');
-		const isPinDelivered = row.state !== 'deadLetter' && pinnedNoteOf(row) != null;
-		const outdated = failures.filter((failure) =>
-			isPinDelivered ? pinnedNoteOf(failure) != null : isOutdatedBy(failure, row),
-		);
-		if (outdated.length === 0) continue;
-		if (isPinDelivered) await replayPinnedChanges(db, outdated, row);
-		// 同じ番号の行が一緒に終わったときに二重に片付けないよう、次の行を見る前に消す。
-		await db.delete(queueOutbox).where(
-			inArray(
-				queueOutbox.id,
-				outdated.map((failure) => failure.id),
-			),
-		);
-		outdatedJobIds.push(...outdated.map(outboxJobId));
+		outdated.push(...failures.filter((failure) => isOutdatedBy(failure, row)));
 	}
-	await enqueueDeliveryQueueCleanupInDatabase(db, cleaned, cleanupDelayMs);
-	await enqueueDeliveryQueueCleanupInDatabase(db, outdatedJobIds);
-}
-
-/**
- * 失敗が確定したピン留めの操作を、その後の操作が届いた後に、届いた操作まで含めて元の順番で 1 回だけ送り直す。
- * 相手のピン留めには上限があり、解除が届いていないと、届いた追加も相手の一覧に入っていないことがある。
- * 番号は元のままなので、まだ送っていない後の操作は、送り直しが終わるのを待つ。
- */
-async function replayPinnedChanges(
-	db: MiDrizzleDatabase,
-	failures: QueueOutboxRow[],
-	delivered: QueueOutboxRow,
-): Promise<void> {
-	// 送り直しても失敗した操作は、相手が受け付けないとみなす。届いた操作と同じ投稿だけなら、送り直さなくても結果は同じ。
-	const worthReplaying = failures.some(
-		(failure) => (failure.data as { replayed?: boolean }).replayed !== true && !isOutdatedBy(failure, delivered),
-	);
-	if (!worthReplaying) return;
-	await db.insert(queueOutbox).values(
-		[...failures, delivered].map((row) => {
-			const id = genId();
-			return {
-				id,
-				queue: row.queue,
-				name: row.name,
-				kind: row.kind,
-				orderingKey: row.orderingKey,
-				orderingSequence: row.orderingSequence,
-				orderingSubject: row.orderingSubject,
-				data: { ...(row.data as Record<string, unknown>), replayed: true },
-				opts: row.opts,
-				externalJobId: `outbox-${id}`,
-			};
-		}),
-	);
-}
-
-/**
- * 宛先ごとの配送を作れないまま失敗が確定した活動を、保存した順に取り出す。同じ orderingGroup の、後の活動の配送を
- * 作る transaction で呼ぶ。1 つずつ順に実行するので、失敗が確定した活動は、どれも実行中の活動より古い。
- */
-export async function takeFailedBroadcastsFromOutbox(
-	db: MiDrizzleDatabase,
-	orderingGroup: string,
-): Promise<DbBroadcastActivityData[]> {
-	const rows = await db
-		.select()
-		.from(queueOutbox)
-		.where(
-			and(
-				eq(queueOutbox.orderingKey, orderingGroup),
-				eq(queueOutbox.queue, QUEUE.DB),
-				eq(queueOutbox.name, 'broadcastActivity'),
-				eq(queueOutbox.state, 'deadLetter'),
-			),
-		)
-		.orderBy(asc(queueOutbox.orderingSequence))
-		.for('update');
-	const failed = rows.flatMap((row) => {
-		const data = parseBroadcastActivityData(row.data);
-		return data == null ? [] : [{ id: row.id, data }];
-	});
-	if (failed.length > 0) {
-		await db.delete(queueOutbox).where(
-			inArray(
-				queueOutbox.id,
-				failed.map(({ id }) => id),
-			),
-		);
-	}
-	return failed.map(({ data }) => data);
+	const outdatedIds = outdated.map((row) => row.id);
+	if (outdatedIds.length > 0) await db.delete(queueOutbox).where(inArray(queueOutbox.id, outdatedIds));
+	await enqueueDeliveryQueueCleanupInDatabase(db, settled.map(outboxJobId), cleanupDelayMs);
+	await enqueueDeliveryQueueCleanupInDatabase(db, outdated.map(outboxJobId));
 }
 
 /**
@@ -1932,7 +1838,7 @@ export async function fetchQueueOutboxStats(db: MiDrizzleDatabase): Promise<{
 	};
 }
 
-/** 失敗が確定した仕事を、もう一度発行できるようにする。後の操作と食い違うか、後の操作が片付けるなら、何もせず false を返す。 */
+/** 失敗が確定した仕事を、もう一度発行できるようにする。後の操作と食い違う配送なら、何もせず false を返す。 */
 export async function retryDeadLetterOutboxInDatabase(
 	db: MiDrizzleDatabase,
 	id: string,
@@ -1957,7 +1863,6 @@ export async function retryDeadLetterOutboxInDatabase(
 				);
 			if (newer.some((other) => isOutdatedBy(row, other))) return false;
 			moveToTail = newer.some((other) => other.state !== 'deadLetter');
-			if (moveToTail && (row.queue === QUEUE.DB || pinnedNoteOf(row) != null)) return false;
 		}
 		await tx
 			.update(queueOutbox)

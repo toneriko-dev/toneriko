@@ -18,7 +18,6 @@ import { misskeyId } from '@/misc/zod-params.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { MiNote } from '@/models/Note.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
-import { unpinBeforeDeletingNote } from '../account/account-pin.js';
 import { ApiError } from '../error.js';
 import type { NoteStreamPublisher } from '../../../core/events.js';
 import {
@@ -85,15 +84,12 @@ export async function deleteNote(
 			.catch(() => {});
 	}
 
-	const broadcastIds = await deps.db.transaction(async (transaction) => {
+	const broadcastId = await deps.db.transaction(async (transaction) => {
 		const tx = transaction as MiDrizzleDatabase;
-		const unpinId = await unpinBeforeDeletingNote(tx, deps.config, user, note);
 		const deleted = await deleteNoteAndDecrementParentRepliesCountFromDatabase(tx, note.id, user.id);
-		return [unpinId, deleted && broadcast != null ? await enqueueActivityBroadcastInOutbox(tx, broadcast) : null];
+		return deleted && broadcast != null ? await enqueueActivityBroadcastInOutbox(tx, broadcast) : null;
 	});
-	for (const broadcastId of broadcastIds) {
-		if (broadcastId != null) publishActivityBroadcastAfterCommit(deps, broadcastId);
-	}
+	if (broadcastId != null) publishActivityBroadcastAfterCommit(deps, broadcastId);
 
 	if (deleter && note.userId !== deleter.id) {
 		const noteOwner = await fetchUserByIdOrFailFromDatabase(deps.db, note.userId);

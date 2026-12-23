@@ -13,8 +13,8 @@ import type { MiMeta } from '@/models/entities.js';
 import type { DeliverJobData } from '@/core/queue/types.js';
 import { DeliveryRightLostError } from '@/core/queue/delivery-right.js';
 import type { DeliveryRight } from '@/core/queue/delivery-right.js';
-import { fetchNoteByIdFromDatabase } from '@/core/note/note-store.js';
-import { effectiveVisibility } from '@/core/note/note-visibility.js';
+import { ApRequestCreator } from '@/core/activitypub/ap-request.js';
+import { fetchQuestionToSend, renderQuestionUpdate } from '@/core/activitypub/notes-ap.js';
 import { fetchUserByIdFromDatabase } from '@/core/user/user-store.js';
 import { fetchFollowingByFollowerIdAndFolloweeIdFromDatabase } from '@/core/user/following-store.js';
 import { createLogger } from '@/logger.js';
@@ -30,7 +30,7 @@ import {
 import type { ChartWriters } from '../../core/chart/chart-runtime.js';
 
 export type QueueDeliverDependencies = {
-	config: Pick<Config, 'instance' | 'runtime'>;
+	config: Pick<Config, 'instance' | 'runtime' | 'queues' | 'media'>;
 	db: MiDrizzleDatabase;
 	meta: Pick<
 		MiMeta,
@@ -40,6 +40,7 @@ export type QueueDeliverDependencies = {
 		| 'federationHosts'
 		| 'blockedHosts'
 		| 'deliverSuspendedSoftware'
+		| 'proxyRemoteFiles'
 	>;
 	redis: Pick<import('ioredis').Redis, 'set' | 'del'>;
 	httpRequestService: Pick<HttpRequestService, 'getJson' | 'getHtml' | 'send'>;
@@ -77,14 +78,6 @@ async function reasonNotToSend(
 		);
 		if (relationship?.id !== guard.followingId) return 'skip (stale follow acceptance)';
 	}
-	if (data.noteGuard != null) {
-		const note = await fetchNoteByIdFromDatabase(deps.db, data.noteGuard.noteId);
-		const author = note == null ? null : await fetchUserByIdFromDatabase(deps.db, note.userId);
-		const visibility = note == null || author == null ? null : effectiveVisibility(author, note);
-		if (visibility == null || (data.noteGuard.publicOnly && visibility !== 'public')) {
-			return 'skip (note is no longer available)';
-		}
-	}
 	if (data.skipIfSenderDeleted) {
 		const sender = await fetchUserByIdFromDatabase(deps.db, data.user.id);
 		if (sender == null || sender.isDeleted) return 'skip (sender deleted)';
@@ -95,6 +88,11 @@ async function reasonNotToSend(
 /** 送る直前の確認で、送らないと決めた。 */
 class DeliverySkipped extends Error {}
 
+/** 送る直前の確認で、組み立てた本文と公開範囲が合わなくなっていた。 */
+class QuestionVisibilityChanged extends Error {}
+
+const QUESTION_UNAVAILABLE = 'skip (question is no longer available)';
+
 export async function handleQueueDeliver(
 	deps: QueueDeliverDependencies,
 	data: DeliverJobData,
@@ -102,6 +100,15 @@ export async function handleQueueDeliver(
 ): Promise<string> {
 	const initialReason = await reasonNotToSend(deps, data);
 	if (initialReason != null) return initialReason;
+	let { content, digest } = data;
+	const question = data.question == null ? null : await fetchQuestionToSend(deps.db, data.to, data.question);
+	if (data.question != null) {
+		if (question == null) return QUESTION_UNAVAILABLE;
+		if (question.note.visibility !== data.question.visibility) {
+			content = JSON.stringify(await renderQuestionUpdate(deps, question));
+			digest = ApRequestCreator.createDigest(content);
+		}
+	}
 	const { host } = new URL(data.to);
 
 	if (!isFederationAllowedUri(deps.config, deps.meta, data.to)) {
@@ -121,11 +128,17 @@ export async function handleQueueDeliver(
 	}
 
 	try {
-		await signedPost(deps, data.user, data.to, data.content, data.digest, {
+		await signedPost(deps, data.user, data.to, content, digest, {
 			...(right == null ? {} : { signal: right.signal }),
 			// 相手の情報の取得、署名、名前解決の間に状態が変わることがあるので、送る直前にもう一度確かめる。
 			beforeRequest: async () => {
-				const reason = (await reasonNotToSend(deps, data)) ?? (await right?.confirm());
+				let reason = await reasonNotToSend(deps, data);
+				if (reason == null && data.question != null) {
+					const current = await fetchQuestionToSend(deps.db, data.to, data.question);
+					if (current == null) reason = QUESTION_UNAVAILABLE;
+					else if (current.note.visibility !== question?.note.visibility) throw new QuestionVisibilityChanged();
+				}
+				reason ??= (await right?.confirm()) ?? null;
 				if (reason != null) throw new DeliverySkipped(reason);
 			},
 		});
@@ -170,6 +183,7 @@ export async function handleQueueDeliver(
 		return 'Success';
 	} catch (res) {
 		if (res instanceof DeliverySkipped) return res.message;
+		if (res instanceof QuestionVisibilityChanged) return await handleQueueDeliver(deps, data, right);
 		if (res instanceof DeliveryRightLostError) throw res;
 		if (right?.signal.aborted) throw new DeliveryRightLostError({ cause: res });
 

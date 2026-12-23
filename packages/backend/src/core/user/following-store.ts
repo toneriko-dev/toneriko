@@ -379,6 +379,26 @@ export async function listRemoteFollowerInboxesFromDatabase(
 		.where(and(eq(following.followeeId, followeeId), isNotNull(following.followerHost)));
 }
 
+/** 宛先が、今のリモートのフォロワーの inbox か。 */
+export async function followerInboxExistsInDatabase(
+	db: MiDrizzleDatabase,
+	followeeId: MiUser['id'],
+	inbox: string,
+): Promise<boolean> {
+	const rows = await db
+		.select({ id: following.id })
+		.from(following)
+		.where(
+			and(
+				eq(following.followeeId, followeeId),
+				isNotNull(following.followerHost),
+				or(eq(following.followerSharedInbox, inbox), eq(following.followerInbox, inbox)),
+			),
+		)
+		.limit(1);
+	return rows.length > 0;
+}
+
 export function followersForNoteDeliveryMemoKey(followeeId: MiUser['id']): string {
 	return `followersForNoteDelivery:${followeeId}`;
 }

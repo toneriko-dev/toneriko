@@ -29,11 +29,12 @@ export type DeliverJobData = {
 	isSharedInbox: boolean;
 	/** 送信者のアカウントが削除されていたら送らない。 */
 	skipIfSenderDeleted?: boolean;
-	/** 投稿の内容を含む配送。投稿が消えるか、作者だけが読める状態になったら送らない。 */
-	noteGuard?: {
+	/** アンケートの結果の配送。登録した後に公開範囲が変わっても、送る時点の範囲に合う本文を、読める相手にだけ送る。 */
+	question?: {
 		noteId: MiNote['id'];
-		/** リレーへの配送。公開の投稿でなくなったら送らない。 */
-		publicOnly: boolean;
+		/** 登録した本文が前提にしている公開範囲。 */
+		visibility: MiNote['visibility'];
+		toRelay: boolean;
 	};
 	userStateGuard?: UserStateGuard;
 	followStateGuard?: {
@@ -120,8 +121,6 @@ export type DbBroadcastActivityData = {
 	inboxes: string[];
 	sharedInboxes: string[];
 	relayInboxes: string[];
-	/** 指定した値が同じ活動を、宛先ごとに登録した順で届ける。 */
-	orderingGroup?: string;
 };
 
 export type DbDeliverQuestionUpdateData = {
