@@ -23,7 +23,7 @@ import {
 import { pushIdPaginationConditions } from '@/db/id-pagination.js';
 
 export type FollowingUpdate = Partial<
-	Pick<FollowingRow, 'notify' | 'withReplies' | 'isFollowerHibernated' | 'followerSharedInbox'>
+	Pick<FollowingRow, 'notify' | 'withReplies' | 'isFollowerHibernated' | 'followerSharedInbox' | 'requestId'>
 >;
 export type FollowingOrder = 'asc' | 'desc';
 

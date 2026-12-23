@@ -419,7 +419,7 @@ async function assertFollowConditionsUnchanged(
 }
 
 /** 申請の元になった Follow の ID。ローカルの利用者が送った Follow の ID は、申請の行の ID から決まる。 */
-function followActivityId(config: Config, follower: MiUser, request: FollowRequestRow): string | null {
+export function followActivityId(config: Config, follower: MiUser, request: FollowRequestRow): string | null {
 	return request.requestId ?? (isLocalUser(follower) ? `${config.instance.url}/follows/${request.id}` : null);
 }
 
@@ -522,6 +522,27 @@ async function decrementFollowing(deps: FollowingDependencies, follower: MiUser,
 	}
 }
 
+/**
+ * 2 人の行をロックした transaction の中で呼ぶ。フォローがなければ何も送らず false を返す。
+ * expectedId を渡すと、それより後に成立したフォローは解除しない。
+ */
+export async function deleteFollowingAndEnqueueDelivery(
+	config: Config,
+	db: MiDrizzleDatabase,
+	enqueueDelivery: DeliveryEnqueuer,
+	follower: MiUser,
+	followee: MiUser,
+	expectedId?: string,
+): Promise<boolean> {
+	const following = await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(db, follower.id, followee.id);
+	if (following == null || (expectedId != null && following.id !== expectedId)) return false;
+	if (!(await deleteFollowingAndUpdateUserCountsByIdFromDatabase(db, following.id, follower.id, followee.id))) {
+		return false;
+	}
+	await enqueueFollowCancelDelivery(config, enqueueDelivery, follower, followee, following.requestId);
+	return true;
+}
+
 async function deleteFollowingWithSideEffects(
 	deps: FollowingDependencies,
 	follower: MiUser,
@@ -529,11 +550,8 @@ async function deleteFollowingWithSideEffects(
 	followingId: string,
 ): Promise<boolean> {
 	const deleted = await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
-		if (!(await deleteFollowingAndUpdateUserCountsByIdFromDatabase(db, followingId, follower.id, followee.id))) {
-			return false;
-		}
-		await enqueueFollowCancelDelivery(deps.config, enqueueDelivery, follower, followee);
-		return true;
+		await lockFollowingUserPairInDatabase(db, follower.id, followee.id);
+		return await deleteFollowingAndEnqueueDelivery(deps.config, db, enqueueDelivery, follower, followee, followingId);
 	});
 	if (!deleted) {
 		return false;
@@ -617,6 +635,7 @@ export async function insertFollowingWithSideEffects(
 			id: genId(),
 			followerId: follower.id,
 			followeeId: followee.id,
+			requestId: request == null ? options.requestId : followActivityId(deps.config, follower, request),
 			withReplies: options.withReplies,
 			followerHost: follower.host,
 			followerInbox: isRemoteUser(follower) ? follower.inbox : null,
@@ -691,7 +710,16 @@ async function deliverAcceptForFollow(
 	const job = createDeliverJob(deps.config, followee, content as IActivity, follower.inbox, false);
 	if (job == null) throw new Error('Accepted remote Follow has no delivery destination');
 	job.data.followStateGuard = { followerId: follower.id, followeeId: followee.id, followingId: relationship.id };
-	await registerFollowAcceptanceDeliveryInDatabase(deps.db, identity, job, followOrderingKey(follower, followee));
+	const registered = await registerFollowAcceptanceDeliveryInDatabase(
+		deps.db,
+		identity,
+		job,
+		followOrderingKey(follower, followee),
+	);
+	// 既にある関係に別の Follow が届いたら、相手が覚えているのは新しい方なので、拒否もそちらを指す。
+	if (registered && requestId != null && requestId !== relationship.requestId) {
+		await updateFollowingByIdInDatabase(deps.db, relationship.id, { requestId });
+	}
 }
 
 // 移行前に承認済みのフォローは、移行後の鍵アカウントでも自動承認する。
@@ -908,14 +936,29 @@ export async function handleApiFollowingInvalidate(
 	return await packUserLite(deps, follower);
 }
 
-/** フォローリクエストが存在しない場合は例外を投げる。 */
+/**
+ * 相手からの返答が、別の Follow を指しているか。このサーバーが付けた形の ID だけを比べる。
+ * 相手が付けた ID や、元の Follow の ID が分からない関係では見分けられないので、2 人の組だけで照合する。
+ */
+export function answersAnotherFollow(config: Config, followId: string | null, answeredId: string | undefined): boolean {
+	const prefix = `${config.instance.url}/follows/`;
+	if (followId == null || !answeredId?.startsWith(prefix) || answeredId.slice(prefix.length).includes('/'))
+		return false;
+	return answeredId !== followId;
+}
+
+/** フォローリクエストが存在しない場合は例外を投げる。answeredId は、相手からの承認が指す Follow の ID。 */
 export async function acceptFollowRequest(
 	deps: FollowingDependencies,
 	followee: MiUser,
 	follower: MiUser,
+	answeredId?: string,
 ): Promise<void> {
 	const request = await fetchFollowRequestFromDatabase(deps.db, follower.id, followee.id);
-	if (request == null) {
+	if (
+		request == null ||
+		answersAnotherFollow(deps.config, followActivityId(deps.config, follower, request), answeredId)
+	) {
 		throw followingRequestsAcceptNoFollowRequestError();
 	}
 

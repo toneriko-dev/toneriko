@@ -45,8 +45,10 @@ import type { InternalEventPublisher, MainStreamPublisher } from '../../../core/
 import { fetchOrRegisterFederatedInstance } from '../activitypub/federation.js';
 import {
 	addActivityContext,
+	answersAnotherFollow,
+	deleteFollowingAndEnqueueDelivery,
 	deleteFollowRequestAndEnqueueDelivery,
-	enqueueFollowCancelDelivery,
+	followActivityId,
 	genLocalUserUri,
 	isLocalUser,
 	isRemoteUser,
@@ -121,23 +123,6 @@ async function fetchTargetUserOrThrow(
 	}
 
 	return user;
-}
-
-/** 2 人の行をロックした transaction の中で呼ぶ。フォローがなければ何も送らず false を返す。 */
-async function deleteFollowingAndEnqueueDelivery(
-	config: Config,
-	db: MiDrizzleDatabase,
-	enqueueDelivery: DeliveryEnqueuer,
-	follower: MiUser,
-	followee: MiUser,
-): Promise<boolean> {
-	const following = await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(db, follower.id, followee.id);
-	if (following == null) return false;
-	if (!(await deleteFollowingAndUpdateUserCountsByIdFromDatabase(db, following.id, follower.id, followee.id))) {
-		return false;
-	}
-	await enqueueFollowCancelDelivery(config, enqueueDelivery, follower, followee);
-	return true;
 }
 
 async function publishFollowRequestCanceled(
@@ -226,33 +211,35 @@ export async function undoFollow(
 
 /**
  * リモートのフォロー対象から Reject を受信したときは、一切配送せず関係だけを削除する。
+ * answeredId は Reject が指す Follow の ID。別の Follow への返答なら、何もせず false を返す。
  */
-export async function remoteReject(deps: AccountBlockingDependencies, actor: MiUser, follower: MiUser): Promise<void> {
-	const request = await fetchFollowRequestFromDatabase(deps.db, follower.id, actor.id);
-	if (request != null) {
-		await deleteFollowRequestByIdFromDatabase(deps.db, request.id);
-	}
-
-	const following = await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(deps.db, follower.id, actor.id);
-	if (following != null) {
-		const [followingFollower, followingFollowee] = await Promise.all([
-			fetchUserByIdFromDatabase(deps.db, following.followerId),
-			fetchUserByIdFromDatabase(deps.db, following.followeeId),
-		]);
-		if (followingFollower != null && followingFollowee != null) {
-			const deleted = await deleteFollowingAndUpdateUserCountsByIdFromDatabase(
-				deps.db,
-				following.id,
-				followingFollower.id,
-				followingFollowee.id,
-			);
-			if (deleted) {
-				await decrementFollowing(deps, followingFollower, followingFollowee);
-			}
+export async function remoteReject(
+	deps: AccountBlockingDependencies,
+	actor: MiUser,
+	follower: MiUser,
+	answeredId?: string,
+): Promise<boolean> {
+	const isStale = (followId: string | null) => answersAnotherFollow(deps.config, followId, answeredId);
+	const result = await deps.db.transaction(async (transaction) => {
+		const db = transaction as MiDrizzleDatabase;
+		await lockFollowingUserPairInDatabase(db, follower.id, actor.id);
+		const request = await fetchFollowRequestFromDatabase(db, follower.id, actor.id);
+		const following = await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(db, follower.id, actor.id);
+		if (
+			(request != null && isStale(followActivityId(deps.config, follower, request))) ||
+			(following != null && isStale(following.requestId))
+		) {
+			return 'stale' as const;
 		}
-	}
-
+		if (request != null) await deleteFollowRequestByIdFromDatabase(db, request.id);
+		if (following == null) return 'none' as const;
+		await deleteFollowingAndUpdateUserCountsByIdFromDatabase(db, following.id, follower.id, actor.id);
+		return 'unfollowed' as const;
+	});
+	if (result === 'stale') return false;
+	if (result === 'unfollowed') await decrementFollowing(deps, follower, actor);
 	await publishUnfollowToLocalFollower(deps, follower, actor);
+	return true;
 }
 
 async function packApiBlocking(

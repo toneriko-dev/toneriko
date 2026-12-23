@@ -48,14 +48,15 @@ export async function hasAcceptedFollowInDatabase(
 	return true;
 }
 
+/** 初めて承認する Follow なら true。承認済みなら何も送らず false を返す。 */
 export async function registerFollowAcceptanceDeliveryInDatabase(
 	db: MiDrizzleDatabase,
 	identity: FollowAcceptanceIdentity,
 	job: DeliverJobInput,
 	orderingKey: string,
-): Promise<void> {
+): Promise<boolean> {
 	const id = followAcceptanceKey(identity.requestId, identity.followingId);
-	await db.transaction(async (transaction) => {
+	return await db.transaction(async (transaction) => {
 		const tx = transaction as MiDrizzleDatabase;
 		const inserted = await tx
 			.insert(followAcceptance)
@@ -78,9 +79,10 @@ export async function registerFollowAcceptanceDeliveryInDatabase(
 			) {
 				throw new Error('Follow acceptance identity conflicts with the registered delivery');
 			}
-			return;
+			return false;
 		}
 		// 受信済みの記録だけを保存して配送を失わないよう、outbox と同じ transaction で確定する。
 		await enqueueDeliverJobInOutbox(tx, job, { orderingKey });
+		return true;
 	});
 }

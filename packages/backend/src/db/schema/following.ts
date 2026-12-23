@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { boolean, index, pgTable, uniqueIndex, varchar } from 'drizzle-orm/pg-core';
+import { boolean, index, pgTable, text, uniqueIndex, varchar } from 'drizzle-orm/pg-core';
 import type { MiFollowing } from '@/models/Following.js';
 import type { MiUser } from '@/models/User.js';
 import { user } from './user.js';
@@ -20,6 +20,8 @@ export const following = pgTable(
 			.notNull()
 			.$type<MiUser['id']>()
 			.references(() => user.id, { onDelete: 'cascade' }),
+		// 元になった Follow の ID。解除と拒否は、この ID を指して相手に伝える。
+		requestId: text(),
 		isFollowerHibernated: boolean().default(false).notNull(),
 		withReplies: boolean().default(false).notNull(),
 		notify: varchar({ length: 32 }).$type<MiFollowing['notify']>(),
