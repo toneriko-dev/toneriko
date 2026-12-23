@@ -243,7 +243,8 @@ async function extractMentionedUsers(
 			host: host == null ? null : toPuny(host),
 		};
 	});
-	const users = await listUsersByUsernamesAndHostsFromDatabase(deps.db, accounts).catch(() => []);
+	// 存在しない名前は結果に含まれないだけなので、例外は問い合わせの失敗。宛先を欠いた投稿を保存しないよう、そのまま返す。
+	const users = await listUsersByUsernamesAndHostsFromDatabase(deps.db, accounts);
 	const userByAccount = new Map(
 		users.map((resolved) => [`${resolved.username.toLowerCase()}@${resolved.host ?? ''}`, resolved]),
 	);
