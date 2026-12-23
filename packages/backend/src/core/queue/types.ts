@@ -121,6 +121,8 @@ export type DbBroadcastActivityData = {
 	inboxes: string[];
 	sharedInboxes: string[];
 	relayInboxes: string[];
+	/** 指定した値が同じ活動を、宛先ごとに登録した順で届ける。 */
+	orderingGroup?: string;
 };
 
 export type DbDeliverQuestionUpdateData = {

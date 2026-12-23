@@ -93,7 +93,7 @@ export async function createUserNotePiningWithinLimitInDatabase(
 	limit: number,
 ): Promise<'created' | 'limitExceeded' | 'alreadyPinned'> {
 	return await db.transaction(async (tx) => {
-		await acquireAdvisoryTransactionLockInDatabase(tx, 'account-pin-limit', data.userId);
+		await lockUserNotePiningsInDatabase(tx, data.userId);
 		const pinings = await listUserNotePiningsByUserIdFromDatabase(tx, data.userId);
 		if (pinings.length >= limit) {
 			return 'limitExceeded';
@@ -107,12 +107,22 @@ export async function createUserNotePiningWithinLimitInDatabase(
 	});
 }
 
+/** 利用者のピン留めの追加と解除を 1 つずつにする。transaction の終わりまで持つ。 */
+export async function lockUserNotePiningsInDatabase(db: MiDrizzleDatabase, userId: MiUser['id']): Promise<void> {
+	await acquireAdvisoryTransactionLockInDatabase(db, 'account-pin-limit', userId);
+}
+
+/** 解除したら true。 */
 export async function deleteUserNotePiningFromDatabase(
 	db: MiDrizzleDatabase,
 	data: {
 		userId: MiUser['id'];
 		noteId: MiNote['id'];
 	},
-): Promise<void> {
-	await db.delete(userNotePining).where(userNotePiningCondition(data.userId, data.noteId));
+): Promise<boolean> {
+	const deleted = await db
+		.delete(userNotePining)
+		.where(userNotePiningCondition(data.userId, data.noteId))
+		.returning({ id: userNotePining.id });
+	return deleted.length > 0;
 }

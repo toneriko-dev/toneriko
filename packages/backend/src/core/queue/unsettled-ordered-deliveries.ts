@@ -21,11 +21,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value != null;
 }
 
-/** 後の操作と順番が入れ替わると、相手に残る関係、プロフィール、票数が変わる活動の種類。そうでなければ null。 */
+/** 後の操作と順番が入れ替わると、相手に残る関係、プロフィール、ピン留め、票数が変わる活動の種類。そうでなければ null。 */
 function orderedActivityType(content: unknown): string | null {
 	const activity: unknown = typeof content === 'string' ? JSON.parse(content) : null;
 	if (!isRecord(activity)) return null;
 	const { type, object } = activity;
+	if (type === 'Add' || type === 'Remove') return type;
 	if (type === 'Follow' || type === 'Accept' || type === 'Reject' || type === 'Block') return type;
 	if (!isRecord(object)) return null;
 	if (type === 'Update') {
@@ -37,7 +38,7 @@ function orderedActivityType(content: unknown): string | null {
 }
 
 /**
- * 終わっていないフォロー、ブロック、プロフィール、アンケートの結果の配送と、ほかの版では実行できない仕事を、種類ごとに数える。
+ * 終わっていないフォロー、ブロック、プロフィール、ピン留め、アンケートの結果の配送と、ほかの版では実行できない仕事を、種類ごとに数える。
  * 配送の順番を記録しない版との間で切り替える前に、残りがないことを確かめるために使う。
  * 順番の列がない schema でも読めるように、列の有無は行の JSON で調べる。
  */

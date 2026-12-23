@@ -97,6 +97,14 @@ describe('終わっていないフォローやブロックの配送の確認', (
 		expect(await list()).toEqual([{ place: 'queue', state: 'delayed', type: 'Update (アンケートの結果)', count: 1 }]);
 	});
 
+	test('遅延中のピン留めの追加と解除も数える', async () => {
+		await addDelayed([createJob('Add'), createJob('Remove')]);
+		expect((await list()).sort((a, b) => a.type.localeCompare(b.type))).toEqual([
+			{ place: 'queue', state: 'delayed', type: 'Add', count: 1 },
+			{ place: 'queue', state: 'delayed', type: 'Remove', count: 1 },
+		]);
+	});
+
 	test('すぐに実行を待つ配送と、解除の配送も数える', async () => {
 		for (const object of ['Follow', 'Block']) {
 			const job = createJob('Undo', { type: object });

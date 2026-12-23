@@ -164,7 +164,8 @@ export function parseBroadcastActivityData(value: unknown): DbBroadcastActivityD
 		isRecord(value['activity']) &&
 		isInboxList(value['inboxes']) &&
 		isInboxList(value['sharedInboxes']) &&
-		isInboxList(value['relayInboxes'])
+		isInboxList(value['relayInboxes']) &&
+		(value['orderingGroup'] === undefined || typeof value['orderingGroup'] === 'string')
 		? (value as DbBroadcastActivityData)
 		: null;
 }
@@ -545,29 +546,34 @@ export async function enqueueDbJobInOutbox<K extends OutboxDbJobName>(
 	name: K,
 	data: OutboxDbDataMap[K],
 	opts: Bull.BulkJobOptions,
-	/** 同じ key の仕事を 1 つずつ順に実行する。subject も同じなら、まだ実行していない古い仕事は新しい仕事に置き換える。 */
-	ordering?: { key: string; subject: string },
+	/**
+	 * 同じ key の仕事を 1 つずつ順に実行する。subject も同じなら、まだ実行していない古い仕事は新しい仕事に置き換える。
+	 * 途中の仕事を省けないときは、subject を null にする。
+	 */
+	ordering?: { key: string; subject: string | null },
 ): Promise<string> {
 	const id = genId();
 	if (ordering != null) {
 		await lockOrderingKey(db, ordering.key);
-		// 発行の前なら、行を消すだけで置き換えられる。発行済みの古い仕事は removeSupersededDeliveries が取り除く。
-		await db.delete(queueOutbox).where(
-			inArray(
-				queueOutbox.id,
-				db
-					.select({ id: queueOutbox.id })
-					.from(queueOutbox)
-					.where(
-						and(
-							eq(queueOutbox.orderingKey, ordering.key),
-							eq(queueOutbox.orderingSubject, ordering.subject),
-							eq(queueOutbox.state, 'ready'),
-						),
-					)
-					.for('update', { skipLocked: true }),
-			),
-		);
+		if (ordering.subject != null) {
+			// 発行の前なら、行を消すだけで置き換えられる。発行済みの古い仕事は removeSupersededDeliveries が取り除く。
+			await db.delete(queueOutbox).where(
+				inArray(
+					queueOutbox.id,
+					db
+						.select({ id: queueOutbox.id })
+						.from(queueOutbox)
+						.where(
+							and(
+								eq(queueOutbox.orderingKey, ordering.key),
+								eq(queueOutbox.orderingSubject, ordering.subject),
+								eq(queueOutbox.state, 'ready'),
+							),
+						)
+						.for('update', { skipLocked: true }),
+				),
+			);
+		}
 	}
 	await db.insert(queueOutbox).values({
 		id,
@@ -816,6 +822,8 @@ export async function runQueuedDbOutboxJob(
 			if (row == null || row.state === 'completed') return;
 			if (!awaitsDbExecution(row)) throw new Error('Queue outbox execution payload does not match');
 			if (row.state === 'deadLetter') throw new Error(row.lastError?.message ?? 'Queue outbox job is dead-lettered');
+			// 古い失敗の行を、task が取る順番のロックより先にロックする。再試行と同じ順にして、デッドロックさせない。
+			await discardOutdatedFailures(tx, row);
 			await task(tx, row.data);
 			if (!hasExecutionWaiter(row)) {
 				await tx.delete(queueOutbox).where(eq(queueOutbox.id, outboxId));
@@ -903,10 +911,12 @@ export async function enqueueDeliverJobInOutbox(
  * 5. リクエストを送る直前に、ジョブのロックを延長してから、行が残っていて新しい行がないことを確かめる。
  *    3 の削除はロックがある間は待つので、確かめた後に登録された行が、送信中の行を追い越すことはない。
  *
- * 1 回の変更を多くの宛先へ送るときは、相手のサーバーごとに順番を守る。キーの「#」より後ろがサーバーを表す。
+ * 1 回の変更を多くの宛先へ送るときは、相手のサーバーごとに順番を守る。キーの「#」より後ろがサーバー (宛先ごとなら inbox) を表す。
  * 相手は、共有 inbox と個別の inbox のどちらに届いても同じデータを変えるので、inbox ごとに分けると、宛先が
  * 切り替わったときに順番を守れない。同じ変更の行は番号も同じにして、互いに待たせず、置き換えもしない。
- * サーバーの数だけロックを取ると PostgreSQL のロック表を使い切るので、「#」より前が同じキーは 1 つのロックを共有する。
+ * ピン留めだけは、宛先ごとに順番を守る。途中の操作を省けないので、サーバーごとにすると、1 つの宛先の再試行が
+ * 終わるまで、同じサーバーのほかの宛先にも次の操作を送れない。
+ * 宛先の数だけロックを取ると PostgreSQL のロック表を使い切るので、「#」より前が同じキーは 1 つのロックを共有する。
  */
 const nextOrderingSequence = sql`nextval(${queueOutboxOrderingSequence.seqName}::regclass)`;
 
@@ -918,8 +928,26 @@ async function lockOrderingKey(db: MiDrizzleDatabase, orderingKey: string): Prom
 function isOutdatedBy(older: QueueOutboxRow, newer: QueueOutboxRow): boolean {
 	return (
 		(older.orderingSubject != null && older.orderingSubject === newer.orderingSubject) ||
-		cancelsRelation(older) !== cancelsRelation(newer)
+		cancelsRelation(older) !== cancelsRelation(newer) ||
+		(pinnedNoteOf(older) != null && pinnedNoteOf(older) === pinnedNoteOf(newer))
 	);
+}
+
+/**
+ * ピン留めの追加 (Add) と解除 (Remove) の対象の投稿。宛先ごとの配送を作る前の仕事でも同じ。ほかの活動なら null。
+ * 相手のピン留めには上限があり、途中の解除を省くと次の追加が入らないので、対象を orderingSubject にして
+ * 古い操作を省くことはせず、失敗が確定した操作の再試行だけを、同じ投稿の新しい操作と比べて断る。
+ */
+function pinnedNoteOf(row: QueueOutboxRow): string | null {
+	const activity: unknown =
+		row.name === 'broadcastActivity'
+			? parseBroadcastActivityData(row.data)?.activity
+			: JSON.parse(parseDeliverOutboxJob(row)?.data.content ?? 'null');
+	return isRecord(activity) &&
+		(activity['type'] === 'Add' || activity['type'] === 'Remove') &&
+		typeof activity['object'] === 'string'
+		? activity['object']
+		: null;
 }
 
 /** 関係を取り消す活動 (Undo、Reject) の配送か。そうでなければ、関係を作る活動 (Follow、Accept、Block)。 */
@@ -936,11 +964,12 @@ function orderingSubjectOf(content: string): string | null {
 	return typeof target['id'] === 'string' ? target['id'] : null;
 }
 
-/** 1 回の変更を伝える配送を、相手のサーバーごとに順番を守る行として登録する。同じ orderingGroup の配送だけが、互いに順番を持つ。 */
+/** 1 回の変更を伝える配送を、相手のサーバー (または inbox) ごとに順番を守る行として登録する。同じ orderingGroup の配送だけが、互いに順番を持つ。 */
 export async function enqueueOrderedDeliverJobsInOutbox(
 	db: MiDrizzleDatabase,
 	jobs: DeliverJobInput[],
 	orderingGroup: string,
+	orderingUnit: 'server' | 'inbox' = 'server',
 ): Promise<void> {
 	if (jobs.length === 0) return;
 	await lockOrderingKey(db, orderingGroup);
@@ -956,7 +985,10 @@ export async function enqueueOrderedDeliverJobsInOutbox(
 					queue: QUEUE.DELIVER,
 					name: 'deliver',
 					kind: 'job' as const,
-					orderingKey: `${orderingGroup}#${createHash('sha256').update(new URL(job.data.to).host).digest('hex').slice(0, 32)}`,
+					orderingKey: `${orderingGroup}#${createHash('sha256')
+						.update(orderingUnit === 'inbox' ? job.data.to : new URL(job.data.to).host)
+						.digest('hex')
+						.slice(0, 32)}`,
 					orderingSequence,
 					orderingSubject,
 					data: { name: job.name, data: job.data },
@@ -1071,7 +1103,10 @@ export async function runDbOutboxJobEagerly(
 	const { rows, leaseToken } = await claimReadyRows(db, outboxId);
 	const [row] = rows;
 	if (row == null) return;
-	await runInlineDbOutboxJobs(db, [{ outboxId, leaseToken }], async (tx) => await task(tx, row.data));
+	await runInlineDbOutboxJobs(db, [{ outboxId, leaseToken }], async (tx) => {
+		await discardOutdatedFailures(tx, row);
+		await task(tx, row.data);
+	});
 }
 
 export async function publishDbOutboxRowEagerly(
@@ -1499,28 +1534,38 @@ export async function settleDeliveries(db: MiDrizzleDatabase, ids: string[], cle
 		.delete(queueOutbox)
 		.where(and(inArray(queueOutbox.id, ids), eq(queueOutbox.queue, QUEUE.DELIVER)))
 		.returning();
-	const outdated: QueueOutboxRow[] = [];
-	for (const row of settled) {
-		if (row.orderingKey == null || row.orderingSequence == null) continue;
-		const failures = await db
-			.select()
-			.from(queueOutbox)
-			.where(
-				and(
-					eq(queueOutbox.orderingKey, row.orderingKey),
-					lt(queueOutbox.orderingSequence, row.orderingSequence),
-					eq(queueOutbox.state, 'deadLetter'),
-				),
-			)
-			// 終わった行もこの行も新しい順にロックし、同じ相手の別の行を同時に終わらせてもデッドロックさせない。
-			.orderBy(desc(queueOutbox.orderingSequence))
-			.for('update');
-		outdated.push(...failures.filter((failure) => isOutdatedBy(failure, row)));
-	}
-	const outdatedIds = outdated.map((row) => row.id);
-	if (outdatedIds.length > 0) await db.delete(queueOutbox).where(inArray(queueOutbox.id, outdatedIds));
+	for (const row of settled) await discardOutdatedFailures(db, row);
 	await enqueueDeliveryQueueCleanupInDatabase(db, settled.map(outboxJobId), cleanupDelayMs);
-	await enqueueDeliveryQueueCleanupInDatabase(db, outdated.map(outboxJobId));
+}
+
+/** 終わった操作より古い失敗のうち、今から実行すると食い違うものを消し、配送ならジョブの清掃を登録する。 */
+async function discardOutdatedFailures(db: MiDrizzleDatabase, row: QueueOutboxRow): Promise<void> {
+	if (row.orderingKey == null || row.orderingSequence == null) return;
+	const failures = await db
+		.select()
+		.from(queueOutbox)
+		.where(
+			and(
+				eq(queueOutbox.orderingKey, row.orderingKey),
+				lt(queueOutbox.orderingSequence, row.orderingSequence),
+				eq(queueOutbox.state, 'deadLetter'),
+			),
+		)
+		// 終わった行もこの行も新しい順にロックし、同じ相手の別の行を同時に終わらせてもデッドロックさせない。
+		.orderBy(desc(queueOutbox.orderingSequence))
+		.for('update');
+	const outdated = failures.filter((failure) => isOutdatedBy(failure, row));
+	if (outdated.length === 0) return;
+	await db.delete(queueOutbox).where(
+		inArray(
+			queueOutbox.id,
+			outdated.map((failure) => failure.id),
+		),
+	);
+	await enqueueDeliveryQueueCleanupInDatabase(
+		db,
+		outdated.filter((failure) => failure.queue === QUEUE.DELIVER).map(outboxJobId),
+	);
 }
 
 /**
@@ -1888,11 +1933,16 @@ export async function abandonDeadLetterOutboxInDatabase(
 	id: string,
 	revision: number,
 ): Promise<boolean> {
-	const rows = await db
-		.delete(queueOutbox)
-		.where(and(eq(queueOutbox.id, id), eq(queueOutbox.state, 'deadLetter'), eq(queueOutbox.revision, revision)))
-		.returning({ id: queueOutbox.id });
-	return rows.length > 0;
+	return await db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		const [row] = await tx
+			.delete(queueOutbox)
+			.where(and(eq(queueOutbox.id, id), eq(queueOutbox.state, 'deadLetter'), eq(queueOutbox.revision, revision)))
+			.returning();
+		if (row == null) return false;
+		await discardOutdatedFailures(tx, row);
+		return true;
+	});
 }
 
 /**
