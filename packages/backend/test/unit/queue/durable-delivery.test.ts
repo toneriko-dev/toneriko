@@ -593,6 +593,12 @@ describe('durable delivery', () => {
 				apMentions: [mentioned],
 				files: [],
 				localOnly: false,
+				createdAt: null,
+				renote: null,
+				poll: null,
+				cw: null,
+				channel: null,
+				reactionAcceptance: null,
 			});
 			/** 新しい配送が来なくなるまで待ち、届いた相手を返す。 */
 			const audience = async (type: string) => {
