@@ -110,7 +110,7 @@ async function toggleReaction() {
 			if (oldReaction !== props.reaction) {
 				createReaction(me.id);
 			}
-		});
+		}, (err) => os.alertApiError(err, { endpoint: 'notes/reactions/delete' }));
 	} else {
 		if (prefer.confirmOnReact) {
 			const confirm = await os.confirm({
@@ -149,7 +149,7 @@ function createReaction(meId: string) {
 			reaction: props.reaction,
 			...(emoji === undefined ? {} : { emoji }),
 		});
-	});
+	}, (err) => os.alertApiError(err, { endpoint: 'notes/reactions/create' }));
 }
 
 async function menu(ev: PointerEvent) {
