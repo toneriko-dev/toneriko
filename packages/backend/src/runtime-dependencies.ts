@@ -276,7 +276,13 @@ export async function createRuntimeDependencies(config: Config): Promise<Runtime
 		const emailService = createEmailService(config, meta, db, loggerService, utilityService, httpRequestService);
 		const userAuthService = createUserAuthService(redis, db);
 		const webAuthnService = createWebAuthnService(config, meta, redis, db);
-		const chartWriters = createChartWriters({ db, redis, meta, logger: loggerService.getLogger('chart', 'white') });
+		const chartWriters = createChartWriters({
+			db,
+			redis,
+			meta,
+			logger: loggerService.getLogger('chart', 'white'),
+			databasePoolSize: resolveDatabasePoolSize(config),
+		});
 		const notePostProcessing = createNotePostProcessing(
 			(error) => {
 				loggerService.getLogger('note-post-processing').error('Failed to drain post-create stages', { e: error });

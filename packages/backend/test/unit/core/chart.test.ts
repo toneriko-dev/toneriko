@@ -24,6 +24,7 @@ import { createBunSqlDatabase, createBunSqlClient } from '@/db/bun-sql.js';
 import type { SQL as NativeSqlClient } from 'bun';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import { createLogger } from '@/logger.js';
+import { promiseLimit } from '@/misc/promise-limit.js';
 
 describe('Chart', () => {
 	const config = loadConfig();
@@ -450,6 +451,131 @@ describe('Chart', () => {
 					total: [2],
 				},
 			});
+		});
+	});
+
+	/** 保存の transaction ごとに、実行の前に onTransaction を呼ぶ DB。同時に実行中の SQL と transaction の最大数も数える。 */
+	function createObservedDb(onTransaction: (index: number) => Promise<void> | void = () => {}) {
+		const observed = { active: 0, maximum: 0, transactions: 0 };
+		const track = async <T>(run: () => PromiseLike<T>): Promise<T> => {
+			observed.maximum = Math.max(observed.maximum, ++observed.active);
+			try {
+				return await run();
+			} finally {
+				observed.active--;
+			}
+		};
+		const db = new Proxy(drizzle!, {
+			get(target, property) {
+				if (property === 'transaction') {
+					return async (...args: Parameters<MiDrizzleDatabase['transaction']>) =>
+						await track(async () => {
+							await onTransaction(observed.transactions++);
+							return await target.transaction(...args);
+						});
+				}
+				if (property === 'execute') {
+					return async (...args: Parameters<MiDrizzleDatabase['execute']>) =>
+						await track(() => target.execute(...args));
+				}
+				const value = Reflect.get(target, property, target);
+				return typeof value === 'function' ? value.bind(target) : value;
+			},
+		});
+		return { db, observed };
+	}
+
+	async function savedCounts(groups: string[]): Promise<{ hour: number[]; day: number[] }> {
+		const read = async (span: 'hour' | 'day') =>
+			await Promise.all(
+				groups.map(async (group) => (await testGroupedChart.getChart(span, 1, null, group)).foo.inc[0]!),
+			);
+		return { hour: await read('hour'), day: await read('day') };
+	}
+
+	describe('多数のグループの保存', () => {
+		const groups = Array.from({ length: 60 }, (_, i) => `group${i}`);
+
+		test('複数のチャートを同時に保存しても、使う接続の数が上限を超えない', async () => {
+			const { db, observed } = createObservedDb();
+			const limitSave = promiseLimit<void>(4);
+			const logger = createLogger('chart');
+			const charts = [
+				createTestGroupedChart(db, redisClient, logger, limitSave),
+				createTestChart(db, redisClient, logger, limitSave),
+			] as const;
+			for (const group of groups) await charts[0].increment(group);
+			await charts[1].increment();
+
+			await Promise.all(charts.map((chart) => chart.save()));
+
+			// 1 グループは hour と day を並行して読む。
+			expect(observed.maximum).toBeLessThanOrEqual(8);
+			expect(await savedCounts(groups)).toStrictEqual({ hour: groups.map(() => 1), day: groups.map(() => 1) });
+			expect((await charts[1].getChart('hour', 1, null)).foo.inc).toStrictEqual([1]);
+		});
+
+		test('保存中の追記と一部のグループの失敗があっても、再試行で差分が欠けず、重ならない', async () => {
+			let incremented = 0;
+			const increment = async (group: string) => {
+				incremented++;
+				await chart.increment(group);
+			};
+			const { db } = createObservedDb(async (index) => {
+				// 保存の途中で、保存済み・保存中・待機中のグループへ追記する。
+				if (index % 10 === 0) await increment(groups[(index * 7) % groups.length]!);
+				if (index % 5 === 3 && index < groups.length) throw new Error('transaction failed');
+			});
+			const chart = createTestGroupedChart(db, redisClient, createLogger('chart'));
+			for (const group of groups) await increment(group);
+
+			await expect(chart.save()).rejects.toThrow('transaction failed');
+			// 2 回目の保存中にも追記があるので、追記が止まるまで保存する。
+			for (let i = 0; i < 5; i++) await chart.save();
+
+			expect(incremented).toBeGreaterThan(groups.length);
+			const counts = await savedCounts(groups);
+			expect(counts.day).toStrictEqual(counts.hour);
+			const total = counts.hour.reduce((sum, count) => sum + count, 0);
+			expect(total).toBe(incremented);
+		});
+
+		test('失敗がすぐ返る間は、残りのグループの保存を続ける', async () => {
+			const { db } = createObservedDb((index) => {
+				if (index < 20) throw new Error('transaction failed');
+			});
+			const chart = createTestGroupedChart(db, redisClient, createLogger('chart'));
+			for (const group of groups) await chart.increment(group);
+
+			await expect(chart.save()).rejects.toThrow('transaction failed');
+			expect((await savedCounts(groups)).hour.filter((count) => count === 1)).toHaveLength(40);
+		});
+
+		test('DB が応答しないときは残りのグループを待たずに終え、次の保存ですべて書く', async () => {
+			let responsive = false;
+			let now = 0;
+			const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+			try {
+				const { db, observed } = createObservedDb(() => {
+					if (responsive) return;
+					// 接続の時間切れと同じだけ待った後に失敗したことにする。
+					now += 5000;
+					throw new Error('connection timed out');
+				});
+				const chart = createTestGroupedChart(db, redisClient, createLogger('chart'));
+				for (const group of groups) await chart.increment(group);
+
+				await expect(chart.save()).rejects.toThrow('connection timed out');
+				expect(observed.transactions).toBeLessThanOrEqual(4);
+
+				responsive = true;
+				await chart.increment(groups[0]!);
+				await chart.save();
+			} finally {
+				clock.mockRestore();
+			}
+			const expected = groups.map((_, i) => (i === 0 ? 2 : 1));
+			expect(await savedCounts(groups)).toStrictEqual({ hour: expected, day: expected });
 		});
 	});
 
