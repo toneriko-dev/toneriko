@@ -69,6 +69,10 @@ export async function handleQueueDeliver(deps: QueueDeliverDependencies, data: D
 		);
 		if (relationship?.id !== guard.followingId) return 'skip (stale follow acceptance)';
 	}
+	if (data.skipIfSenderDeleted) {
+		const sender = await fetchUserByIdFromDatabase(deps.db, data.user.id);
+		if (sender == null || sender.isDeleted) return 'skip (sender deleted)';
+	}
 	const { host } = new URL(data.to);
 
 	if (!isFederationAllowedUri(deps.config, deps.meta, data.to)) {

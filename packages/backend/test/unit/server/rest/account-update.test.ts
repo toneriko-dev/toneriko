@@ -31,6 +31,12 @@ import { endpointMetas } from '@/server/rest/contracts/i.js';
 import type { ContractErrors } from '@/server/rest/endpoint-contract.js';
 import { ApiError } from '@/server/rest/error.js';
 import { parseApiParams } from '@/server/rest/validation.js';
+import {
+	clearAccountUpdates,
+	countScheduledAccountUpdates,
+	listAccountUpdateDeliveries,
+	runScheduledAccountUpdates,
+} from './account-update-delivery.js';
 
 const SHARED_INBOX = 'https://shared.example.test/inbox';
 const PERSONAL_INBOX = 'https://personal.example.test/users/1/inbox';
@@ -104,51 +110,32 @@ async function addRemoteFollowers(user: MiLocalUser): Promise<void> {
 async function setup(getHtml: (url: string) => Promise<string> = async () => '') {
 	const user = await createLocalUser();
 	await addRemoteFollowers(user);
-	// 並行するテストの終了時に、vi.fn の記録は全テスト分が消される。配列で持つ。
-	const queue = { batches: [] as { data: DeliverJobData }[][], rejects: false };
-	const addBulk = async (jobs: { data: DeliverJobData }[]) => {
+	const queue = { rejects: false };
+	const addBulk = async () => {
 		if (queue.rejects) throw new Error('queue unavailable');
-		queue.batches.push(jobs);
 		return [];
 	};
-	const deliveredObjects = () => queue.batches.map((jobs) => JSON.parse(jobs[0]!.data.content).object);
 	const deps = {
 		...runtime,
 		httpRequestService: { ...runtime.httpRequestService, getHtml },
-		deliverQueue: { addBulk } as unknown as RuntimeDependencies['deliverQueue'],
+		dbQueue: { addBulk } as unknown as RuntimeDependencies['dbQueue'],
 	};
 	const update = async (params: UpdateParams) =>
 		await handleApiIUpdate(deps, user, null, parseApiParams(iUpdateParamDef, params), errors);
-	let marker = 0;
 	return {
 		user,
 		deps,
 		queue,
-		deliveredObjects,
 		update,
 		person: async () =>
 			await renderPerson(deps, (await fetchUserByIdOrFailFromDatabase(runtime.db, user.id)) as MiLocalUser),
 		verifiedLinks: async () => (await fetchUserProfileByUserIdOrFailFromDatabase(runtime.db, user.id)).verifiedLinks,
-		/**
-		 * 前回から後の保存で、フォロワーへの配送が count 回だけ行われたことを確かめ、その内容を返す。
-		 * 配送は応答の後に行うので、必ず届く変更を続けて保存し、それが届くまで待ってから数える。
-		 */
-		expectDeliveries: async (count: number, markerKey: 'name' | 'location' = 'name') => {
-			marker++;
-			const value = `marker ${marker}`;
-			await update({ [markerKey]: value });
-			await vi.waitFor(
-				() => {
-					const renderedKey = markerKey === 'name' ? 'name' : 'vcard:Address';
-					expect(deliveredObjects().map((object) => object[renderedKey])).toContain(value);
-					expect(queue.batches.length).toBeGreaterThan(count);
-				},
-				{ timeout: 10_000 },
-			);
-			// 余分な配送が、目印の配送より後に届く場合も数える。
-			await new Promise((resolve) => setTimeout(resolve, 100));
-			const deliveries = queue.batches.splice(0);
-			expect(deliveries).toHaveLength(count + 1);
+		/** 前回から後の保存で予定された配送が count 件だけであることを確かめ、実行したときの inbox ごとの配送を返す。 */
+		expectDeliveries: async (count: number): Promise<DeliverJobData[]> => {
+			expect(await countScheduledAccountUpdates(runtime.db, user.id)).toBe(count);
+			await runScheduledAccountUpdates(deps, user.id);
+			const deliveries = await listAccountUpdateDeliveries(runtime.db, user.id);
+			await clearAccountUpdates(runtime.db, user.id);
 			return deliveries;
 		},
 	};
@@ -250,18 +237,15 @@ describe('i/update の配送', () => {
 			const { user, update, person, expectDeliveries } = await setup();
 			const next = typeof value === 'function' ? await value(user) : value;
 
-			// 確かめる項目そのものを、配送待ちの目印に使わない。
-			const markerKey = key === 'name' ? 'location' : 'name';
-
 			const before = await person();
 			await update({ [key]: next });
 			const changesActor = JSON.stringify(before) !== JSON.stringify(await person());
 			expect(changesActor).toBe(reaches === 'actor');
-			await expectDeliveries(reaches === 'none' ? 0 : 1, markerKey);
+			await expectDeliveries(reaches === 'none' ? 0 : 1);
 
 			// 2 回目は同じ値の保存になる。
 			await update({ [key]: next });
-			await expectDeliveries(0, markerKey);
+			await expectDeliveries(0);
 		},
 	);
 
@@ -270,14 +254,14 @@ describe('i/update の配送', () => {
 
 		await update({ location: 'Osaka', isBot: true, mutedWords: [['spam']], lang: 'ja-JP' });
 
-		const [jobs] = await expectDeliveries(1);
-		expect(jobs!.map(({ data }) => [data.to, data.isSharedInbox]).sort()).toEqual([
+		const deliveries = await expectDeliveries(1);
+		expect(deliveries.map(({ to, isSharedInbox }) => [to, isSharedInbox]).sort()).toEqual([
 			[PERSONAL_INBOX, false],
 			[SHARED_INBOX, true],
 		]);
-		for (const { data } of jobs!) {
-			expect(data.user).toEqual({ id: user.id });
-			expect(JSON.parse(data.content)).toMatchObject({
+		for (const delivery of deliveries) {
+			expect(delivery.user).toEqual({ id: user.id });
+			expect(JSON.parse(delivery.content)).toMatchObject({
 				type: 'Update',
 				object: { type: 'Service', 'vcard:Address': 'Osaka' },
 			});
@@ -318,7 +302,7 @@ describe('i/update の配送', () => {
 	});
 
 	test('更新日時の無い絵文字を名前に使っていても、関係のない変更では届けない', async () => {
-		const { user, deps, update, queue } = await setup();
+		const { user, deps, update, expectDeliveries } = await setup();
 		const name = `iupdate_${genId()}`;
 		await runtime.db.insert(emoji).values({ id: genId(), name, originalUrl: 'https://example.test/e.png' });
 		await updateUserInDatabase(runtime.db, user.id, { name: `:${name}:`, emojis: [name] });
@@ -329,31 +313,27 @@ describe('i/update の配送', () => {
 		expect(person['tag']).toMatchObject([{ type: 'Emoji', name: `:${name}:` }]);
 
 		for (let i = 0; i < 5; i++) await update({ mutedWords: [[`spam${i}`]] });
-		await new Promise((resolve) => setTimeout(resolve, 300));
-		expect(queue.batches).toEqual([]);
+		await expectDeliveries(0);
 	});
 
 	test('同時に保存しても、最後に確定した内容を届け損なわない', async () => {
-		const { user, update, deliveredObjects } = await setup();
+		const { user, update, expectDeliveries } = await setup();
 		await Promise.all(['a', 'b', 'a', 'b', 'a', 'b'].map((location) => update({ location })));
 		const saved = (await fetchUserProfileByUserIdOrFailFromDatabase(runtime.db, user.id)).location;
-		await vi.waitFor(() => {
-			expect(deliveredObjects().map((object) => object['vcard:Address'])).toContain(saved);
-		});
+		const scheduled = await countScheduledAccountUpdates(runtime.db, user.id);
+		const deliveries = await expectDeliveries(scheduled);
+		expect(deliveries.map(({ content }) => JSON.parse(content).object['vcard:Address'])).toEqual([saved, saved]);
 	});
 
-	test('キューが受け取りを拒否しても、設定は保存して応答する', async () => {
+	test('キューが受け取りを拒否しても、設定と配送の予定を保存して応答する', async () => {
 		const { user, update, queue, expectDeliveries } = await setup();
 		queue.rejects = true;
 
 		await expect(update({ location: 'Nagoya' })).resolves.toMatchObject({ location: 'Nagoya' });
 		expect((await fetchUserProfileByUserIdOrFailFromDatabase(runtime.db, user.id)).location).toBe('Nagoya');
 
-		// 拒否された配送が終わるのを待ってから、キューを元に戻す。
-		await new Promise((resolve) => setTimeout(resolve, 200));
-		queue.rejects = false;
-		await update({ location: 'Kyoto' });
-		await expectDeliveries(1);
+		const deliveries = await expectDeliveries(1);
+		expect(deliveries.map(({ content }) => JSON.parse(content).object['vcard:Address'])).toEqual(['Nagoya', 'Nagoya']);
 	});
 });
 

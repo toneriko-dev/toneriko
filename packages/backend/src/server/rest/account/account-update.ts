@@ -68,18 +68,20 @@ import type { MiUserProfile } from '@/models/UserProfile.js';
 import { createLogger } from '@/logger.js';
 import { acceptAllFollowRequests, enqueueAcceptAllFollowRequestsInOutbox, genLocalUserUri } from '../user/following.js';
 import type { DbJobMap } from '@/core/queue/types.js';
-import { publishDbOutboxRowEagerly } from '@/core/queue/queue-outbox-store.js';
+import {
+	enqueueDbJobInOutbox,
+	enqueueOrderedDeliverJobsInOutbox,
+	publishAfterCommit,
+	publishDbOutboxRowEagerly,
+} from '@/core/queue/queue-outbox-store.js';
+import { createDeliverJob } from '@/core/queue/deliver-queue.js';
+import { listRemoteFollowerInboxesFromDatabase } from '@/core/user/following-store.js';
+import type { IActivity } from '@/core/activitypub/type.js';
 import type { DbQueue } from '@/core/queue/queues.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { FollowingDependencies } from '../user/following.js';
 import { ApiError } from '../error.js';
-import {
-	addActivityContext,
-	deliverNoteActivity,
-	renderEmoji,
-	renderOnce,
-	renderUpdate,
-} from '../../../core/activitypub/notes-ap.js';
+import { addActivityContext, collectInboxes, renderEmoji, renderUpdate } from '../../../core/activitypub/notes-ap.js';
 import type { NoteApDependencies } from '../../../core/activitypub/notes-ap.js';
 import { updateHashtagsRankings } from '@/core/note/note-creation-service.js';
 import { isKeywordIncluded } from '@/misc/is-keyword-included.js';
@@ -406,19 +408,71 @@ export async function renderPerson(
 	return person;
 }
 
-async function publishAccountUpdateToFollowers(deps: AccountUpdateDependencies, userId: MiUser['id']): Promise<void> {
-	const user = await fetchUserByIdOrFailFromDatabase(deps.db, userId);
-	if (user.host != null) {
-		return;
-	}
-
-	const localUser = user as MiLocalUser;
-	const content = renderOnce(async () =>
-		addActivityContext(deps.config, renderUpdate(deps.config, await renderPerson(deps, localUser), localUser)),
+/**
+ * 変更した Actor をフォロワーのサーバーに届ける予定を、変更と同じ transaction で保存する。
+ * 内容と宛先は実行するときに決めるので、実行前に続けて変更しても、最新の内容を 1 回だけ送る。
+ */
+export async function enqueueAccountUpdateDeliveryInOutbox(
+	db: MiDrizzleDatabase,
+	config: Pick<Config, 'instance'>,
+	userId: MiUser['id'],
+): Promise<string> {
+	return await enqueueDbJobInOutbox(
+		db,
+		'deliverAccountUpdate',
+		{ user: { id: userId } },
+		{
+			attempts: 12,
+			backoff: { type: 'exponential', delay: 1000 },
+			removeOnComplete: true,
+			removeOnFail: false,
+		},
+		{ key: `accountUpdate:${userId}`, subject: genLocalUserUri(config, userId) },
 	);
+}
+
+/** 予定を保存した transaction の確定後に呼ぶ。 */
+export function publishAccountUpdateDeliveryAfterCommit(
+	deps: { db: MiDrizzleDatabase; dbQueue: DbQueue },
+	outboxId: string,
+): void {
+	publishAfterCommit(
+		`account update ${outboxId}`,
+		async () => await publishDbOutboxRowEagerly(deps.db, deps.dbQueue, outboxId),
+	);
+}
+
+/**
+ * その時点の Actor を、フォロワーの inbox ごとの配送として登録する。`deps.db` には、予定の行を消す transaction を渡す。
+ * 相手は Update に入っている内容をそのまま保存するので、古い内容が後から届かないよう、inbox ごとに順番を守る。
+ * 同じ利用者の予定は 1 つずつ実行されるので、内容を読んだ順と登録の順は入れ替わらない。
+ */
+export async function handleQueueDeliverAccountUpdate(
+	deps: AccountUpdateDependencies,
+	data: DbJobMap['deliverAccountUpdate'],
+): Promise<void> {
+	const user = await fetchUserByIdFromDatabase(deps.db, data.user.id);
+	if (user == null || user.host != null || user.isDeleted) return;
+	const localUser = user as MiLocalUser;
 
 	// リレー配送には LD-signature が必要なため、署名しないこの経路ではフォロワー配送だけを行う。
-	await deliverNoteActivity(deps, localUser, content, { directRecipients: [], deliverToFollowers: true });
+	const inboxes = [...collectInboxes(await listRemoteFollowerInboxesFromDatabase(deps.db, user.id), [])];
+	if (inboxes.length === 0) return;
+	const activity = addActivityContext(
+		deps.config,
+		renderUpdate(deps.config, await renderPerson(deps, localUser), localUser),
+	);
+	// 本文の JSON 化と digest の計算は宛先によらないため、一度だけ行う。
+	const job = createDeliverJob(deps.config, localUser, activity as unknown as IActivity, inboxes[0]![0], false)!;
+	await enqueueOrderedDeliverJobsInOutbox(
+		deps.db,
+		inboxes.map(([to, isSharedInbox]) => ({
+			...job,
+			name: to.replace('https://', '').replace('/inbox', ''),
+			data: { ...job.data, to, isSharedInbox, skipIfSenderDeleted: true },
+		})),
+		`accountUpdateDelivery:${user.id}`,
+	);
 }
 
 type AccountSnapshot = { user: MiLocalUser; profile: MiUserProfile };
@@ -442,29 +496,29 @@ async function serializePublicAccount(
 	});
 }
 
-async function publishAccountUpdateIfPublicAccountChanged(
+async function publicAccountChanged(
 	deps: AccountUpdateDependencies,
 	before: AccountSnapshot,
 	after: AccountSnapshot,
-): Promise<void> {
-	let changed: boolean;
+): Promise<boolean> {
 	try {
 		const [serializedBefore, serializedAfter] = await Promise.all([
 			serializePublicAccount(deps, before),
 			serializePublicAccount(deps, after),
 		]);
-		changed = serializedBefore !== serializedAfter;
+		return serializedBefore !== serializedAfter;
 	} catch (error) {
 		// 比べられないときは、必要な更新を落とさないよう配送する。
 		accountUpdateLogger.warn('Failed to compare the account before and after the update', { e: error });
-		changed = true;
+		return true;
 	}
-	if (changed) await publishAccountUpdateToFollowers(deps, after.user.id);
 }
 
 export async function handleQueueAcceptAllFollowRequests(
-	deps: AccountUpdateDependencies,
+	deps: AccountUpdateDependencies & { dbQueue: DbQueue },
 	data: DbJobMap['acceptAllFollowRequests'],
+	/** 前の実行が途中で終わっている。承認だけを済ませて止まった可能性がある。 */
+	isRerun = false,
 ): Promise<string> {
 	const followee = await fetchUserByIdFromDatabase(deps.db, data.user.id);
 	if (followee == null || followee.host != null) return 'skip: followee not found';
@@ -472,16 +526,20 @@ export async function handleQueueAcceptAllFollowRequests(
 	if (followee.isLocked) return 'skip: followee is locked again';
 	// 削除処理中の actor から Accept を送らない。
 	if (followee.isSuspended || followee.isDeleted) return 'skip: followee is suspended or deleted';
+	const deliverUpdate = async () => {
+		const outboxId = await enqueueAccountUpdateDeliveryInOutbox(deps.db, deps.config, followee.id);
+		publishAccountUpdateDeliveryAfterCommit(deps, outboxId);
+	};
 	let accepted = false;
 	try {
 		accepted = await acceptAllFollowRequests(deps, followee as MiLocalUser);
 	} catch (error) {
 		// 一部だけ承認できた場合も、新しいフォロワーへ鍵を外した actor を届けてから再試行に回す。
-		await publishAccountUpdateToFollowers(deps, followee.id);
+		await deliverUpdate();
 		throw error;
 	}
-	// 応答時の Update は承認前のフォロワーにしか届かないため、承認したフォロワーへ送り直す。
-	if (accepted) await publishAccountUpdateToFollowers(deps, followee.id);
+	// 鍵を外したときの Update は承認前のフォロワーにしか届かないことがあるため、承認したフォロワーへ送り直す。
+	if (accepted || isRerun) await deliverUpdate();
 	return 'ok';
 }
 
@@ -895,7 +953,7 @@ export async function handleApiIUpdate(
 
 	const linkVerificationId = profileUpdates.fields === undefined ? null : genId();
 	// 並行する保存と順に処理し、それぞれの保存が変えた内容を、直前の状態との差として確かめられるようにする。
-	const { before, acceptAllOutboxId } = await deps.db.transaction(async (transaction) => {
+	const saved = await deps.db.transaction(async (transaction) => {
 		const tx = transaction as MiDrizzleDatabase;
 		const lockedUser = (await lockUserByIdInDatabase(tx, user.id)) as MiLocalUser;
 		const lockedProfile = await lockUserProfileByUserIdInDatabase(tx, user.id);
@@ -912,8 +970,18 @@ export async function handleApiIUpdate(
 			await updateUserProfileInDatabase(tx, user.id, profileUpdates);
 		}
 
+		const freshUser = (await fetchUserByIdOrFailFromDatabase(tx, user.id)) as MiLocalUser;
+		const updatedProfile = await fetchUserProfileByUserIdOrFailFromDatabase(tx, user.id);
+		const changed = await publicAccountChanged(
+			{ ...deps, db: tx },
+			{ user: lockedUser, profile: lockedProfile },
+			{ user: freshUser, profile: updatedProfile },
+		);
+
 		return {
-			before: { user: lockedUser, profile: lockedProfile },
+			freshUser,
+			updatedProfile,
+			accountUpdateOutboxId: changed ? await enqueueAccountUpdateDeliveryInOutbox(tx, deps.config, user.id) : null,
 			// 鍵の解除と一括承認ジョブは同じ transaction で確定し、どちらか一方だけが残らないようにする。
 			acceptAllOutboxId:
 				user.isLocked && ps.isLocked === false
@@ -923,21 +991,15 @@ export async function handleApiIUpdate(
 	});
 	deps.publishInternalEvent?.('localUserUpdated', { id: user.id });
 
-	const freshUser = (await fetchUserByIdOrFailFromDatabase(deps.db, user.id)) as MiLocalUser;
-	const iObj = await packMeDetailed(deps, freshUser, { includeSecrets: isSecure });
+	const iObj = await packMeDetailed(deps, saved.freshUser, { includeSecrets: isSecure });
 
-	const updatedProfile = await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, user.id);
-	deps.publishInternalEvent?.('updateUserProfile', updatedProfile);
+	deps.publishInternalEvent?.('updateUserProfile', saved.updatedProfile);
 
 	deps.publishMainStream?.(user.id, 'meUpdated', iObj);
 
-	if (acceptAllOutboxId != null) await publishDbOutboxRowEagerly(deps.db, deps.dbQueue, acceptAllOutboxId);
+	if (saved.acceptAllOutboxId != null) await publishDbOutboxRowEagerly(deps.db, deps.dbQueue, saved.acceptAllOutboxId);
 
-	void publishAccountUpdateIfPublicAccountChanged(deps, before, { user: freshUser, profile: updatedProfile }).catch(
-		(error: unknown) => {
-			accountUpdateLogger.error('Failed to enqueue the account update for followers', { e: error });
-		},
-	);
+	if (saved.accountUpdateOutboxId != null) publishAccountUpdateDeliveryAfterCommit(deps, saved.accountUpdateOutboxId);
 
 	if (linkVerificationId != null) {
 		const urls = new Set(newFields.map((field) => field.value).filter((value) => value.startsWith('https://')));

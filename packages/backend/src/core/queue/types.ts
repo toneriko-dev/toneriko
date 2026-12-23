@@ -27,6 +27,8 @@ export type DeliverJobData = {
 	digest: string;
 	to: string;
 	isSharedInbox: boolean;
+	/** 送信者のアカウントが削除されていたら送らない。 */
+	skipIfSenderDeleted?: boolean;
 	userStateGuard?: UserStateGuard;
 	followStateGuard?: {
 		followerId: MiUser['id'];
@@ -87,6 +89,7 @@ export type DbJobMap = {
 	userSuspensionPostEffects: DbUserSuspensionPostEffectsJobData;
 	acceptAllFollowRequests: DbJobDataWithUser;
 	broadcastActivity: Record<never, never>;
+	deliverAccountUpdate: DbJobDataWithUser;
 	scheduleNoteDraft: DbScheduleNoteDraftJobData;
 	notePostCreate: DbNotePostCreateJobData;
 };

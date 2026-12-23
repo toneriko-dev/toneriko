@@ -69,7 +69,10 @@ import { dispatchQueueOutbox, runOutboxDelivery, runQueuedDbOutboxJob } from '@/
 import { runDeliveryQueueCleanup } from '@/core/queue/delivery-queue-cleanup-store.js';
 import type { DbJobData, DbJobName } from '@/core/queue/types.js';
 import { handleQueueUserSuspensionPostEffects } from '@/server/rest/admin/admin-user-suspension.js';
-import { handleQueueAcceptAllFollowRequests } from '@/server/rest/account/account-update.js';
+import {
+	handleQueueAcceptAllFollowRequests,
+	handleQueueDeliverAccountUpdate,
+} from '@/server/rest/account/account-update.js';
 import type { AdminUserSuspensionDependencies } from '@/server/rest/admin/admin-user-suspension.js';
 import { handleQueueBroadcastActivity } from '@/core/activitypub/notes-ap.js';
 import { handleQueueNotePostCreate } from '@/core/note/note-creation-service.js';
@@ -563,12 +566,19 @@ export function createQueueWorkers(
 		importCustomEmojis: (job) => handleQueueImportCustomEmojis(deps, job.data),
 		deleteAccount: (job) => handleQueueDeleteAccount(deps, job.data),
 		userSuspensionPostEffects: (job) => handleQueueUserSuspensionPostEffects(deps, job.data),
-		acceptAllFollowRequests: (job) => handleQueueAcceptAllFollowRequests(deps, job.data),
+		acceptAllFollowRequests: (job) => handleQueueAcceptAllFollowRequests(deps, job.data, job.attemptsStarted > 1),
 		broadcastActivity: (job) =>
 			runQueuedDbOutboxJob(
 				deps.db,
 				job.id!,
 				(db, data) => handleQueueBroadcastActivity({ ...deps, db }, job.id!, data),
+				job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
+			),
+		deliverAccountUpdate: (job) =>
+			runQueuedDbOutboxJob(
+				deps.db,
+				job.id!,
+				(db) => handleQueueDeliverAccountUpdate({ ...deps, db }, job.data),
 				job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
 			),
 		scheduleNoteDraft: (job) =>

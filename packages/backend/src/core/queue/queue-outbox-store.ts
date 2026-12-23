@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { createHash } from 'node:crypto';
 import { aliasedTable, and, desc, eq, getTableName, gt, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
 import { defineQueryPlan } from '@/db/prepared.js';
 import { UnrecoverableError } from 'bullmq';
@@ -40,6 +41,7 @@ type OutboxDbJobName =
 	| 'userSuspensionPostEffects'
 	| 'acceptAllFollowRequests'
 	| 'broadcastActivity'
+	| 'deliverAccountUpdate'
 	| 'scheduleNoteDraft'
 	| 'notePostCreate';
 
@@ -63,7 +65,7 @@ function hasExecutionWaiter(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>
 /** queue の受理ではなく、実行の成功を SQL に記録するまで行を保持するジョブ。 */
 function awaitsDbExecution(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>): boolean {
 	return (
-		(row.queue === QUEUE.DB && (row.name === 'broadcastActivity' || row.name === 'scheduleNoteDraft')) ||
+		(row.queue === QUEUE.DB && ['broadcastActivity', 'deliverAccountUpdate', 'scheduleNoteDraft'].includes(row.name)) ||
 		hasExecutionWaiter(row)
 	);
 }
@@ -99,6 +101,7 @@ type SerializedDeliverData = Record<string, unknown> & {
 	digest?: unknown;
 	to?: unknown;
 	isSharedInbox?: unknown;
+	skipIfSenderDeleted?: unknown;
 	userStateGuard?: unknown;
 	followStateGuard?: unknown;
 };
@@ -210,6 +213,10 @@ function parseDbJobData(name: OutboxDbJobName, value: SerializedDbJobData): DbJo
 			return isRecord(value['user']) && typeof value['user']['id'] === 'string'
 				? (value as DbJobMap['acceptAllFollowRequests'])
 				: null;
+		case 'deliverAccountUpdate':
+			return isRecord(value['user']) && typeof value['user']['id'] === 'string'
+				? (value as DbJobMap['deliverAccountUpdate'])
+				: null;
 		case 'broadcastActivity':
 			// 本文と宛先は、実行時に SQL の行から読む。
 			return parseBroadcastActivityData(value) == null ? null : {};
@@ -263,6 +270,7 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			'userSuspensionPostEffects',
 			'acceptAllFollowRequests',
 			'broadcastActivity',
+			'deliverAccountUpdate',
 			'scheduleNoteDraft',
 			'notePostCreate',
 		].includes(row.name)
@@ -331,6 +339,8 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			return { name, data: parsedData as DbJobMap['acceptAllFollowRequests'], opts };
 		case 'broadcastActivity':
 			return { name, data: parsedData as DbJobMap['broadcastActivity'], opts };
+		case 'deliverAccountUpdate':
+			return { name, data: parsedData as DbJobMap['deliverAccountUpdate'], opts };
 		case 'scheduleNoteDraft':
 			return { name, data: parsedData as DbJobMap['scheduleNoteDraft'], opts };
 		case 'notePostCreate':
@@ -356,7 +366,8 @@ function parseDeliverOutboxJob(row: QueueOutboxRow): DeliverJobBulkInput | null 
 		typeof data.content !== 'string' ||
 		typeof data.digest !== 'string' ||
 		typeof data.to !== 'string' ||
-		typeof data.isSharedInbox !== 'boolean'
+		typeof data.isSharedInbox !== 'boolean' ||
+		(data.skipIfSenderDeleted !== undefined && typeof data.skipIfSenderDeleted !== 'boolean')
 	) {
 		return null;
 	}
@@ -413,6 +424,7 @@ function parseDeliverOutboxJob(row: QueueOutboxRow): DeliverJobBulkInput | null 
 			digest: data.digest,
 			to: data.to,
 			isSharedInbox: data.isSharedInbox,
+			...(data.skipIfSenderDeleted === undefined ? {} : { skipIfSenderDeleted: data.skipIfSenderDeleted }),
 			...(userStateGuard == null ? {} : { userStateGuard }),
 			...(followStateGuard == null ? {} : { followStateGuard }),
 		},
@@ -502,13 +514,19 @@ export async function enqueueDbJobInOutbox<K extends OutboxDbJobName>(
 	name: K,
 	data: OutboxDbDataMap[K],
 	opts: Bull.BulkJobOptions,
+	/** 同じ key の仕事を 1 つずつ順に実行する。subject も同じなら、まだ実行していない古い仕事は新しい仕事に置き換わる。 */
+	ordering?: { key: string; subject: string },
 ): Promise<string> {
 	const id = genId();
+	if (ordering != null) await lockOrderingKey(db, ordering.key);
 	await db.insert(queueOutbox).values({
 		id,
 		queue: QUEUE.DB,
 		name,
 		kind: 'job',
+		...(ordering == null
+			? {}
+			: { orderingKey: ordering.key, orderingSequence: nextOrderingSequence, orderingSubject: ordering.subject }),
 		data,
 		opts,
 		externalJobId: `outbox-${id}`,
@@ -832,11 +850,14 @@ export async function enqueueDeliverJobInOutbox(
  * 2. 発行するのは、失敗が確定した行を除いて先頭の行だけ。
  * 3. 対象が同じ新しい行があれば、古い行は発行も再試行もせずに消す。発行済みのジョブも、送信を始める前に確かめる。
  * 4. 失敗が確定した行の再試行は、末尾に並び直す。新しい行と食い違うなら再試行しない。
+ *
+ * キーの「#」より後ろは、同じ内容をまとめて登録するときの宛先を表す。宛先の数だけロックを取ると PostgreSQL の
+ * ロック表を使い切るので、「#」より前が同じキーは 1 つのロックを共有する。
  */
 const nextOrderingSequence = sql`nextval(${queueOutboxOrderingSequence.seqName}::regclass)`;
 
 async function lockOrderingKey(db: MiDrizzleDatabase, orderingKey: string): Promise<void> {
-	await acquireAdvisoryTransactionLockInDatabase(db, 'queue-outbox-ordering', orderingKey);
+	await acquireAdvisoryTransactionLockInDatabase(db, 'queue-outbox-ordering', orderingKey.split('#', 1)[0]!);
 }
 
 /** 古い配送を今から送ると、新しい配送が相手に伝える結果を変えてしまうか。 */
@@ -859,6 +880,36 @@ function orderingSubjectOf(content: string): string | null {
 	if (!isRecord(activity)) return null;
 	const target = isRecord(activity['object']) ? activity['object'] : activity;
 	return typeof target['id'] === 'string' ? target['id'] : null;
+}
+
+/** 同じ内容の配送を、宛先ごとに順番を守る行として登録する。同じ orderingGroup の配送だけが、互いに順番を持つ。 */
+export async function enqueueOrderedDeliverJobsInOutbox(
+	db: MiDrizzleDatabase,
+	jobs: DeliverJobInput[],
+	orderingGroup: string,
+): Promise<void> {
+	if (jobs.length === 0) return;
+	await lockOrderingKey(db, orderingGroup);
+	const orderingSubject = orderingSubjectOf(jobs[0]!.data.content);
+	for (let index = 0; index < jobs.length; index += 250) {
+		await db.insert(queueOutbox).values(
+			jobs.slice(index, index + 250).map((job) => {
+				const id = genId();
+				return {
+					id,
+					queue: QUEUE.DELIVER,
+					name: 'deliver',
+					kind: 'job' as const,
+					orderingKey: `${orderingGroup}#${createHash('sha256').update(job.data.to).digest('hex').slice(0, 32)}`,
+					orderingSequence: nextOrderingSequence,
+					orderingSubject,
+					data: { name: job.name, data: job.data },
+					opts: job.opts ?? {},
+					externalJobId: `outbox-${id}`,
+				};
+			}),
+		);
+	}
 }
 
 export async function enqueueDeliverJobsInOutbox(
@@ -1257,6 +1308,7 @@ async function publishClaimedDeliverRows(
 /**
  * 同じ対象への新しい操作 (フォローの解除など) に置き換わった配送を取り除き、再試行を待たずに新しい操作を送る。
  * 送信中のジョブはキューのロックで削除できないので、その試行が終わるまで残り、新しい操作の発行も待つ。
+ * DB キューの仕事は、行がなければ何もせずに終わり、実行中は行をロックしているので、行だけを消す。
  */
 async function removeSupersededDeliveries(db: MiDrizzleDatabase, deliverQueue: DeliverQueue): Promise<void> {
 	// 新しい操作は発行されるまで ready に留まるので、件数の少ない ready の行から探す。
@@ -1293,7 +1345,9 @@ async function removeSupersededDeliveries(db: MiDrizzleDatabase, deliverQueue: D
 			.for('update', { skipLocked: true });
 		// 削除できない間は行を残し、次のポーリングでやり直す。存在しないジョブの削除は成功として返る。
 		const removals = await Promise.allSettled(
-			rows.map(async (row) => await deliverQueue.remove(outboxJobId(row), { removeChildren: false })),
+			rows.map(async (row) =>
+				row.queue === QUEUE.DB ? 1 : await deliverQueue.remove(outboxJobId(row), { removeChildren: false }),
+			),
 		);
 		const removedIds = rows.flatMap((row, index) => {
 			const removal = removals[index]!;

@@ -66,7 +66,7 @@ describe('終わっていないフォローやブロックの配送の確認', (
 
 	test('順番を記録していない行と、ほかの版では実行できない仕事も数える', async () => {
 		await enqueueDeliverJobInOutbox(runtime.db, createJob('Accept'));
-		for (const name of ['broadcastActivity', 'scheduleNoteDraft']) {
+		for (const name of ['broadcastActivity', 'deliverAccountUpdate', 'scheduleNoteDraft']) {
 			const id = genId();
 			await runtime.db
 				.insert(queueOutbox)
@@ -75,14 +75,24 @@ describe('終わっていないフォローやブロックの配送の確認', (
 		expect(await list()).toEqual([
 			{ place: 'outbox', state: 'ready', type: 'Accept', count: 1 },
 			{ place: 'outbox', state: 'ready', type: 'broadcastActivity', count: 1 },
+			{ place: 'outbox', state: 'ready', type: 'deliverAccountUpdate', count: 1 },
 			{ place: 'outbox', state: 'ready', type: 'scheduleNoteDraft', count: 1 },
 		]);
 	});
 
 	test('順番が結果を変えない配送だけなら、残りはない', async () => {
-		await addDelayed([createJob('Create'), createJob('Undo', { type: 'Like' })]);
+		await addDelayed([
+			createJob('Create'),
+			createJob('Undo', { type: 'Like' }),
+			createJob('Update', { type: 'Question' }),
+		]);
 		await enqueueDeliverJobInOutbox(runtime.db, createJob('Delete'));
 		expect(await list()).toEqual([]);
+	});
+
+	test('遅延中のプロフィールの配送も数える', async () => {
+		await addDelayed([createJob('Update', { type: 'Person' }), createJob('Update', { type: 'Service' })]);
+		expect(await list()).toEqual([{ place: 'queue', state: 'delayed', type: 'Update (プロフィール)', count: 2 }]);
 	});
 
 	test('すぐに実行を待つ配送と、解除の配送も数える', async () => {
