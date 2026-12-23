@@ -372,6 +372,52 @@ export async function publishUnfollowToLocalFollower(
 	await enqueueUserWebhook(deps, follower.id, 'unfollow', packedFollowee);
 }
 
+/** フォローを受け付ける条件が、判定した時点から変わっている。最新の状態で判定からやり直す。 */
+export class FollowConditionChangedError extends Error {
+	constructor() {
+		super('The conditions for this follow have changed');
+		this.name = 'FollowConditionChangedError';
+	}
+}
+
+/**
+ * フォローを受け付けるかの判定は、相手の情報の取得を伴うのでロックの外で行う。
+ * 2 人の行をロックした transaction の中で呼び、判定に使った状態が今も正しいことを確かめてから保存する。
+ */
+async function assertFollowConditionsUnchanged(
+	db: MiDrizzleDatabase,
+	follower: MiUser,
+	followee: MiUser,
+	/** 申請にせず承認すると判定した根拠。申請として保存するなら渡さない。 */
+	approval?: { followeeProfile: MiUserProfile; byFollowBack: boolean },
+): Promise<void> {
+	const [currentFollower, current] = [
+		await fetchUserByIdFromDatabase(db, follower.id),
+		await fetchUserByIdFromDatabase(db, followee.id),
+	];
+	if (
+		current == null ||
+		current.isSuspended !== followee.isSuspended ||
+		// 先に承認されていれば、新しい申請は返事を受け取れないまま残る。
+		(await followingExistsInDatabase(db, follower.id, followee.id)) ||
+		(await blockingExistsInDatabase(db, follower.id, followee.id)) ||
+		(await blockingExistsInDatabase(db, followee.id, follower.id))
+	) {
+		throw new FollowConditionChangedError();
+	}
+	if (approval == null) return;
+	const profile = await fetchUserProfileByUserIdOrFailFromDatabase(db, followee.id);
+	if (
+		currentFollower?.isBot !== follower.isBot ||
+		current.isLocked !== followee.isLocked ||
+		profile.carefulBot !== approval.followeeProfile.carefulBot ||
+		profile.autoAcceptFollowed !== approval.followeeProfile.autoAcceptFollowed ||
+		(approval.byFollowBack && !(await followingExistsInDatabase(db, followee.id, follower.id)))
+	) {
+		throw new FollowConditionChangedError();
+	}
+}
+
 /** 申請の元になった Follow の ID。ローカルの利用者が送った Follow の ID は、申請の行の ID から決まる。 */
 function followActivityId(config: Config, follower: MiUser, request: FollowRequestRow): string | null {
 	return request.requestId ?? (isLocalUser(follower) ? `${config.instance.url}/follows/${request.id}` : null);
@@ -386,6 +432,7 @@ export async function createFollowRequestWithSideEffects(
 ): Promise<void> {
 	await commitWithDeliveries(deps, async (db, enqueueDelivery) => {
 		await lockFollowingUserPairInDatabase(db, follower.id, followee.id);
+		await assertFollowConditionsUnchanged(db, follower, followee);
 		const previous = await fetchFollowRequestFromDatabase(db, follower.id, followee.id);
 		if (previous != null) await deleteFollowRequestByIdFromDatabase(db, previous.id);
 		// 返事を待つ間のやり直しは、同じ Follow をもう一度送る。ID を変えると、相手に取り消せない申請が残る。
@@ -536,7 +583,10 @@ export async function insertFollowingWithSideEffects(
 		silent?: boolean;
 		awaitNotification?: boolean;
 		requestId?: string | undefined;
+		/** 承認する申請。省略すると、申請を経ずに承認する。 */
 		requestRowId?: string;
+		/** 申請を経ない承認の根拠が、対象の利用者もフォローしていることか。 */
+		approvedByFollowBack?: boolean;
 	},
 ): Promise<boolean> {
 	const requestExists = await deps.db.transaction(async (transaction) => {
@@ -556,6 +606,12 @@ export async function insertFollowingWithSideEffects(
 		const request = await fetchFollowRequestFromDatabase(db, follower.id, followee.id);
 		if (options.requestRowId != null && request?.id !== options.requestRowId) {
 			throw followingRequestsAcceptNoFollowRequestError();
+		}
+		if (options.requestRowId == null) {
+			await assertFollowConditionsUnchanged(db, follower, followee, {
+				followeeProfile: options.followeeProfile,
+				byFollowBack: options.approvedByFollowBack ?? false,
+			});
 		}
 		await createFollowingInDatabase(db, {
 			id: genId(),
@@ -670,6 +726,19 @@ export async function handleApiFollowingCreate(
 	me: MiLocalUser,
 	params: Params<typeof followingCreateParamDef>,
 ): Promise<Packed<'UserLite'>> {
+	try {
+		return await createApiFollowing(deps, me, params);
+	} catch (error) {
+		if (!(error instanceof FollowConditionChangedError)) throw error;
+		return await createApiFollowing(deps, me, params);
+	}
+}
+
+async function createApiFollowing(
+	deps: FollowingDependencies,
+	me: MiLocalUser,
+	params: Params<typeof followingCreateParamDef>,
+): Promise<Packed<'UserLite'>> {
 	const follower = await fetchTargetUserOrThrow(deps, me.id);
 
 	if (follower.id === params.userId) {
@@ -703,11 +772,12 @@ export async function handleApiFollowingCreate(
 		(followeeProfile.carefulBot && follower.isBot) ||
 		(isLocalUser(follower) && isRemoteUser(followee) && process.env['FORCE_FOLLOW_REMOTE_USER_FOR_TESTING'] !== 'true');
 
+	let approvedByFollowBack = false;
 	if (shouldCreateRequest) {
-		let autoAccept = false;
 		if (isLocalUser(followee) && followeeProfile.autoAcceptFollowed) {
-			autoAccept = await followingExistsInDatabase(deps.db, followee.id, follower.id);
+			approvedByFollowBack = await followingExistsInDatabase(deps.db, followee.id, follower.id);
 		}
+		let autoAccept = approvedByFollowBack;
 
 		if (!autoAccept && followee.isLocked) {
 			autoAccept = await checkAutoAcceptIfMoved(deps, follower, followee);
@@ -726,6 +796,7 @@ export async function handleApiFollowingCreate(
 		omitUndefined({
 			withReplies: params.withReplies,
 			followeeProfile,
+			approvedByFollowBack,
 		}),
 	);
 

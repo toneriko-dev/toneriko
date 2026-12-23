@@ -11,9 +11,7 @@ import {
 	fetchBlockingByBlockerIdAndBlockeeIdFromDatabase,
 } from '@/core/user/blocking-store.js';
 import { followingExistsInDatabase, lockFollowingUserPairInDatabase } from '@/core/user/following-store.js';
-import { deleteFollowRequestFromDatabase, followRequestExistsInDatabase } from '@/core/user/follow-request-store.js';
 import { hasAcceptedFollowInDatabase } from '@/core/user/follow-acceptance-store.js';
-import { isDuplicateKeyValueError } from '@/misc/is-duplicate-key-value-error.js';
 import { IdentifiableError } from '@/misc/identifiable-error.js';
 import { omitUndefined } from '@/misc/clone.js';
 import { commitWithDeliveries } from '@/core/queue/queue-outbox-store.js';
@@ -25,6 +23,7 @@ import {
 	acceptExistingFollow,
 	createFollowRequestWithSideEffects,
 	enqueueFollowCancelDelivery,
+	FollowConditionChangedError,
 	insertFollowingWithSideEffects,
 	isLocalUser,
 	isRemoteUser,
@@ -35,11 +34,35 @@ import type { ApPersonDependencies } from '@/server/rest/activitypub/ap-person.j
 
 export type QueueRelationshipDependencies = AccountBlockingDependencies & FollowingDependencies & ApPersonDependencies;
 
+type FollowOptions = { requestId?: string; silent?: boolean; withReplies?: boolean };
+
 export async function followWithSideEffects(
 	deps: QueueRelationshipDependencies,
 	follower: MiLocalUser | MiRemoteUser,
 	followee: MiLocalUser | MiRemoteUser,
-	options: { requestId?: string; silent?: boolean; withReplies?: boolean } = {},
+	options: FollowOptions = {},
+): Promise<string> {
+	try {
+		return await evaluateFollow(deps, follower, followee, options);
+	} catch (error) {
+		if (!(error instanceof FollowConditionChangedError)) throw error;
+		// 処理を始めた後に届いたブロックは、この Follow より新しい意思なので、解除の意思とはみなさない。
+		if (isRemoteUser(follower) && (await blockingExistsInDatabase(deps.db, follower.id, followee.id))) {
+			return 'skip: follower is blocking followee';
+		}
+		const [currentFollower, currentFollowee] = (await Promise.all([
+			fetchUserByIdOrFailFromDatabase(deps.db, follower.id),
+			fetchUserByIdOrFailFromDatabase(deps.db, followee.id),
+		])) as [MiLocalUser | MiRemoteUser, MiLocalUser | MiRemoteUser];
+		return await evaluateFollow(deps, currentFollower, currentFollowee, options);
+	}
+}
+
+async function evaluateFollow(
+	deps: QueueRelationshipDependencies,
+	follower: MiLocalUser | MiRemoteUser,
+	followee: MiLocalUser | MiRemoteUser,
+	options: FollowOptions,
 ): Promise<string> {
 	const { requestId, silent = false, withReplies } = options;
 
@@ -95,6 +118,7 @@ export async function followWithSideEffects(
 	}
 
 	const followeeProfile = await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, followee.id);
+	let approvedByFollowBack = false;
 
 	// 承認条件を確認する必要がある組み合わせでは、フォロー要求として保留する。
 	if (
@@ -114,7 +138,8 @@ export async function followWithSideEffects(
 
 		// autoAcceptFollowed はフォロー中の相手だけを自動承認する。
 		if (!autoAccept && isLocalUser(followee) && followeeProfile.autoAcceptFollowed) {
-			autoAccept = await followingExistsInDatabase(deps.db, followee.id, follower.id);
+			approvedByFollowBack = await followingExistsInDatabase(deps.db, followee.id, follower.id);
+			autoAccept = approvedByFollowBack;
 		}
 
 		// 移行元からこの鍵アカウントへのフォロー関係があり、移行元・移行先の参照が一致する場合は自動承認する。
@@ -133,23 +158,12 @@ export async function followWithSideEffects(
 		}
 	}
 
-	try {
-		await insertFollowingWithSideEffects(
-			deps,
-			follower,
-			followee,
-			omitUndefined({ withReplies, followeeProfile, silent, requestId }),
-		);
-	} catch (err) {
-		if (isDuplicateKeyValueError(err) && isRemoteUser(follower) && isLocalUser(followee)) {
-			await acceptExistingFollow(deps, follower, followee, requestId);
-			if (await followRequestExistsInDatabase(deps.db, follower.id, followee.id)) {
-				await deleteFollowRequestFromDatabase(deps.db, follower.id, followee.id);
-			}
-		} else {
-			throw err;
-		}
-	}
+	await insertFollowingWithSideEffects(
+		deps,
+		follower,
+		followee,
+		omitUndefined({ withReplies, followeeProfile, silent, requestId, approvedByFollowBack }),
+	);
 
 	return 'ok';
 }
