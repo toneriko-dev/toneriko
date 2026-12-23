@@ -75,7 +75,8 @@ describe('ルームの未読の知らせ', () => {
 		await send('1');
 		await send('2');
 		await delay(NOTIFY_DELAY + 1000);
-		expect(notifiedTexts()).toEqual(['1', '2']);
+		// 知らせは送信ごとに独立して出るので、近い時刻のものの順番は決まらない。
+		expect(notifiedTexts().toSorted()).toEqual(['1', '2']);
 	});
 
 	test.concurrent('古い未読を残してミュートすると、新着を知らせず、解除すると再び知らせる', async () => {
