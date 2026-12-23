@@ -138,7 +138,7 @@ INSERT INTO "migration_probe" ("id", "value") VALUES (1, 'initial');`,
 
 	beforeEach(async () => {
 		// 共有テスト DB の schema やデータには触れず、このテストが作った DB だけを破棄する。
-		const ownedName = `migration_runner_${randomUUID().replaceAll('-', '')}`;
+		const ownedName = `test_migration_runner_${randomUUID().replaceAll('-', '')}`;
 		await admin.unsafe(`CREATE DATABASE "${ownedName}" TEMPLATE template0`);
 		databaseName = ownedName;
 		config = {

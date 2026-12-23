@@ -15,7 +15,7 @@ database:
   primary:
     host: db
     port: 5432
-    name: misskey
+    name: test-misskey
     user: postgres
     password:
       plainText: postgres

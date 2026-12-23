@@ -90,6 +90,7 @@ declare module 'bun' {
 	}
 
 	interface SQLOptions {
+		database?: string;
 		max?: number;
 		idleTimeout?: number;
 		connectionTimeout?: number;

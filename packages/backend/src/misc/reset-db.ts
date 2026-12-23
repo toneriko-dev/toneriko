@@ -4,11 +4,16 @@
  */
 
 import { sql } from 'drizzle-orm';
+import type { Config } from '@/config.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
+import { assertTestDatabase, NotTestDatabaseError } from '@/misc/test-database.js';
 
-export async function resetDb(db: MiDrizzleDatabase): Promise<void> {
+export async function resetDb(db: MiDrizzleDatabase, config: Pick<Config, 'database'>): Promise<void> {
 	const reset = () =>
 		db.transaction(async (tx) => {
+			const { rows: connected } = await tx.execute<{ name: string }>(sql`SELECT current_database() AS "name"`);
+			assertTestDatabase(connected[0]?.name, config);
+
 			// 適用済み migration の journal と、TRUNCATE トリガが進める cache 世代は残す。
 			const { rows: tables } = await tx.execute<{
 				schema: string;
@@ -33,7 +38,7 @@ export async function resetDb(db: MiDrizzleDatabase): Promise<void> {
 		try {
 			await reset();
 		} catch (e) {
-			if (i === 3) {
+			if (i === 3 || e instanceof NotTestDatabaseError) {
 				throw e;
 			} else {
 				await new Promise((resolve) => setTimeout(resolve, 1000));
