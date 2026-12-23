@@ -2380,6 +2380,25 @@ export async function listHybridTimelineNotesFromDatabase(
 	return await executeTimelineNoteQuery(db, conditions, options);
 }
 
+/** 読む範囲の先頭で、メンバーの投稿の割合を測るために見る投稿の数。 */
+const USER_LIST_TIMELINE_SAMPLE_SIZE = 1000;
+
+/** メンバーごとに読むときの 1 件の負担が、ID 順にたどるときの 1 件の何倍か。本文を主キーで引き直し、全条件を調べる分だけ重い。 */
+const USER_LIST_TIMELINE_MEMBER_READ_COST = 5;
+
+/** ID 順にたどる投稿の数の上限。標本の割合が外れて limit 件が集まらず、メンバーごとに読み直すときの無駄を抑える。 */
+const USER_LIST_TIMELINE_MAX_WALK_SIZE = 20_000;
+
+/**
+ * リストのメンバーの投稿を ID 順に limit 件読む。
+ *
+ * 読み方は 2 つあり、どちらもすべての条件を件数で切る前に適用するので、返る投稿と順序は同じになる。
+ * - 投稿を ID 順にたどり、メンバーのものを拾う。メンバーの投稿が多いリストで速い。
+ * - メンバーごとに limit 件まで読んで合わせる。投稿がまばらなリストで、無関係な投稿を読まずに済む。
+ *
+ * プランナーは、ミュートなどの副問い合わせを含む条件の通過率を低く見積もり、メンバーの全投稿を読む計画を選ぶ。
+ * そのため、読む範囲の先頭の標本から割合を測って選び、読む順序は副問い合わせで固定する。
+ */
 export async function listUserListTimelineNotesFromDatabase(
 	db: MiDrizzleDatabase,
 	options: {
@@ -2397,32 +2416,24 @@ export async function listUserListTimelineNotesFromDatabase(
 		blockedHosts: string[];
 	},
 ): Promise<MiNote[]> {
-	const conditions: SQL[] = [
-		notePaginationCondition(options),
-		sql`"userListMemberships"."userListId" = ${options.listId}`,
+	const range = notePaginationCondition(options);
+	const order = notePaginationOrder(options);
+	const inList = sql`"userListMemberships"."userListId" = ${options.listId}`;
+
+	// 投稿と所属の行だけで決まる条件。標本の集計にも使う。
+	const rowConditions: SQL[] = [
 		sql`"note"."channelId" IS NULL`,
 		sql`(
 			"note"."replyId" IS NULL
-			OR (
-				"note"."replyId" IS NOT NULL
-				AND "note"."replyUserId" = "note"."userId"
-			)
-			OR (
-				"note"."replyId" IS NOT NULL
-				AND "note"."replyUserId" = ${options.me.id}
-			)
-			OR (
-				"note"."replyId" IS NOT NULL
-				AND "userListMemberships"."withReplies" = TRUE
-			)
+			OR "note"."replyUserId" = "note"."userId"
+			OR "note"."replyUserId" = ${options.me.id}
+			OR "userListMemberships"."withReplies" = TRUE
 		)`,
-		noteVisibilityCondition(options),
-		baseNoteFilteringCondition(options.me, options.blockedHosts),
-		mutedUserRenotesCondition(options.me),
+		...renoteAndFileConditions(options),
 	];
 
 	if (options.mutedChannelIds.length > 0) {
-		conditions.push(sql`(
+		rowConditions.push(sql`(
 			"note"."renoteChannelId" IS NULL
 			OR "note"."renoteChannelId" NOT IN (${sql.join(
 				options.mutedChannelIds.map((id) => sql`${id}`),
@@ -2431,22 +2442,105 @@ export async function listUserListTimelineNotesFromDatabase(
 		)`);
 	}
 
-	conditions.push(...renoteAndFileConditions(options));
+	const conditions: SQL[] = [
+		...rowConditions,
+		noteVisibilityCondition(options),
+		baseNoteFilteringCondition(options.me, options.blockedHosts),
+		mutedUserRenotesCondition(options.me),
+	];
+	const joinConditions = (values: SQL[]) =>
+		sql.join(
+			values.map((condition) => sql`(${condition})`),
+			sql` AND `,
+		);
+	const notesInRange = (size: number) => sql`(
+		SELECT *
+		FROM "note"
+		WHERE ${range}
+		ORDER BY "note"."id" ${order}
+		LIMIT ${size}
+	)`;
 
+	const sample = await db.execute<Record<'members' | 'scanned' | 'matched', string | number>>(sql`
+		SELECT
+			(SELECT COUNT(*) FROM "user_list_membership" AS "userListMemberships" WHERE ${inList}) AS "members",
+			COUNT(*) AS "scanned",
+			COUNT(*) FILTER (WHERE ${joinConditions([sql`"userListMemberships"."id" IS NOT NULL`, ...rowConditions])}) AS "matched"
+		FROM ${notesInRange(USER_LIST_TIMELINE_SAMPLE_SIZE)} AS "note"
+		LEFT JOIN "user_list_membership" AS "userListMemberships" ON "userListMemberships"."userId" = "note"."userId" AND ${inList}
+	`);
+	const members = Number(sample.rows[0]?.members ?? 0);
+	const matched = Number(sample.rows[0]?.matched ?? 0);
+	// 読む範囲の投稿がすべて標本に入っているなら、たどった結果が limit 件に満たなくても続きは無い。
+	const isRangeSampled = Number(sample.rows[0]?.scanned ?? 0) < USER_LIST_TIMELINE_SAMPLE_SIZE;
+	if (members === 0 || (isRangeSampled && matched === 0)) {
+		return [];
+	}
+
+	// 標本の割合から、limit 件が集まるまでにたどる投稿の数を見積もる。割合のばらつきと、標本では見ていない条件で
+	// 除かれる分を見込んで 2 倍にする。
+	const walkSize = isRangeSampled
+		? USER_LIST_TIMELINE_SAMPLE_SIZE
+		: Math.max(
+				USER_LIST_TIMELINE_SAMPLE_SIZE,
+				Math.ceil((2 * USER_LIST_TIMELINE_SAMPLE_SIZE * options.limit) / Math.max(matched, 1)),
+			);
+	const maxWalkSize = Math.min(
+		USER_LIST_TIMELINE_MAX_WALK_SIZE,
+		members * options.limit * USER_LIST_TIMELINE_MEMBER_READ_COST,
+	);
+	if (isRangeSampled || (matched > 0 && walkSize <= maxWalkSize)) {
+		const walked = await db.execute<NoteRow>(sql`
+			SELECT "note".*
+			FROM ${notesInRange(walkSize)} AS "note"
+			INNER JOIN "user_list_membership" AS "userListMemberships" ON "userListMemberships"."userId" = "note"."userId"
+			INNER JOIN "user" AS "user" ON "user"."id" = "note"."userId"
+			LEFT JOIN "note" AS "renote" ON "renote"."id" = "note"."renoteId"
+			LEFT JOIN "user" AS "replyUser" ON "replyUser"."id" = "note"."replyUserId"
+			LEFT JOIN "user" AS "renoteUser" ON "renoteUser"."id" = "note"."renoteUserId"
+			WHERE ${joinConditions([inList, ...conditions])}
+			ORDER BY "note"."id" ${order}
+			LIMIT ${options.limit}
+		`);
+		// たどる範囲を区切っているので、limit 件に足りないときは、その先に続きがありうる。
+		if (isRangeSampled || walked.rows.length === options.limit) {
+			return walked.rows.map((row) => deserializeNote(row));
+		}
+	}
+
+	// candidate は (userId, id) の索引だけで ID 順に読めるよう、ID だけを選ぶ。OFFSET 0 は、副問い合わせが外側へ
+	// 展開されて全件の並べ替えに変わるのを防ぐ。ファイル付きだけを読むときは大半が除かれるので、先に絞る。
 	const result = await db.execute<NoteRow>(sql`
 		SELECT "note".*
-		FROM "note" AS "note"
-		INNER JOIN "user_list_membership" AS "userListMemberships" ON "userListMemberships"."userId" = "note"."userId"
-		INNER JOIN "user" AS "user" ON "user"."id" = "note"."userId"
-		LEFT JOIN "note" AS "renote" ON "renote"."id" = "note"."renoteId"
-		LEFT JOIN "user" AS "replyUser" ON "replyUser"."id" = "note"."replyUserId"
-		LEFT JOIN "user" AS "renoteUser" ON "renoteUser"."id" = "note"."renoteUserId"
-		WHERE ${sql.join(
-			conditions.map((condition) => sql`(${condition})`),
-			sql` AND `,
-		)}
-		ORDER BY "note"."id" ${notePaginationOrder(options)}
-		LIMIT ${options.limit}
+		FROM (
+			SELECT "memberNote"."id"
+			FROM "user_list_membership" AS "userListMemberships"
+			INNER JOIN "user" AS "user" ON "user"."id" = "userListMemberships"."userId"
+			CROSS JOIN LATERAL (
+				SELECT "candidate"."id"
+				FROM (
+					SELECT "note"."id"
+					FROM "note"
+					WHERE "note"."userId" = "userListMemberships"."userId"
+						AND ${range}
+						AND ${options.withFiles ? hasFilesCondition() : sql`TRUE`}
+					ORDER BY "note"."id" ${order}
+					OFFSET 0
+				) AS "candidate"
+				CROSS JOIN LATERAL (SELECT * FROM "note" WHERE "note"."id" = "candidate"."id" OFFSET 0) AS "note"
+				LEFT JOIN "note" AS "renote" ON "renote"."id" = "note"."renoteId"
+				LEFT JOIN "user" AS "replyUser" ON "replyUser"."id" = "note"."replyUserId"
+				LEFT JOIN "user" AS "renoteUser" ON "renoteUser"."id" = "note"."renoteUserId"
+				WHERE ${joinConditions(conditions)}
+				ORDER BY "candidate"."id" ${order}
+				LIMIT ${options.limit}
+			) AS "memberNote"
+			WHERE ${inList}
+			ORDER BY "memberNote"."id" ${order}
+			LIMIT ${options.limit}
+		) AS "page"
+		INNER JOIN "note" AS "note" ON "note"."id" = "page"."id"
+		ORDER BY "note"."id" ${order}
 	`);
 
 	return result.rows.map((row) => deserializeNote(row));
