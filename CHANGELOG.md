@@ -13,7 +13,7 @@
 	- Docker Image は `oven/bun:1.5.0` 系です。
 - バックエンドで画像処理に用いているライブラリ sharp のシステム要件により、**SSE4.2 命令セットをサポートしていない x86_64 CPU では動作しません**。仮想マシンへデプロイしている場合や古いハードウェアを使っている場合は、アップグレード前に環境を確認してください。ARM64 など x86_64 ではない環境では影響ありません。
 - 端末下書きと設定プロファイル・クラウド同期の保存形式を変更しました。旧形式の下書きと設定は読み込まず、自動移行もしません。
-- **新旧のバージョンの queue worker を同時に動かさないでください。** 古い server と worker をすべて止め、migration を適用してから、新しいバージョンで起動します。前のバージョンに戻すときは、新しい worker に送信待ちの配送を終わらせてから入れ替えます。手順は `packages/backend/README.md` の「DB と migration」にあります。
+- **新旧のバージョンの queue worker を同時に動かさないでください。** 更新するときも前のバージョンに戻すときも、外からの接続を止め、`bun run cli queue unsettled` でフォローとブロックの配送が残っていないことを確かめてから、すべて止めて入れ替えます。更新では、起動の前に migration を適用します。手順は `packages/backend/README.md` の「DB と migration」にあります。
 
 ### General
 - Enhance: compose の例に shared_buffers の目安と pg_prewarm (autoprewarm) の設定を追記
