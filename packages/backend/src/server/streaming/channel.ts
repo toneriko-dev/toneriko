@@ -102,7 +102,10 @@ export function requiresSigninForStream(ctx: StreamChannelContext, note: Packed<
 	);
 }
 
-/** 非表示の処理を通し、リノート元への自分のリアクションを埋めてから送る。 */
+/**
+ * 非表示の処理を通し、リノート元への自分のリアクションを埋めてから送る。
+ * `note` は接続の間で共有するので書き換えず、変える階層だけを接続ごとに写す。
+ */
 export async function sendNoteToStream(
 	deps: NoteDependencies,
 	ctx: StreamChannelContext,
@@ -118,11 +121,13 @@ export async function sendNoteToStream(
 		renote &&
 		Object.keys(renote.reactions).length > 0
 	) {
-		renote.myReaction = await populateMyReaction(
+		const myReaction = await populateMyReaction(
 			deps,
 			{ id: renote.id, reactions: renote.reactions, reactionAndUserPairCache: renote.reactionAndUserPairCache ?? [] },
 			ctx.user.id,
 		);
+		ctx.send('note', { ...filtered, renote: { ...renote, myReaction } });
+		return;
 	}
 	ctx.send('note', filtered);
 }

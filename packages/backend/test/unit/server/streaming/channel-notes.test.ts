@@ -283,6 +283,61 @@ describe('hono-stream-connection: note filtering channels', () => {
 		},
 	);
 
+	test('自分のリアクションは接続ごとの写しに入れ、共有する投稿を書き換えない', async () => {
+		const author = await createTestUser(deps, 'streamsharedauthor');
+		const reactors = [
+			{ user: await createTestUser(deps, 'streamsharedfirst'), reaction: '👍' },
+			{ user: await createTestUser(deps, 'streamsharedsecond'), reaction: '🎉' },
+		];
+		const targetId = genId();
+		await createNoteInDatabase(deps.db, {
+			id: targetId,
+			text: 'reacted',
+			userId: author.id,
+			visibility: 'public',
+			reactions: { '👍': 1, '🎉': 1 },
+			reactionAndUserPairCache: reactors.map(({ user, reaction }) => `${user.id}/${reaction}`),
+		});
+		const renoteId = genId();
+		await createNoteInDatabase(deps.db, {
+			id: renoteId,
+			userId: author.id,
+			renoteId: targetId,
+			visibility: 'public',
+		});
+		const packed = await packNote(deps, renoteId, null, { skipHide: true, withReactionAndUserPairCache: true });
+		const original = structuredClone(packed);
+		const subscriber = new EventEmitter();
+		const viewers = [...reactors, { user: null, reaction: undefined }].map(({ user, reaction }) => ({
+			reaction,
+			connection: new StreamConnection(deps, user, null),
+			messages: collectSentMessages(),
+		}));
+		try {
+			for (const { connection, messages } of viewers) {
+				await connection.init();
+				connection.listen(subscriber, messages.send);
+				await connection.connectChannel('shared', {}, 'localTimeline', false);
+			}
+			subscriber.emit('notesStream', packed);
+			await waitUntil(() => viewers.every(({ messages }) => channelNoteIds(messages.raw).includes(renoteId)));
+
+			for (const { reaction, messages } of viewers) {
+				const sent = channelMessages(messages.raw).find((message) => message.type === 'note')!.body as Packed<'Note'>;
+				expect(sent).toEqual({
+					...JSON.parse(JSON.stringify(original)),
+					renote: {
+						...JSON.parse(JSON.stringify(original.renote)),
+						...(reaction == null ? {} : { myReaction: reaction }),
+					},
+				});
+			}
+			expect(packed).toStrictEqual(original);
+		} finally {
+			for (const { connection } of viewers) connection.dispose();
+		}
+	});
+
 	test('閲覧できない投稿の純粋リノートは配送せず、作者には元の本文を届ける', async () => {
 		const author = await createTestUser(deps, 'streamrenoteauthor');
 		const viewer = await createTestUser(deps, 'streamrenoteviewer');
