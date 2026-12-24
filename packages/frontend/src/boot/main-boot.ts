@@ -27,6 +27,7 @@ import { addCustomEmoji, removeCustomEmojis, updateCustomEmojis } from '@/featur
 import { prefer } from '@/preferences.js';
 import { updateCurrentAccountPartial } from '@/accounts.js';
 import { unisonReload } from '@/utility/unison-reload.js';
+import { isAnnouncementActive } from '@/features/announcement/auto-archive.js';
 
 const MkUpdated = defineAsyncComponent(() => import('@/components/display/MkUpdated.vue'));
 const MkUserSetupDialog = defineAsyncComponent(() => import('@/features/onboarding/components/MkUserSetupDialog.vue'));
@@ -134,7 +135,9 @@ export async function mainBoot(app: App<Element>, setRootComponent: (component: 
 			}
 		});
 
-		for (const announcement of ($i.unreadAnnouncements ?? []).filter((x) => x.display === 'dialog')) {
+		for (const announcement of ($i.unreadAnnouncements ?? []).filter(
+			(x) => x.display === 'dialog' && isAnnouncementActive(x, Date.now()),
+		)) {
 			const { dispose } = popup(
 				MkAnnouncementDialog,
 				{

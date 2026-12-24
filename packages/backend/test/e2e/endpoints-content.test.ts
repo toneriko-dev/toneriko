@@ -29,6 +29,7 @@ import {
 	countAntennasByUserIdFromDatabase,
 	createAbuseUserReportInDatabase,
 	createAnnouncementInDatabase,
+	listUnreadAnnouncementsForUserFromDatabase,
 	createAnnouncementReadInDatabase,
 	createAvatarDecorationInDatabase,
 	createBlockingInDatabase,
@@ -642,6 +643,48 @@ describe('Endpoints', () => {
 			const unreacted = await api('announcements/unreact', { announcementId: announcement.id }, alice);
 			expect(unreacted.status).toBe(400);
 			expect(castAsError(unreacted.body as any).error.code).toBe('ANNOUNCEMENT_NOT_ACTIVE');
+		});
+
+		test('終了日時を過ぎたお知らせは、過去の一覧にだけ出て、リアクションを付け外しできず、未読に数えない', async () => {
+			const base = { updatedAt: null, title: 'Auto archive', text: 'body', imageUrl: null } as const;
+			const [ended, open] = [
+				await createAnnouncementInDatabase(db, {
+					...base,
+					id: genId(Date.now() + 300),
+					autoArchiveAt: new Date(Date.now() - 1000),
+				}),
+				await createAnnouncementInDatabase(db, {
+					...base,
+					id: genId(Date.now() + 301),
+					autoArchiveAt: new Date(Date.now() + 600_000),
+				}),
+			];
+
+			const idsIn = async (isActive: boolean) =>
+				(await api('announcements', { limit: 100, isActive }, alice)).body.map(({ id }) => id);
+			const [current, past] = [await idsIn(true), await idsIn(false)];
+			expect([current.includes(open.id), current.includes(ended.id)]).toEqual([true, false]);
+			expect([past.includes(open.id), past.includes(ended.id)]).toEqual([false, true]);
+
+			// 開いたときの表示も同じ条件で、終わった後も読める。
+			for (const { announcement, isActive } of [
+				{ announcement: ended, isActive: false },
+				{ announcement: open, isActive: true },
+			]) {
+				const shown = await api('announcements/show', { announcementId: announcement.id }, alice);
+				expect(shown.status).toBe(200);
+				expect(shown.body).toMatchObject({ isActive, autoArchiveAt: announcement.autoArchiveAt!.toISOString() });
+			}
+
+			const reacted = await api('announcements/react', { announcementId: ended.id, reaction: '👍' }, alice);
+			expect(castAsError(reacted.body as any).error.code).toBe('ANNOUNCEMENT_NOT_ACTIVE');
+			const unreacted = await api('announcements/unreact', { announcementId: ended.id }, alice);
+			expect(castAsError(unreacted.body as any).error.code).toBe('ANNOUNCEMENT_NOT_ACTIVE');
+			const reactedOpen = await api('announcements/react', { announcementId: open.id, reaction: '👍' }, alice);
+			expect(reactedOpen.status).toBe(204);
+
+			const unread = (await listUnreadAnnouncementsForUserFromDatabase(db, alice.id)).map(({ id }) => id);
+			expect([unread.includes(open.id), unread.includes(ended.id)]).toEqual([true, false]);
 		});
 
 		test('announcements/react は使えない絵文字をフォールバックへ寄せ、他人宛のお知らせを隠す', async () => {

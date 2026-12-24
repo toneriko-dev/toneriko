@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { and, asc, desc, eq, gt, isNull, notInArray, or } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNull, not, notInArray, or } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import { announcement } from '@/db/schema/announcement.js';
 import type { AnnouncementInsert, AnnouncementRow } from '@/db/schema/announcement.js';
@@ -15,6 +15,19 @@ import type { MiUser } from '@/models/User.js';
 import { pushIdPaginationConditions } from '@/db/id-pagination.js';
 
 export type AnnouncementOrder = 'asc' | 'desc';
+
+/** お知らせが続いているか。終了日時を過ぎたお知らせは、管理者が終了したお知らせと同じに扱う。 */
+export function isAnnouncementActive(target: Pick<MiAnnouncement, 'isActive' | 'autoArchiveAt'>): boolean {
+	return target.isActive && (target.autoArchiveAt == null || target.autoArchiveAt.getTime() > Date.now());
+}
+
+/** isAnnouncementActive と同じ条件。 */
+function isActiveCondition(): SQL {
+	return and(
+		eq(announcement.isActive, true),
+		or(isNull(announcement.autoArchiveAt), gt(announcement.autoArchiveAt, new Date())),
+	)!;
+}
 
 function deserializeAnnouncement(row: AnnouncementRow): MiAnnouncement {
 	return {
@@ -95,7 +108,7 @@ export async function listUnreadAnnouncementsForUserFromDatabase(
 		.from(announcement)
 		.where(
 			and(
-				eq(announcement.isActive, true),
+				isActiveCondition(),
 				eq(announcement.silence, false),
 				or(eq(announcement.userId, userId), isNull(announcement.userId)),
 				or(eq(announcement.forExistingUsers, false), gt(announcement.id, userId)),
@@ -129,7 +142,7 @@ export async function listAnnouncementsForUserFromDatabase(
 	const conditions: SQL[] = [];
 	pushIdPaginationConditions(conditions, announcement.id, options.sinceId, options.untilId);
 
-	conditions.push(eq(announcement.isActive, options.isActive));
+	conditions.push(options.isActive ? isActiveCondition() : not(isActiveCondition()));
 
 	conditions.push(
 		options.requestUserId
@@ -166,10 +179,10 @@ export async function listAnnouncementsForAdminFromDatabase(
 
 	switch (options.status) {
 		case 'active':
-			conditions.push(eq(announcement.isActive, true));
+			conditions.push(isActiveCondition());
 			break;
 		case 'archived':
-			conditions.push(eq(announcement.isActive, false));
+			conditions.push(not(isActiveCondition()));
 			break;
 	}
 
