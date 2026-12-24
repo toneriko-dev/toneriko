@@ -1391,14 +1391,12 @@ async function runNotePostCreateBatch(
 			},
 			{ asyncCommit: true },
 		);
+		// ここで終えた段は行が消えている。残りの段を待てなくても、消えた予定として記録しない。
+		for (const outboxId of ownedIds) unsettled.delete(outboxId);
 		if (required) {
 			// 期限は段ごとではなく、投稿 1 件の待機全体に適用する。
 			const deadline = Date.now() + EXECUTION_WAIT_TIMEOUT_MS;
-			for (const job of jobs) {
-				if (ownedIds.has(job.outboxId)) {
-					unsettled.delete(job.outboxId);
-					continue;
-				}
+			for (const job of unsettled.values()) {
 				const remaining = Math.max(0, deadline - Date.now());
 				if ((await waitForDbOutboxJob(deps.db, deps.dbQueue, job.outboxId, remaining)) === 'unconfirmed') {
 					// 応答は確認の結果によらないので、待たせない。

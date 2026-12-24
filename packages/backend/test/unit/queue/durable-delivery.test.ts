@@ -2357,49 +2357,57 @@ describe('durable delivery', () => {
 			}
 		});
 
+		const deadLettered = {
+			state: 'deadLetter',
+			deadLetterReason: 'deliveryFailed',
+			leaseToken: null,
+			leaseExpiresAt: null,
+		} as const;
+		const takenOver = () => ({ leaseToken: genId(), leaseExpiresAt: new Date(Date.now() + 60 * 60 * 1000) });
+
+		/** 保存してからその場で反映するまでの間に、段ごとの予定を変えて投稿する。undefined の段は変えない。 */
+		async function createPostWithOutbox(
+			author: MiLocalUser,
+			change: (stage: string) => typeof deadLettered | ReturnType<typeof takenOver> | undefined,
+		) {
+			return await fetchAndCreateNote(
+				deps,
+				author,
+				{
+					createdAt: new Date(),
+					replyId: null,
+					renoteId: null,
+					fileIds: [],
+					text: 'saved',
+					cw: null,
+					visibility: 'home',
+					visibleUserIds: [],
+					channelId: null,
+					localOnly: true,
+					reactionAcceptance: null,
+					poll: null,
+				},
+				async (insert) => {
+					const persisted = await insert(runtime.db);
+					for (const { outboxId, data } of persisted.outboxJobs) {
+						const values = change(data.stage);
+						if (values != null) {
+							await runtime.db.update(queueOutbox).set(values).where(eq(queueOutbox.id, outboxId));
+						}
+					}
+					return persisted;
+				},
+			);
+		}
+
 		test.each(requiredStages)(
 			'%s の段だけが失敗で確定していても保存した投稿を返し、どちらの段の予定も残してログに残す',
 			async (deadStage) => {
 				const { author } = await createAudience();
 				const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
 				try {
-					const created = await fetchAndCreateNote(
-						deps,
-						author,
-						{
-							createdAt: new Date(),
-							replyId: null,
-							renoteId: null,
-							fileIds: [],
-							text: 'saved',
-							cw: null,
-							visibility: 'home',
-							visibleUserIds: [],
-							channelId: null,
-							localOnly: true,
-							reactionAcceptance: null,
-							poll: null,
-						},
-						async (insert) => {
-							const persisted = await insert(runtime.db);
-							// 別の実行者に移り、片方の段は最後の試行まで失敗し、もう片方は終わっていない状態。
-							for (const { outboxId, data } of persisted.outboxJobs) {
-								await runtime.db
-									.update(queueOutbox)
-									.set(
-										data.stage === deadStage
-											? {
-													state: 'deadLetter',
-													deadLetterReason: 'deliveryFailed',
-													leaseToken: null,
-													leaseExpiresAt: null,
-												}
-											: { leaseToken: genId(), leaseExpiresAt: new Date(Date.now() + 60 * 60 * 1000) },
-									)
-									.where(eq(queueOutbox.id, outboxId));
-							}
-							return persisted;
-						},
+					const created = await createPostWithOutbox(author, (stage) =>
+						stage === deadStage ? deadLettered : takenOver(),
 					);
 					expect(await notesOf(author.id)).toEqual([created.id]);
 					expect(await readRequiredRows()).toMatchObject(
@@ -2412,6 +2420,37 @@ describe('durable delivery', () => {
 					);
 				} finally {
 					logged.mockRestore();
+				}
+			},
+		);
+
+		test.each(
+			requiredStages.flatMap((stage) => [
+				{ stage, state: 'deadLetter' as const },
+				{ stage, state: 'publishing' as const },
+			]),
+		)(
+			'$stage の段だけが別の実行者に渡っても ($state)、その場で終えた段は未完了として記録しない',
+			async ({ stage: handedOver, state }) => {
+				const { author } = await createAudience();
+				const messages: string[] = [];
+				const record = (message: unknown) => void messages.push(String(message));
+				const errors = vi.spyOn(console, 'error').mockImplementation(record);
+				const warnings = vi.spyOn(console, 'warn').mockImplementation(record);
+				try {
+					const created = await createPostWithOutbox(author, (stage) => {
+						if (stage !== handedOver) return undefined;
+						return state === 'deadLetter' ? deadLettered : takenOver();
+					});
+					expect(await readRequiredRows()).toMatchObject([{ stage: handedOver, state }]);
+					const unsettled = () => messages.filter((message) => message.startsWith('Post-create '));
+					await vi.waitFor(() => expect(unsettled()).not.toEqual([]));
+					expect(unsettled()).toEqual([
+						expect.stringMatching(`^Post-create ${handedOver} for note ${created.id} .* is ${state}$`),
+					]);
+				} finally {
+					errors.mockRestore();
+					warnings.mockRestore();
 				}
 			},
 		);
