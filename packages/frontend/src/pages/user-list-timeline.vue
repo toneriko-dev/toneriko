@@ -26,6 +26,9 @@ import { misskeyApi } from '@/utility/misskey-api.js';
 import { definePage } from '@/page.js';
 import { i18n } from '@/i18n.js';
 import { useRouter } from '@/composables/useRouter.js';
+import type { PageHeaderItem } from '@/types/page-header.js';
+import { userListsCache } from '@/query/account-caches.js';
+import { openTimelineSwitchMenu } from '@/utility/timeline-switch-menu.js';
 
 const router = useRouter();
 
@@ -49,11 +52,30 @@ function settings() {
 	});
 }
 
-const headerActions = computed(() => list.value ? [{
-	icon: 'ti ti-settings',
-	text: i18n.ts.settings,
-	handler: settings,
-}] : []);
+function openSwitchMenu(ev: PointerEvent) {
+	void openTimelineSwitchMenu(ev, {
+		fetchEntries: () => userListsCache.fetch(),
+		currentId: props.listId,
+		onSelect: (listId) => router.push('/timeline/list/:listId', { params: { listId } }),
+		manage: { text: i18n.ts.manageLists, action: () => router.push('/my/lists') },
+	});
+}
+
+const headerActions = computed(() => {
+	const actions: PageHeaderItem[] = [{
+		icon: 'ti ti-switch-horizontal',
+		text: i18n.ts.switch,
+		handler: openSwitchMenu,
+	}];
+	if (list.value) {
+		actions.push({
+			icon: 'ti ti-settings',
+			text: i18n.ts.settings,
+			handler: settings,
+		});
+	}
+	return actions;
+});
 
 const headerTabs = computed(() => []);
 
