@@ -1,5 +1,5 @@
 {
-  "id": "8fbd04b1-8ef1-4203-a717-72145be83643",
+  "id": "613a0a2b-e4fc-4467-a9b8-a58b6d25842d",
   "prevId": "5b2c9dd5-be05-4a85-9d00-4174046f0be2",
   "version": "7",
   "dialect": "postgresql",
@@ -961,6 +961,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": true
+        },
+        "autoArchiveAt": {
+          "name": "autoArchiveAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         },
         "forExistingUsers": {
           "name": "forExistingUsers",
@@ -10659,18 +10665,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
-        },
-        "followApprovalLocalSeconds": {
-          "name": "followApprovalLocalSeconds",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "followApprovalRemoteSeconds": {
-          "name": "followApprovalRemoteSeconds",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
         },
         "noCrawle": {
           "name": "noCrawle",

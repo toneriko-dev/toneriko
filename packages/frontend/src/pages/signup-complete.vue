@@ -57,7 +57,9 @@ function submit() {
 			os.alert({
 				type: 'error',
 				title: i18n.ts.somethingHappened,
-				text: getSignupErrorText(err?.code) ?? i18n.ts.emailVerificationFailedError,
+				text: err?.code === 'USED_EMAIL_ADDRESS'
+					? i18n.ts._signup.emailTaken
+					: (getSignupErrorText(err?.code) ?? i18n.ts.emailVerificationFailedError),
 			});
 		});
 }

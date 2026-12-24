@@ -4331,6 +4331,8 @@ export type components = {
             needConfirmationToRead: boolean;
             silence: boolean;
             isActive: boolean;
+            /** Format: date-time */
+            autoArchiveAt: string | null;
             forYou: boolean;
             isRead?: boolean;
             reactions: {
@@ -6581,6 +6583,11 @@ export interface operations {
                     needConfirmationToRead?: boolean;
                     /** @default null */
                     userId?: string | null;
+                    /**
+                     * @description Time (in epoch milliseconds) at which the announcement ends automatically.
+                     * @default null
+                     */
+                    autoArchiveAt?: number | null;
                 };
             };
         };
@@ -6770,6 +6777,8 @@ export interface operations {
                         /** @enum {string} */
                         display: 'normal' | 'banner' | 'dialog';
                         isActive: boolean;
+                        /** Format: date-time */
+                        autoArchiveAt: string | null;
                         forExistingUsers: boolean;
                         silence: boolean;
                         needConfirmationToRead: boolean;
@@ -6843,6 +6852,8 @@ export interface operations {
                     silence?: boolean;
                     needConfirmationToRead?: boolean;
                     isActive?: boolean;
+                    /** @description Time (in epoch milliseconds) at which the announcement ends automatically. */
+                    autoArchiveAt?: number | null;
                 };
             };
         };

@@ -834,6 +834,7 @@ export type Endpoints = {
             | 'AUTHENTICATION_FAILED'
             | 'CREDENTIAL_REQUIRED'
             | 'INTERNAL_ERROR'
+            | 'INVALID_AUTO_ARCHIVE_AT'
             | 'INVALID_PARAM'
             | 'PAYLOAD_TOO_LARGE'
             | 'PERMISSION_DENIED'
@@ -875,6 +876,7 @@ export type Endpoints = {
             | 'AUTHENTICATION_FAILED'
             | 'CREDENTIAL_REQUIRED'
             | 'INTERNAL_ERROR'
+            | 'INVALID_AUTO_ARCHIVE_AT'
             | 'INVALID_PARAM'
             | 'NO_SUCH_ANNOUNCEMENT'
             | 'PAYLOAD_TOO_LARGE'
@@ -6278,6 +6280,7 @@ export type Endpoints = {
             | 'INVALID_PARAM'
             | 'NO_SUCH_CODE'
             | 'PAYLOAD_TOO_LARGE'
+            | 'USED_EMAIL_ADDRESS'
             | 'YOUR_ACCOUNT_SUSPENDED';
     };
 };

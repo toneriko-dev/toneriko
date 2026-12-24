@@ -20,6 +20,7 @@ import {
 } from '@/core/announcement/announcement-read-store.js';
 import {
 	fetchAnnouncementByIdFromDatabase,
+	isAnnouncementActive,
 	listAnnouncementsForUserFromDatabase,
 	listUnreadAnnouncementsForUserFromDatabase,
 	updateAnnouncementInDatabase,
@@ -110,7 +111,8 @@ async function packApiAnnouncement(
 		forYou: announcement.userId === user?.id,
 		needConfirmationToRead: announcement.needConfirmationToRead,
 		silence: announcement.silence,
-		isActive: announcement.isActive,
+		isActive: isAnnouncementActive(announcement),
+		autoArchiveAt: announcement.autoArchiveAt?.toISOString() ?? null,
 		isRead: isRead !== null ? isRead : undefined,
 		reactions,
 		myReaction: user == null ? undefined : (myReaction ?? null),
@@ -269,7 +271,7 @@ async function fetchReactableAnnouncement(
 		throw reactAnnouncementNotFoundError();
 	}
 	// 終了したお知らせは読むだけ。件数は見えるが付け外しはできない。
-	if (!announcement.isActive) {
+	if (!isAnnouncementActive(announcement)) {
 		throw announcementNotActiveError();
 	}
 	return announcement;

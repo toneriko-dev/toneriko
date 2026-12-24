@@ -56,6 +56,7 @@ admin/announcements/create.imageUrl<anyOf0>: minLength=0
 admin/announcements/create.icon: enum=["info","warning","error","success"]
 admin/announcements/create.display: enum=["normal","banner","dialog"]
 admin/announcements/create.userId<anyOf0>: pattern="^[a-zA-Z0-9]+$" format="misskey:id"
+admin/announcements/create.autoArchiveAt<anyOf0>: minimum=0 maximum=8640000000000000
 admin/announcements/delete: required=["id"]
 admin/announcements/delete.id: pattern="^[a-zA-Z0-9]+$" format="misskey:id"
 admin/announcements/list.limit: minimum=1 maximum=100
@@ -72,6 +73,7 @@ admin/announcements/update.text: minLength=1
 admin/announcements/update.imageUrl<anyOf0>: minLength=0
 admin/announcements/update.icon: enum=["info","warning","error","success"]
 admin/announcements/update.display: enum=["normal","banner","dialog"]
+admin/announcements/update.autoArchiveAt<anyOf0>: minimum=0 maximum=8640000000000000
 admin/avatar-decorations/create: required=["description","name","url"]
 admin/avatar-decorations/create.name: minLength=1
 admin/avatar-decorations/create.url: minLength=1

@@ -155,6 +155,10 @@ export const createAnnouncementReadInDatabase = bindDatabaseOperation(
 	AnnouncementReadStore.createAnnouncementReadInDatabase,
 );
 export const createAnnouncementInDatabase = bindDatabaseOperation(AnnouncementStore.createAnnouncementInDatabase);
+export const updateAnnouncementInDatabase = bindDatabaseOperation(AnnouncementStore.updateAnnouncementInDatabase);
+export const listUnreadAnnouncementsForUserFromDatabase = bindDatabaseOperation(
+	AnnouncementStore.listUnreadAnnouncementsForUserFromDatabase,
+);
 export const createAbuseUserReportInDatabase = bindDatabaseOperation(
 	AbuseUserReportStore.createAbuseUserReportInDatabase,
 );

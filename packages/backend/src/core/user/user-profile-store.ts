@@ -85,14 +85,22 @@ export async function fetchUserProfileByEmailFromDatabase(
 	return row ? deserializeUserProfile(row) : null;
 }
 
+/** ドメイン (最後の @ より後ろ) は、大文字と小文字の違いを同じアドレスとみなす。@ より前は区別する。 */
 export async function countVerifiedUserProfilesByEmailFromDatabase(
 	db: MiDrizzleDatabase,
 	email: NonNullable<MiUserProfile['email']>,
 ): Promise<number> {
+	const local = email.slice(0, email.lastIndexOf('@') + 1);
 	const [row] = await db
 		.select({ value: count() })
 		.from(userProfile)
-		.where(and(eq(userProfile.emailVerified, true), eq(userProfile.email, email)));
+		.where(
+			and(
+				eq(userProfile.emailVerified, true),
+				sql`lower(${userProfile.email}) = lower(${email})`,
+				sql`starts_with(${userProfile.email}, ${local})`,
+			),
+		);
 
 	return row?.value ?? 0;
 }

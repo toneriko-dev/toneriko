@@ -4772,6 +4772,10 @@ export interface Locale extends ILocale {
      */
     "emailVerificationFailedError": string;
     /**
+     * このメールアドレスは、すでに別のアカウントで使われています。設定で、別のメールアドレスに変えてください。
+     */
+    "emailUsedByAnotherAccount": string;
+    /**
      * リアクションする
      */
     "doReaction": string;
@@ -6144,6 +6148,18 @@ export interface Locale extends ILocale {
          */
         "end": string;
         /**
+         * 終了日時
+         */
+        "autoArchiveAt": string;
+        /**
+         * この日時を過ぎると、お知らせは自動で終わります。空欄なら、終了するまで続きます。
+         */
+        "autoArchiveAtDescription": string;
+        /**
+         * 終了日時には、今より後の日時を指定してください。
+         */
+        "autoArchiveAtMustBeFuture": string;
+        /**
          * アクティブなお知らせが多いため、UXが低下する可能性があります。終了したお知らせはアーカイブすることを検討してください。
          */
         "tooManyActiveAnnouncementDescription": string;
@@ -7253,6 +7269,10 @@ export interface Locale extends ILocale {
          * 確認のメールを送れませんでした。メールアドレスを確認して、時間をおいてもう一度登録してください。
          */
         "emailSendFailed": string;
+        /**
+         * このメールアドレスは、すでに別のアカウントで使われています。そのアカウントでログインするか、別のメールアドレスでもう一度登録してください。
+         */
+        "emailTaken": string;
     };
     "_accountDelete": {
         /**

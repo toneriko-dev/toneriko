@@ -6,7 +6,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <template>
 <div v-if="$i" :class="$style.root">
 	<MkA
-		v-for="announcement in $i.unreadAnnouncements.filter(x => x.display === 'banner')"
+		v-for="announcement in $i.unreadAnnouncements.filter(x => x.display === 'banner' && isAnnouncementActive(x, now))"
 		:key="announcement.id"
 		:class="$style.item"
 		:to="`/announcements/${announcement.id}`"
@@ -24,7 +24,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
+import { isAnnouncementActive } from '@/features/announcement/auto-archive.js';
+import { useLowresTime } from '@/composables/useLowresTime.js';
 import { $i } from '@/i.js';
+
+const now = useLowresTime();
 </script>
 
 <style lang="scss" module>

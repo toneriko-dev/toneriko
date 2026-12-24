@@ -90,13 +90,14 @@ export const adminEndpoints = implementEndpoints<ShellDependencies>()(adminContr
 	'admin/ad/update': async ({ deps, input, me }) => {
 		await handleApiAdminAdUpdate(deps, me, input);
 	},
-	'admin/announcements/create': async ({ deps, input, me }) => await handleApiAdminAnnouncementsCreate(deps, me, input),
+	'admin/announcements/create': async ({ deps, errors, input, me }) =>
+		await handleApiAdminAnnouncementsCreate(deps, me, input, errors),
 	'admin/announcements/delete': async ({ deps, input, me }) => {
 		await handleApiAdminAnnouncementsDelete(deps, me, input);
 	},
 	'admin/announcements/list': async ({ deps, input }) => await handleApiAdminAnnouncementsList(deps, input),
-	'admin/announcements/update': async ({ deps, input, me }) => {
-		await handleApiAdminAnnouncementsUpdate(deps, me, input);
+	'admin/announcements/update': async ({ deps, errors, input, me }) => {
+		await handleApiAdminAnnouncementsUpdate(deps, me, input, errors);
 	},
 	'admin/avatar-decorations/create': async ({ deps, input, me }) =>
 		await handleApiAdminAvatarDecorationsCreate(deps, me, input),

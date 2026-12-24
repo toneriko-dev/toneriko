@@ -28,6 +28,7 @@ import {
 	countAntennasByUserIdFromDatabase,
 	createAbuseUserReportInDatabase,
 	createAnnouncementInDatabase,
+	updateAnnouncementInDatabase,
 	createAnnouncementReadInDatabase,
 	createAvatarDecorationInDatabase,
 	createBlockingInDatabase,
@@ -3279,6 +3280,60 @@ describe('Endpoints', () => {
 	});
 
 	describe('admin/announcements', () => {
+		test('admin/announcements は、終了日時に今より後だけを受け付け、終わったお知らせを過去の一覧へ移す', async () => {
+			const body = { title: 'auto archive', text: 'body', imageUrl: null };
+			const statuses = async (id: string) =>
+				await Promise.all(
+					(['active', 'archived', 'all'] as const).map(async (status) => {
+						const list = await api('admin/announcements/list', { limit: 100, status }, alice);
+						return list.body.find((announcement) => announcement.id === id) ?? null;
+					}),
+				);
+
+			for (const autoArchiveAt of [Date.now() - 1000, 0]) {
+				const past = await api('admin/announcements/create', { ...body, autoArchiveAt }, alice);
+				expect(past.status).toBe(400);
+				expect(castAsError(past.body as any).error.code).toBe('INVALID_AUTO_ARCHIVE_AT');
+			}
+
+			const autoArchiveAt = Date.now() + 60_000;
+			const created = await api('admin/announcements/create', { ...body, autoArchiveAt }, alice);
+			expect(created.status).toBe(200);
+			const { id } = created.body;
+			const iso = new Date(autoArchiveAt).toISOString();
+			const active = { isActive: true, autoArchiveAt: iso };
+			expect(await statuses(id)).toMatchObject([active, null, active]);
+
+			const denied = await api('admin/announcements/update', { id, autoArchiveAt: Date.now() - 1000 }, alice);
+			expect(denied.status).toBe(400);
+			expect(castAsError(denied.body as any).error.code).toBe('INVALID_AUTO_ARCHIVE_AT');
+
+			// 終了日時を過ぎた状態にする。
+			const ended = new Date(Date.now() - 1000);
+			await updateAnnouncementInDatabase(db, id, { autoArchiveAt: ended });
+			const over = { isActive: false, autoArchiveAt: ended.toISOString() };
+			expect(await statuses(id)).toMatchObject([null, over, over]);
+
+			// 終わったお知らせも、終了日時を変えなければ直せる。続いている扱いには戻らない。
+			const fixed = await api(
+				'admin/announcements/update',
+				{ id, title: 'fixed', isActive: true, autoArchiveAt: ended.getTime() },
+				alice,
+			);
+			expect(fixed.status).toBe(204);
+			expect(await statuses(id)).toMatchObject([null, { ...over, title: 'fixed' }, over]);
+
+			// 終了日時を外すと、また続く。省略すると、終了日時は変わらない。
+			expect((await api('admin/announcements/update', { id, autoArchiveAt: null }, alice)).status).toBe(204);
+			const reopened = { isActive: true, autoArchiveAt: null };
+			expect(await statuses(id)).toMatchObject([reopened, null, reopened]);
+			expect((await api('admin/announcements/update', { id, autoArchiveAt }, alice)).status).toBe(204);
+			expect((await api('admin/announcements/update', { id, isActive: false }, alice)).status).toBe(204);
+			const archived = { isActive: false, autoArchiveAt: iso };
+			expect(await statuses(id)).toMatchObject([null, archived, archived]);
+			expect((await api('admin/announcements/delete', { id }, alice)).status).toBe(204);
+		});
+
 		test('admin/announcements は作成、一覧、更新、削除、ログを維持する', async () => {
 			const now = Date.now();
 			const title = `hono-announcement-${now}`;
