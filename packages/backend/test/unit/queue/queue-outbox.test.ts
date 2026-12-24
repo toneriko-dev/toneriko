@@ -30,6 +30,7 @@ import {
 	fetchQueueOutboxStats,
 	publishDbOutboxRowEagerly,
 	releaseDbOutboxJobs,
+	runDbOutboxJobWithoutTransaction,
 	runInlineDbOutboxJobs,
 	runQueuedDbOutboxJob,
 	waitForDbOutboxJob,
@@ -476,6 +477,269 @@ describe('queue outbox', () => {
 			await (await runtime.dbQueue.getJob(`outbox-${outboxId}`))?.remove();
 			await runtime.db.delete(queueOutbox).where(eq(queueOutbox.id, outboxId));
 		}
+	});
+
+	describe('発行済みの DB ジョブの照合', () => {
+		async function publishFanout(count = 1) {
+			const ids: string[] = [];
+			for (let index = 0; index < count; index++) {
+				ids.push(
+					await enqueueDbJobInOutbox(
+						runtime.db,
+						'notePostCreate',
+						{ noteId: genId(), stage: 'fanout', silent: false, mentionedUserIds: [], reply: null, renote: null },
+						{ removeOnComplete: true },
+					),
+				);
+			}
+			await dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+			await runtime.db
+				.update(queueOutbox)
+				.set({ availableAt: new Date(0) })
+				.where(inArray(queueOutbox.id, ids));
+			return ids;
+		}
+
+		async function cleanUp(ids: string[]) {
+			for (const id of ids) await runtime.dbQueue.remove(`outbox-${id}`);
+			await runtime.db.delete(queueOutbox).where(inArray(queueOutbox.id, ids));
+		}
+
+		/** 照合による queue の読み取りを止め、再開するまで待たせる。 */
+		function pauseQueueRead() {
+			const entered = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const getJob = runtime.dbQueue.getJob.bind(runtime.dbQueue);
+			const spy = vi.spyOn(runtime.dbQueue, 'getJob').mockImplementation(async (id) => {
+				const job = await getJob(id);
+				entered.resolve();
+				await resume.promise;
+				return job;
+			});
+			return { entered: entered.promise, resume: resume.resolve, restore: () => spy.mockRestore() };
+		}
+
+		test('queue の応答を待つ間もジョブは実行でき、照合は確定した結果を戻さない', async () => {
+			const ids = await publishFanout();
+			const read = pauseQueueRead();
+			let dispatching: Promise<number> | undefined;
+			let executing: Promise<void> | undefined;
+			try {
+				dispatching = dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+				await read.entered;
+				executing = runQueuedDbOutboxJob(runtime.db, `outbox-${ids[0]!}`, async () => {}, true);
+				expect(await Promise.race([executing.then(() => 'executed'), delay(3000, 'blocked')])).toBe('executed');
+				read.resume();
+				await dispatching;
+				expect(await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, ids[0]!))).toMatchObject([
+					{ state: 'completed' },
+				]);
+			} finally {
+				read.resume();
+				await Promise.allSettled([dispatching, executing]);
+				read.restore();
+				await cleanUp(ids);
+			}
+		});
+
+		const startMoveWorker = (task: () => Promise<void>) =>
+			new Bull.Worker(
+				QUEUE.DB,
+				async (job) => await runDbOutboxJobWithoutTransaction(runtime.db, job.id!, task),
+				baseWorkerOptions(runtime.config, QUEUE.DB),
+			);
+
+		/** 引っ越しの後続を 2 件失敗させる。最終失敗は SQL に記録されず、照合が確定する。ID 順に返す。 */
+		async function failTwoMoves() {
+			const enqueueMove = async () =>
+				await enqueueDbJobInOutbox(
+					runtime.db,
+					'accountMove',
+					{ srcId: genId(), movedToUri: 'https://remote.example.test/users/1', movePreventUris: [] },
+					{ attempts: 1, removeOnComplete: true, removeOnFail: false },
+				);
+			const ids: [string, string] = [await enqueueMove(), await enqueueMove()];
+			await dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+			const failing = startMoveWorker(async () => await Promise.reject(new Error('move failed')));
+			try {
+				await vi.waitFor(async () => {
+					for (const id of ids) {
+						expect(await (await runtime.dbQueue.getJob(`outbox-${id}`))?.getState()).toBe('failed');
+					}
+				});
+			} finally {
+				await failing.close();
+			}
+			await runtime.db
+				.update(queueOutbox)
+				.set({ availableAt: new Date(0) })
+				.where(inArray(queueOutbox.id, ids));
+			return ids;
+		}
+
+		/** 再試行した行は発行済みのまま、もう一方は失敗で確定し、再試行したジョブは 1 回実行されて行が消える。 */
+		async function expectOnlyRetriedToRun(retried: string, dead: string) {
+			const read = async (id: string) => await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, id));
+			expect(await read(retried)).toMatchObject([{ state: 'published', deadLetterReason: null }]);
+			expect(await read(dead)).toMatchObject([
+				{
+					state: 'deadLetter',
+					deadLetterReason: 'deliveryFailed',
+					lastError: { message: 'move failed', attemptsMade: 1 },
+				},
+			]);
+			const task = vi.fn(async () => {});
+			const worker = startMoveWorker(task);
+			try {
+				await vi.waitFor(async () => expect(await read(retried)).toEqual([]));
+				expect(task).toHaveBeenCalledOnce();
+			} finally {
+				await worker.close();
+			}
+		}
+
+		test('ほかの行の応答を待つ間に管理者が再試行したジョブは、失敗として確定せずに実行する', async () => {
+			const ids = await failTwoMoves();
+			const [retried, slow] = ids;
+			const failureRead = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const getJob = runtime.dbQueue.getJob.bind(runtime.dbQueue);
+			const spy = vi.spyOn(runtime.dbQueue, 'getJob').mockImplementation(async (jobId) => {
+				const job = await getJob(jobId);
+				if (jobId === `outbox-${slow}`) await resume.promise;
+				if (jobId === `outbox-${retried}` && job != null) {
+					const getState = job.getState.bind(job);
+					job.getState = async () => {
+						const state = await getState();
+						failureRead.resolve();
+						return state;
+					};
+				}
+				return job;
+			});
+			let dispatching: Promise<number> | undefined;
+			try {
+				dispatching = dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+				await failureRead.promise;
+				await retryQueueJob(runtime, 'db', `outbox-${retried}`);
+				resume.resolve();
+				await dispatching;
+				await expectOnlyRetriedToRun(retried, slow);
+			} finally {
+				resume.resolve();
+				await Promise.allSettled([dispatching]);
+				spy.mockRestore();
+				await cleanUp(ids);
+			}
+		});
+
+		test('先の行の失敗を確定する間に管理者が再試行したジョブは、失敗として確定せずに実行する', async () => {
+			const ids = await failTwoMoves();
+			const [dead, retried] = ids;
+			const updating = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const transaction = runtime.db.transaction.bind(runtime.db);
+			const spy = vi.spyOn(runtime.db, 'transaction').mockImplementation(
+				async (task, options) =>
+					await transaction(async (tx) => {
+						const update = tx.update.bind(tx);
+						tx.update = ((table: typeof queueOutbox) => {
+							const builder = update(table);
+							const set = builder.set.bind(builder);
+							builder.set = ((values: Parameters<typeof set>[0]) => {
+								const query = set(values);
+								if (values.state !== 'deadLetter') return query;
+								const where = query.where.bind(query);
+								// 先の行の更新だけを止める。後の行は、再開してから判定する。
+								query.where = (async (condition: Parameters<typeof where>[0]) => {
+									updating.resolve();
+									await resume.promise;
+									return await where(condition);
+								}) as unknown as typeof query.where;
+								return query;
+							}) as typeof builder.set;
+							return builder;
+						}) as typeof tx.update;
+						return await task(tx);
+					}, options),
+			);
+			let dispatching: Promise<number> | undefined;
+			try {
+				dispatching = dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+				await updating.promise;
+				await retryQueueJob(runtime, 'db', `outbox-${retried}`);
+				resume.resolve();
+				await dispatching;
+				await expectOnlyRetriedToRun(retried, dead);
+			} finally {
+				resume.resolve();
+				await Promise.allSettled([dispatching]);
+				spy.mockRestore();
+				await cleanUp(ids);
+			}
+		});
+
+		test('queue の応答を待つ間に別の実行者へ移った行とジョブは変えない', async () => {
+			const ids = await publishFanout();
+			const [id] = ids as [string];
+			// 完了したまま残るジョブは、照合が消して発行し直す対象になる。
+			// 実行中のジョブは消せないので、入れ替えてから worker を動かす。
+			await runtime.dbQueue.remove(`outbox-${id}`);
+			await (runtime.dbQueue as unknown as Bull.Queue).add(
+				'notePostCreate',
+				{},
+				{ jobId: `outbox-${id}`, removeOnComplete: false },
+			);
+			const worker = new Bull.Worker(QUEUE.DB, async () => {}, baseWorkerOptions(runtime.config, QUEUE.DB));
+			await vi.waitFor(async () =>
+				expect(await (await runtime.dbQueue.getJob(`outbox-${id}`))?.getState()).toBe('completed'),
+			);
+			await worker.close();
+			const read = pauseQueueRead();
+			const successor = { leaseToken: genId(), leaseExpiresAt: new Date(Date.now() + 60_000) };
+			let dispatching: Promise<number> | undefined;
+			try {
+				dispatching = dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+				await read.entered;
+				const takeover = runtime.db.update(queueOutbox).set(successor).where(eq(queueOutbox.id, id)).returning();
+				expect(await Promise.race([takeover, delay(3000, 'blocked')])).toHaveLength(1);
+				read.resume();
+				await dispatching;
+				expect(await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, id))).toMatchObject([
+					{ state: 'reconciling', leaseToken: successor.leaseToken },
+				]);
+				read.restore();
+				expect(await runtime.dbQueue.getJob(`outbox-${id}`)).toBeDefined();
+			} finally {
+				read.resume();
+				await Promise.allSettled([dispatching]);
+				read.restore();
+				await cleanUp(ids);
+			}
+		});
+
+		test('多数の行を照合しても、queue の往復を 1 件ずつ待たない', async () => {
+			const ids = await publishFanout(20);
+			const getJob = runtime.dbQueue.getJob.bind(runtime.dbQueue);
+			let active = 0;
+			let peakActive = 0;
+			const spy = vi.spyOn(runtime.dbQueue, 'getJob').mockImplementation(async (id) => {
+				active++;
+				peakActive = Math.max(peakActive, active);
+				await delay(10);
+				active--;
+				return await getJob(id);
+			});
+			try {
+				await dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+				expect(peakActive).toBe(ids.length);
+				const rows = await runtime.db.select().from(queueOutbox).where(inArray(queueOutbox.id, ids));
+				expect(rows.map((row) => row.state)).toEqual(ids.map(() => 'published'));
+			} finally {
+				spy.mockRestore();
+				await cleanUp(ids);
+			}
+		});
 	});
 
 	test('a missing or expired execution outcome is never acknowledged as success', async () => {

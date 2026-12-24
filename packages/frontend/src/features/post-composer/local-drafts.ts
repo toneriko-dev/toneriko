@@ -18,6 +18,12 @@ export type LocalDraftScope = {
 	renoteId?: string | undefined;
 };
 
+/**
+ * 削除の記録を残す時間。別のタブが削除の前に保存した版は、遅れて見えることがある。
+ * 版は保存した時刻を stamp に持つので、この時間より後に、記録より古い版が新しく現れることはない。
+ */
+const DELETION_RETENTION_MS = 60 * 60 * 1000;
+
 const PREFIX = 'miux:local-draft:';
 
 type StoredDraftVersion = {
@@ -95,9 +101,18 @@ function pruneVersions(): void {
 		if (version.draft !== null) drafts[scope] = version.draft;
 	}
 	const kept = pruneLocalDrafts(drafts);
+	const superseded = new Set<string>();
 	for (const version of versions) {
 		const current = latest.get(version.scope)!;
+		if (version.key !== current.key) superseded.add(version.scope);
 		if (version.key !== current.key || (current.draft !== null && !(version.scope in kept))) {
+			miLocalStorage.removeItem(version.key);
+		}
+	}
+	// 削除の記録は、隠す相手の古い版が無くなってから消す。同じ回に古い版を消した投稿先は、次の整理に回す。
+	const expiredBefore = Date.now() - DELETION_RETENTION_MS;
+	for (const [scope, version] of latest) {
+		if (version.draft === null && version.stamp < expiredBefore && !superseded.has(scope)) {
 			miLocalStorage.removeItem(version.key);
 		}
 	}
@@ -139,6 +154,7 @@ export function readLocalDraft(scope: LocalDraftScope): unknown {
  * 同期で独立した不変の版を追加する。削除も版として残すので、整理前の古い版から復活しない。
  * 同じ stamp で競合する同一投稿先の編集は版の鍵の辞書順で決まり、異なる投稿先は互いを上書きしない。
  * 整理は snapshot に含まれる版だけを消すため、その後に追加された版を古い判断で消さない。
+ * 削除の版は、同じ投稿先の古い版が無くなり、DELETION_RETENTION_MS を過ぎた後の整理で消す。
  */
 export function writeLocalDraft(scope: LocalDraftScope, draft: { updatedAt: string }, hasContent: boolean): void {
 	const scopeKey = scopeOf(scope);
