@@ -634,6 +634,8 @@ export async function insertFollowingWithSideEffects(
 		byUnlocking?: boolean;
 		/** 申請を経ない承認の根拠が、対象の利用者もフォローしていることか。 */
 		approvedByFollowBack?: boolean;
+		/** 申請を経ない承認の根拠が、引っ越す前からのフォローを確かめたことか。 */
+		approvedByMove?: boolean;
 	},
 ): Promise<boolean> {
 	const requestExists = await deps.db.transaction(async (transaction) => {
@@ -663,6 +665,7 @@ export async function insertFollowingWithSideEffects(
 			if (
 				isRemoteUser(follower) &&
 				!options.approvedByFollowBack &&
+				!options.approvedByMove &&
 				isPendingFollowRedelivery(request, options.requestId, options.followeeProfile)
 			) {
 				throw new FollowConditionChangedError();

@@ -129,6 +129,7 @@ async function evaluateFollow(
 			followeeProfile,
 		);
 	let approvedByFollowBack = false;
+	let approvedByMove = false;
 
 	// 承認条件を確認する必要がある組み合わせでは、フォロー要求として保留する。
 	if (
@@ -155,13 +156,14 @@ async function evaluateFollow(
 		}
 
 		// 移行元からこのアカウントへのフォロー関係があり、移行元・移行先の参照が一致する場合は自動承認する。
-		if (!autoAccept && !isRedelivery && (followee.isLocked || isNewAccount)) {
-			autoAccept = !!(await validateAlsoKnownAs(
+		if (!autoAccept && (followee.isLocked || isNewAccount)) {
+			approvedByMove = !!(await validateAlsoKnownAs(
 				deps,
 				follower,
 				(_oldSrc, newSrc) => followingExistsInDatabase(deps.db, newSrc.id, followee.id),
 				true,
 			));
+			autoAccept = approvedByMove;
 		}
 
 		if (!autoAccept) {
@@ -175,7 +177,7 @@ async function evaluateFollow(
 		deps,
 		follower,
 		followee,
-		omitUndefined({ withReplies, followeeProfile, silent, requestId, approvedByFollowBack }),
+		omitUndefined({ withReplies, followeeProfile, silent, requestId, approvedByFollowBack, approvedByMove }),
 	);
 
 	return 'ok';

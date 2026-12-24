@@ -522,6 +522,34 @@ describe('hono-queue-relationship', () => {
 				expect(await resultOf(follower, followee)).toEqual(['following']);
 			});
 
+			test.each([
+				{ name: 'フォロワーなら成立する', isFollower: true, status: 'ok', result: 'following', accepts: 1 },
+				{
+					name: 'フォロワーでなければ申請のまま',
+					isFollower: false,
+					status: 'ok: follow request already pending',
+					result: 'request',
+					accepts: 0,
+				},
+			])(
+				'鍵付きの利用者への申請中に引っ越しを確認できるようになり、引っ越す前のアカウントが$name',
+				async ({ isFollower, status, result, accepts }) => {
+					const { followee, follower, receive } = await createPending({ isLocked: true });
+					const old = await createTestRemoteUser(deps, 'old-account.example.com');
+					if (isFollower) {
+						await createFollowingInDatabase(deps.db, { id: genId(), followerId: old.id, followeeId: followee.id });
+					}
+					// 取得したばかりの相手は、引っ越しの確認で取り直さない。
+					const lastFetchedAt = new Date();
+					await updateUserInDatabase(deps.db, old.id, { movedToUri: follower.uri, lastFetchedAt });
+					await updateUserInDatabase(deps.db, follower.id, { alsoKnownAs: old.uri, lastFetchedAt });
+
+					expect(await receive()).toBe(status);
+					expect(await resultOf(follower, followee)).toEqual([result]);
+					expect(await countAccepts(follower)).toBe(accepts);
+				},
+			);
+
 			test('承認制をやめた後に届くと成立する', async () => {
 				const { followee, follower, receive } = await createPending();
 				await updateUserProfileInDatabase(deps.db, followee.id, { followApprovalRemoteSeconds: null });
