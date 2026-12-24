@@ -65,8 +65,7 @@ test('shutdown drains a parent that still needs outbox publication and the DB co
 			},
 			{ removeOnComplete: true },
 		);
-		await waitForDbOutboxJob(runtime.db, runtime.dbQueue, outboxId);
-		parentCompleted = true;
+		parentCompleted = (await waitForDbOutboxJob(runtime.db, runtime.dbQueue, outboxId)) === 'completed';
 	};
 	const workers = createQueueWorkers({
 		...workerDependencies,

@@ -403,7 +403,7 @@ describe('queue outbox', () => {
 				},
 				baseWorkerOptions(runtime.config, QUEUE.DB),
 			);
-			await waiting;
+			expect(await waiting).toBe('completed');
 			expect(await runtime.redis.get(marker)).toBe('executed');
 		} finally {
 			await worker?.close();
@@ -764,6 +764,34 @@ describe('queue outbox', () => {
 			);
 		} finally {
 			await runtime.db.delete(queueOutbox).where(eq(queueOutbox.id, outboxId));
+		}
+	});
+
+	test.each([
+		{ name: 'ジョブを実行する worker がない', stallQueue: false },
+		{ name: 'queue が応答しない', stallQueue: true },
+	])('待機は期限で終わり、予定の行を残す ($name)', async ({ stallQueue }) => {
+		const outboxId = await enqueueDbJobInOutbox(
+			runtime.db,
+			'notePostCreate',
+			{ noteId: genId(), stage: 'fanout', silent: false, mentionedUserIds: [], reply: null, renote: null },
+			{ removeOnComplete: true },
+		);
+		const stalled = Promise.withResolvers<undefined>();
+		const getJob = vi.spyOn(runtime.dbQueue, 'getJob');
+		if (stallQueue) getJob.mockReturnValue(stalled.promise);
+		try {
+			const waiting = waitForDbOutboxJob(runtime.db, runtime.dbQueue, outboxId, 1000);
+			expect(await Promise.race([waiting, delay(5000, 'still waiting')])).toBe('unconfirmed');
+			// 25 ms 間隔で確かめ続けると 1 秒で 30 回を超える。
+			expect(getJob.mock.calls.length).toBeLessThanOrEqual(10);
+			expect(await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, outboxId))).toMatchObject([
+				{ state: 'ready' },
+			]);
+		} finally {
+			getJob.mockRestore();
+			await runtime.db.delete(queueOutbox).where(eq(queueOutbox.id, outboxId));
+			stalled.resolve(undefined);
 		}
 	});
 

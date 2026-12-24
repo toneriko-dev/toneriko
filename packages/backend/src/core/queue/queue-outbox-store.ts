@@ -38,6 +38,10 @@ const READY_BATCH_SIZE = 500;
 const RECONCILE_BATCH_SIZE = 500;
 // 待機元が終了した場合も実行結果を蓄積し続けない。期限切れは成功ではなく結果不明とする。
 const EXECUTION_OUTCOME_TTL_MS = 60 * 60 * 1000;
+/** 別の実行者に移った処理の終了を、応答が待つ上限。 */
+export const EXECUTION_WAIT_TIMEOUT_MS = 5000;
+const EXECUTION_POLL_INITIAL_MS = 25;
+const EXECUTION_POLL_MAX_MS = 500;
 
 type OutboxDbJobName =
 	| 'deleteAccount'
@@ -806,21 +810,45 @@ export async function runInlineDbOutboxJobs(
 	}
 }
 
-/** inline の引継ぎ後も、fanout/antenna は queue 受理ではなく処理終了まで待つ。 */
-export async function waitForDbOutboxJob(db: MiDrizzleDatabase, dbQueue: DbQueue, outboxId: string): Promise<void> {
-	for (;;) {
-		const row = await fetchQueueOutboxByIdFromDatabase(db, outboxId);
-		if (row == null) throw new Error(`Queue outbox execution outcome is unavailable: ${outboxId}`);
-		if (row.state === 'deadLetter') {
-			throw new Error(row.lastError?.message ?? 'Queue outbox job is dead-lettered');
+/**
+ * inline の引継ぎ後も、fanout/antenna は queue 受理ではなく処理終了まで待つ。
+ * 期限までに成功も失敗も確認できなければ unconfirmed を返す。行は残るので、処理は worker が続ける。
+ */
+export async function waitForDbOutboxJob(
+	db: MiDrizzleDatabase,
+	dbQueue: DbQueue,
+	outboxId: string,
+	timeoutMs = EXECUTION_WAIT_TIMEOUT_MS,
+): Promise<'completed' | 'unconfirmed'> {
+	const expiry = new AbortController();
+	const timer = setTimeout(() => expiry.abort(), timeoutMs);
+	const expired = new Promise<'unconfirmed'>((resolve) => {
+		expiry.signal.addEventListener('abort', () => resolve('unconfirmed'), { once: true });
+	});
+	const poll = async (): Promise<'completed' | 'unconfirmed'> => {
+		let interval = EXECUTION_POLL_INITIAL_MS;
+		while (!expiry.signal.aborted) {
+			const row = await fetchQueueOutboxByIdFromDatabase(db, outboxId);
+			if (row == null) throw new Error(`Queue outbox execution outcome is unavailable: ${outboxId}`);
+			if (row.state === 'deadLetter') {
+				throw new Error(row.lastError?.message ?? 'Queue outbox job is dead-lettered');
+			}
+			if (row.state === 'completed') {
+				await db.delete(queueOutbox).where(and(eq(queueOutbox.id, outboxId), eq(queueOutbox.state, 'completed')));
+				return 'completed';
+			}
+			const job = await dbQueue.getJob(row.externalJobId ?? `outbox-${outboxId}`);
+			if ((await job?.getState()) === 'failed') throw new Error(job?.failedReason ?? 'Queue outbox job failed');
+			await new Promise<void>((resolve) => setTimeout(resolve, interval));
+			interval = Math.min(interval * 2, EXECUTION_POLL_MAX_MS);
 		}
-		if (row.state === 'completed') {
-			await db.delete(queueOutbox).where(and(eq(queueOutbox.id, outboxId), eq(queueOutbox.state, 'completed')));
-			return;
-		}
-		const job = await dbQueue.getJob(row.externalJobId ?? `outbox-${outboxId}`);
-		if ((await job?.getState()) === 'failed') throw new Error(job?.failedReason ?? 'Queue outbox job failed');
-		await new Promise<void>((resolve) => setTimeout(resolve, 25));
+		return 'unconfirmed';
+	};
+	try {
+		// queue や DB が応答しない間は poll が進まないので、期限は poll の外で数える。
+		return await Promise.race([poll(), expired]);
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
