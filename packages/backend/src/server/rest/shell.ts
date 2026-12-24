@@ -64,7 +64,7 @@ export type ShellDependencies = AdminQueueEndpointDependencies & {
 		| 'initiateRegistration'
 		| 'verifyRegistration'
 	>;
-	emailService: Pick<EmailService, 'sendEmail' | 'validateEmailForAccount'>;
+	emailService: Pick<EmailService, 'sendEmail' | 'validateEmailAddress' | 'validateEmailForAccount'>;
 	chartWriters: ChartWriters;
 	notePostProcessing: NotePostProcessing;
 	logger: Pick<Logger, 'debug' | 'error' | 'info' | 'warn'>;

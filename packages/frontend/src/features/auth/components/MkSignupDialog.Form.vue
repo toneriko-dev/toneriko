@@ -93,6 +93,7 @@ import { misskeyApi } from '@/utility/misskey-api.js';
 import { instance } from '@/instance.js';
 import { i18n } from '@/i18n.js';
 import { login } from '@/accounts.js';
+import { getSignupErrorText } from '@/features/auth/signup-error.js';
 
 const props = withDefaults(
 	defineProps<{
@@ -323,8 +324,10 @@ async function onSubmit(): Promise<void> {
 			return null;
 		});
 
-	if (res && res.ok) {
-		if (res.status === 204 || instance.emailRequiredForSignup) {
+	if (res == null) return;
+
+	if (res.ok) {
+		if (res.status === 204) {
 			os.alert({
 				type: 'success',
 				title: i18n.ts._signup.almostThere,
@@ -344,13 +347,14 @@ async function onSubmit(): Promise<void> {
 			}
 		}
 	} else {
-		onSignupApiError();
+		const body = (await res.json().catch(() => null)) as { error?: { code?: string } } | null;
+		onSignupApiError(body?.error?.code);
 	}
 
 	submitting.value = false;
 }
 
-function onSignupApiError() {
+function onSignupApiError(code?: string) {
 	submitting.value = false;
 	hcaptcha.value?.reset?.();
 	cap.value?.reset?.();
@@ -360,7 +364,7 @@ function onSignupApiError() {
 
 	os.alert({
 		type: 'error',
-		text: i18n.ts.somethingHappened,
+		text: getSignupErrorText(code) ?? i18n.ts.somethingHappened,
 	});
 }
 </script>

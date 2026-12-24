@@ -31,6 +31,7 @@ import { i18n } from '@/i18n.js';
 import * as os from '@/os.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { login } from '@/accounts.js';
+import { getSignupErrorText } from '@/features/auth/signup-error.js';
 
 const submitting = ref(false);
 
@@ -50,13 +51,13 @@ function submit() {
 		.then((res) => {
 			return login(res.i, '/');
 		})
-		.catch(() => {
+		.catch((err) => {
 			submitting.value = false;
 
 			os.alert({
 				type: 'error',
 				title: i18n.ts.somethingHappened,
-				text: i18n.ts.emailVerificationFailedError,
+				text: getSignupErrorText(err?.code) ?? i18n.ts.emailVerificationFailedError,
 			});
 		});
 }

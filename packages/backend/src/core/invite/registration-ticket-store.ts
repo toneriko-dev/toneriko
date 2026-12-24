@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { and, asc, count, desc, eq, gt, isNotNull, isNull, lt, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gt, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import { registrationTicket } from '@/db/schema/registration-ticket.js';
 import type { RegistrationTicketInsert, RegistrationTicketRow } from '@/db/schema/registration-ticket.js';
@@ -23,17 +23,66 @@ export async function fetchRegistrationTicketByIdFromDatabase(
 	return row ?? null;
 }
 
-export async function fetchRegistrationTicketByPendingUserIdFromDatabase(
+/** 未使用で、期限内の招待コード。確認待ちの登録に結び付いていても、登録が終わるまでは未使用として扱う。 */
+function usableRegistrationTicketCondition(code: RegistrationTicketRow['code']) {
+	return and(
+		eq(registrationTicket.code, code),
+		isNull(registrationTicket.usedById),
+		or(isNull(registrationTicket.expiresAt), gt(registrationTicket.expiresAt, new Date())),
+	);
+}
+
+export async function isRegistrationTicketUsableInDatabase(
 	db: MiDrizzleDatabase,
-	pendingUserId: NonNullable<RegistrationTicketRow['pendingUserId']>,
-): Promise<RegistrationTicketRow | null> {
+	code: RegistrationTicketRow['code'],
+): Promise<boolean> {
 	const [row] = await db
-		.select()
+		.select({ id: registrationTicket.id })
 		.from(registrationTicket)
-		.where(eq(registrationTicket.pendingUserId, pendingUserId))
+		.where(usableRegistrationTicketCondition(code))
 		.limit(1);
 
-	return row ?? null;
+	return row != null;
+}
+
+/**
+ * 招待コードを確認待ちの登録に結び付ける。前の確認待ちに結び付いていれば付け替えるので、
+ * 途中でやめた登録やメールが届かなかった登録が、招待コードを使えないままにすることはない。
+ */
+export async function linkRegistrationTicketToPendingUserInDatabase(
+	db: MiDrizzleDatabase,
+	code: RegistrationTicketRow['code'],
+	pendingUserId: NonNullable<RegistrationTicketRow['pendingUserId']>,
+): Promise<boolean> {
+	const linked = await db
+		.update(registrationTicket)
+		.set({ pendingUserId })
+		.where(usableRegistrationTicketCondition(code))
+		.returning({ id: registrationTicket.id });
+
+	return linked.length > 0;
+}
+
+/**
+ * 招待コードを使用済みにする。同時に使われても、true になるのは 1 回だけ。
+ * 確認待ちの登録からは期限を見ない。期限は登録を申し込んだときに確かめてあり、確認の期限のほうが先に来る。
+ */
+export async function consumeRegistrationTicketInDatabase(
+	db: MiDrizzleDatabase,
+	target: { code: RegistrationTicketRow['code'] } | { pendingUserId: string },
+	usedById: MiUser['id'],
+): Promise<boolean> {
+	const consumed = await db
+		.update(registrationTicket)
+		.set({ usedById, usedAt: new Date(), pendingUserId: null })
+		.where(
+			'code' in target
+				? usableRegistrationTicketCondition(target.code)
+				: and(eq(registrationTicket.pendingUserId, target.pendingUserId), isNull(registrationTicket.usedById)),
+		)
+		.returning({ id: registrationTicket.id });
+
+	return consumed.length > 0;
 }
 
 export async function countRegistrationTicketsCreatedSinceFromDatabase(
@@ -108,14 +157,6 @@ export async function createRegistrationTicketsInDatabase(
 		}
 		return row;
 	});
-}
-
-export async function updateRegistrationTicketInDatabase(
-	db: MiDrizzleDatabase,
-	id: RegistrationTicketRow['id'],
-	values: Partial<RegistrationTicketInsert>,
-): Promise<void> {
-	await db.update(registrationTicket).set(values).where(eq(registrationTicket.id, id));
 }
 
 export async function deleteRegistrationTicketFromDatabase(

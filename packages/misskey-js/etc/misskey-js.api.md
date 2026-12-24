@@ -1391,7 +1391,7 @@ export type Endpoints = Overwrite<Endpoints_2, {
     };
     'signup': {
         req: SignupRequest;
-        res: SignupResponse;
+        res: SignupResponse | null;
     };
     'signup-pending': {
         req: SignupPendingRequest;

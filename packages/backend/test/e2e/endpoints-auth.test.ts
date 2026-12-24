@@ -178,7 +178,7 @@ describe('Endpoints', () => {
 
 			expect(res.status).toBe(200);
 			expect(typeof res.body === 'object' && !Array.isArray(res.body)).toBe(true);
-			expect(res.body.username).toBe(me.username);
+			expect(res.body?.username).toBe(me.username);
 
 			const signin = await api('signin-flow', me);
 			expect(signin.status).toBe(200);
@@ -187,7 +187,7 @@ describe('Endpoints', () => {
 			expect(typeof signedIn.i).toBe('string');
 			const current = await api('i', {}, { token: signedIn.i });
 			expect(current.status).toBe(200);
-			expect(current.body.id).toBe(res.body.id);
+			expect(current.body.id).toBe(res.body?.id);
 
 			const duplicate = await api('signup', me);
 			expect(duplicate.status).toBe(400);

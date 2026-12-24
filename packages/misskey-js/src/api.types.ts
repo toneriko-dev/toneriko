@@ -69,7 +69,8 @@ export type Endpoints = Overwrite<
 		// api.json に含まれない認証ルートは、生成型とは別に宣言する。
 		'signup': {
 			req: SignupRequest;
-			res: SignupResponse;
+			/** メールアドレスの確認が必要なサーバーでは null。届いたリンクから登録を終える。 */
+			res: SignupResponse | null;
 		},
 		'signup-pending': {
 			req: SignupPendingRequest;

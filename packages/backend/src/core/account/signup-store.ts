@@ -27,6 +27,8 @@ type SignupAccountInsert = {
 	publicKey: string;
 	privateKey: string;
 	claimRoot: boolean;
+	/** アカウントの作成と同じ transaction で行う処理。reject すると、アカウントも作られない。 */
+	onCreated?: (tx: MiDrizzleDatabase, accountId: MiUser['id']) => Promise<void>;
 };
 
 export class RootUserAlreadyAssignedError extends Error {}
@@ -109,6 +111,8 @@ export async function createSignupAccountInDatabase(
 			}
 			rootClaimed = true;
 		}
+
+		await data.onCreated?.(tx, account.id);
 
 		return { account, rootClaimed };
 	});

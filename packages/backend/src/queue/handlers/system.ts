@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { deleteExpiredUserPendingsFromDatabase } from '@/core/account/user-pending-store.js';
 import { deleteUserIpsOlderThanFromDatabase } from '@/core/user/user-ip-store.js';
 import { deactivateAntennasNotUsedSinceFromDatabase } from '@/core/antenna/antenna-store.js';
 import { deleteExpiredRoleAssignmentsFromDatabase } from '@/core/role/role-assignment-store.js';
@@ -81,6 +82,7 @@ export async function handleQueueClean(deps: QueueSystemDependencies): Promise<v
 	}
 
 	await deleteExpiredRoleAssignmentsFromDatabase(deps.db, new Date());
+	await deleteExpiredUserPendingsFromDatabase(deps.db);
 }
 
 export async function handleQueueAggregateRetention(deps: QueueSystemDependencies): Promise<void> {

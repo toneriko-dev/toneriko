@@ -7227,6 +7227,26 @@ export interface Locale extends ILocale {
          * 入力されたメールアドレス({email})宛に確認のメールが送信されました。メールに記載されたリンクにアクセスすると、アカウントの作成が完了します。メールに記載されているリンクの有効期限は30分です。
          */
         "emailSent": ParameterizedString<"email">;
+        /**
+         * 招待コードを使えません。正しいか、使用済みでないか、期限が切れていないかを確認してください。
+         */
+        "invalidInvitationCode": string;
+        /**
+         * このユーザー名は使えません。別のユーザー名で、もう一度登録してください。
+         */
+        "usernameTaken": string;
+        /**
+         * このメールアドレスは使えません。
+         */
+        "invalidEmailAddress": string;
+        /**
+         * このサーバーはメールを送信できないため、登録を受け付けられません。サーバーの管理者に連絡してください。
+         */
+        "emailNotConfigured": string;
+        /**
+         * 確認のメールを送れませんでした。メールアドレスを確認して、時間をおいてもう一度登録してください。
+         */
+        "emailSendFailed": string;
     };
     "_accountDelete": {
         /**

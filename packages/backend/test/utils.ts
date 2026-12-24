@@ -161,6 +161,7 @@ export const signup = async (
 	};
 
 	const res = await api('signup', q);
+	if (res.body == null) throw new Error('signup is waiting for an email confirmation');
 
 	return res.body;
 };
