@@ -120,7 +120,19 @@ import {
 	userListMembershipExistsInDatabase,
 } from '../fixtures.js';
 import type { TestDatabase } from '../fixtures.js';
-import { api, castAsError, origin, POLL, post, relativeFetch, role, signup, simpleGet, uploadFile } from '../utils.js';
+import {
+	api,
+	castAsError,
+	createAppToken,
+	origin,
+	POLL,
+	post,
+	relativeFetch,
+	role,
+	signup,
+	simpleGet,
+	uploadFile,
+} from '../utils.js';
 import type * as misskey from 'misskey-js';
 import { createEndpointsContext, getAt } from '../endpoints-context.js';
 import type { EndpointsContext } from '../endpoints-context.js';
@@ -360,6 +372,30 @@ describe('Endpoints', () => {
 			const countAfterCleanup = await api('notes/drafts/count', {}, alice);
 			expect(countAfterCleanup.status).toBe(200);
 			expect(countAfterCleanup.body).toBe(countBeforeCreate.body);
+		});
+
+		test('下書きの作成・更新・削除は write:notes を持つアプリだけができる', async () => {
+			const attempt = async (permissions: Parameters<typeof createAppToken>[1]) => {
+				const app = { token: await createAppToken(alice, permissions) };
+				const own = await api('notes/drafts/create', { text: 'draft scope' }, alice);
+				expect(own.status).toBe(200);
+				const draftId = own.body.createdDraft.id;
+				const created = await api('notes/drafts/create', { text: 'draft from app' }, app);
+				const updated = await api('notes/drafts/update', { draftId, text: 'updated by app' }, app);
+				const deleted = await api('notes/drafts/delete', { draftId }, app);
+				for (const id of [draftId, created.body?.createdDraft?.id]) {
+					if (id != null) await api('notes/drafts/delete', { draftId: id }, alice);
+				}
+				return [created, updated, deleted];
+			};
+
+			const before = await api('notes/drafts/count', {}, alice);
+			for (const denied of await attempt(['write:account'])) {
+				expect(denied.status).toBe(403);
+				expect(castAsError(denied.body as any).error.code).toBe('PERMISSION_DENIED');
+			}
+			expect((await attempt(['write:notes'])).map((res) => res.status)).toStrictEqual([200, 200, 204]);
+			expect((await api('notes/drafts/count', {}, alice)).body).toBe(before.body);
 		});
 
 		test('notes/drafts/create validates scheduling and referenced entities', async () => {

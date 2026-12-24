@@ -328,7 +328,7 @@ export const endpointMetas = {
 
 			prohibitMoved: true,
 
-			kind: 'write:account',
+			kind: 'write:notes',
 
 			res: {
 				type: 'object',
@@ -457,7 +457,7 @@ export const endpointMetas = {
 
 			prohibitMoved: true,
 
-			kind: 'write:account',
+			kind: 'write:notes',
 
 			errors: {
 				noSuchNoteDraft: {
@@ -477,7 +477,7 @@ export const endpointMetas = {
 
 			prohibitMoved: true,
 
-			kind: 'write:account',
+			kind: 'write:notes',
 
 			res: {
 				type: 'object',

@@ -185,7 +185,7 @@ clips/unfavorite: credential prohibit-moved kind=write:clip-favorite
 clips/update: credential prohibit-moved kind=write:account
 drive: credential kind=read:drive
 drive/files: credential kind=read:drive
-drive/files/attached-chat-messages: credential kind=read:drive
+drive/files/attached-chat-messages: credential kind=read:chat
 drive/files/attached-notes: credential kind=read:drive
 drive/files/check-existence: credential kind=read:drive
 drive/files/create: credential prohibit-moved kind=write:drive
@@ -326,10 +326,10 @@ notes/conversation: anonymous
 notes/create: credential prohibit-moved kind=write:notes
 notes/delete: credential kind=write:notes
 notes/drafts/count: credential prohibit-moved kind=read:account
-notes/drafts/create: credential prohibit-moved kind=write:account
-notes/drafts/delete: credential prohibit-moved kind=write:account
+notes/drafts/create: credential prohibit-moved kind=write:notes
+notes/drafts/delete: credential prohibit-moved kind=write:notes
 notes/drafts/list: credential prohibit-moved kind=read:account
-notes/drafts/update: credential prohibit-moved kind=write:account
+notes/drafts/update: credential prohibit-moved kind=write:notes
 notes/favorites/create: credential prohibit-moved kind=write:favorites
 notes/favorites/delete: credential kind=write:favorites
 notes/featured: anonymous
