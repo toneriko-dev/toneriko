@@ -13,10 +13,10 @@ import type { MiDrizzleDatabase } from '@/drizzle.js';
 import { ApiError } from '../error.js';
 import type { MainStreamPublisher } from '../../../core/notification/notification.js';
 import { packMeDetailed } from '../user/user.js';
-import type { UserPackingDependencies } from '../../../core/user/user-packing.js';
+import type { MePackingDependencies } from '../../../core/user/user-packing.js';
 import { parseApiParams } from '../validation.js';
 
-export type VerifyEmailDependencies = UserPackingDependencies & {
+export type VerifyEmailDependencies = MePackingDependencies & {
 	db: MiDrizzleDatabase;
 	publishMainStream?: MainStreamPublisher;
 };

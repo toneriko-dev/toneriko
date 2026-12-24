@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { listFollowRequestsByFollowerIdsFromDatabase } from '@/core/user/follow-request-store.js';
 import { listMuteeIdsByMuterIdFromDatabase } from '@/core/user/muting-store.js';
 import { fetchRoleByIdFromDatabase } from '@/core/role/role-store.js';
 import { fetchUserProfileByUserIdFromDatabase } from '@/core/user/user-profile-store.js';
@@ -12,6 +13,7 @@ import type { Packed } from '@/misc/json-schema.js';
 import type { MiGroupedNotification, MiNotification } from '@/models/Notification.js';
 import type { MiNote } from '@/models/Note.js';
 import type { MiUser } from '@/models/User.js';
+import { notificationTypes } from '@/types.js';
 import { packChatRoomInvitation } from '../chat/chat-packing.js';
 import type { ChatDependencies } from '../chat/chat-packing.js';
 import { packNote } from '../note/note-packing.js';
@@ -39,8 +41,34 @@ const NOTE_REQUIRED_NOTIFICATION_TYPES = new Set([
 	'scheduledNotePosted',
 ]);
 
+const currentNotificationTypes: ReadonlySet<string> = new Set(notificationTypes);
+
+/** 通知のストリームの項目を読み取る。廃止した種別の通知は保存期間が過ぎるまで Redis に残るので、読み出し時に除く。 */
+export function parseStoredNotifications(entries: [id: string, fields: string[]][]): MiNotification[] {
+	return entries.flatMap(([, fields]) => {
+		const data = fields[1];
+		if (data == null) return [];
+		const notification = JSON.parse(data) as MiNotification;
+		return currentNotificationTypes.has(notification.type) ? [notification] : [];
+	});
+}
+
+/** 承認・拒否・取り下げで申請がなくなった、フォロー申請の通知を除く。 */
+export async function filterPendingFollowRequests<T extends MiNotification | MiGroupedNotification>(
+	deps: Pick<NotificationsListDependencies, 'db'>,
+	notifications: T[],
+): Promise<T[]> {
+	const followerIds = notifications.flatMap((x) => (x.type === 'receiveFollowRequest' ? [x.notifierId] : []));
+	if (followerIds.length === 0) {
+		return notifications;
+	}
+	const requests = await listFollowRequestsByFollowerIdsFromDatabase(deps.db, followerIds);
+	const followerIdsWithRequest = new Set(requests.map((request) => request.followerId));
+	return notifications.filter((x) => x.type !== 'receiveFollowRequest' || followerIdsWithRequest.has(x.notifierId));
+}
+
 export async function filterValidNotifiers<T extends MiNotification | MiGroupedNotification>(
-	deps: NotificationsListDependencies,
+	deps: Pick<NotificationsListDependencies, 'db'>,
 	notifications: T[],
 	meId: MiUser['id'],
 ): Promise<{ notifications: T[]; notifiers: Map<MiUser['id'], MiUser> }> {

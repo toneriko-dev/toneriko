@@ -35,7 +35,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <script lang="ts" setup>
 import * as Misskey from 'misskey-js';
-import { computed, markRaw, ref, watch } from 'vue';
+import { computed, markRaw, onUnmounted, ref, watch } from 'vue';
 import MkPagination from '@/components/layout/MkPagination.vue';
 import MkButton from '@/components/form/MkButton.vue';
 import { userPage, acct } from '@/filters/user.js';
@@ -43,6 +43,7 @@ import * as os from '@/os.js';
 import { i18n } from '@/i18n.js';
 import { definePage } from '@/page.js';
 import { $i } from '@/i.js';
+import { updateCurrentAccountPartial } from '@/accounts.js';
 import { Paginator } from '@/utility/paginator.js';
 
 const tab = ref($i?.isLocked ? 'list' : 'sent');
@@ -61,10 +62,23 @@ watch(
 	{ immediate: true },
 );
 
+let left = false;
+onUnmounted(() => {
+	left = true;
+});
+
+/** 届いた申請に答えた後に一覧を読み直し、残りがなければメニューの印を消す。 */
+async function reloadReceived() {
+	const received = paginator;
+	await received.reload();
+	// 途中でタブやページを離れると、一覧は空のまま終わる。
+	if (!left && paginator === received && !received.error.value) {
+		updateCurrentAccountPartial({ hasPendingReceivedFollowRequest: received.items.value.length > 0 });
+	}
+}
+
 function accept(user: Misskey.entities.UserLite) {
-	os.apiWithDialog('following/requests/accept', { userId: user.id }).then(() => {
-		paginator.reload();
-	});
+	os.apiWithDialog('following/requests/accept', { userId: user.id }).then(reloadReceived);
 }
 
 async function reject(user: Misskey.entities.UserLite) {
@@ -77,9 +91,7 @@ async function reject(user: Misskey.entities.UserLite) {
 		return;
 	}
 
-	await os.apiWithDialog('following/requests/reject', { userId: user.id }).then(() => {
-		paginator.reload();
-	});
+	await os.apiWithDialog('following/requests/reject', { userId: user.id }).then(reloadReceived);
 }
 
 async function cancel(user: Misskey.entities.UserLite) {

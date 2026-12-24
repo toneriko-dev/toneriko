@@ -28,11 +28,11 @@ import type { MiUserProfile } from '@/models/UserProfile.js';
 import { ApiError } from '../error.js';
 import type { CredentialEventPublisher, InternalEventPublisher, MainStreamPublisher } from '../../../core/events.js';
 import { packMeDetailed } from '../user/user.js';
-import type { UserPackingDependencies } from '../../../core/user/user-packing.js';
+import type { MePackingDependencies } from '../../../core/user/user-packing.js';
 import type { MeDetailedApiResponse } from '../user/user.js';
 import { parseApiParams } from '../validation.js';
 
-export type AccountSecurityDependencies = UserPackingDependencies & {
+export type AccountSecurityDependencies = MePackingDependencies & {
 	config: Config;
 	meta: MiMeta;
 	db: MiDrizzleDatabase;

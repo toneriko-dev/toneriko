@@ -338,6 +338,11 @@ async function publishFollowToLocalFollower(
 	await enqueueUserWebhook(deps, follower.id, 'follow', packedFollowee);
 }
 
+/** 届いたフォロー申請が増減したことを、本人の画面へ知らせる。 */
+async function publishMeUpdated(deps: FollowingDependencies, me: MiUser): Promise<void> {
+	deps.publishMainStream?.(me.id, 'meUpdated', await packMeDetailed(deps, me, { includeSecrets: false }));
+}
+
 async function publishFollowedToLocalFollowee(
 	deps: FollowingDependencies,
 	followee: MiUser,
@@ -480,13 +485,7 @@ export async function createFollowRequestWithSideEffects(
 	if (isLocalUser(followee)) {
 		const packedFollower = await packUserLite(deps, follower);
 		deps.publishMainStream?.(followee.id, 'receiveFollowRequest', packedFollower);
-		deps.publishMainStream?.(
-			followee.id,
-			'meUpdated',
-			await packMeDetailed(deps, followee, {
-				includeSecrets: false,
-			}),
-		);
+		await publishMeUpdated(deps, followee);
 		trackPromise(createNotifierNotification(deps, followee.id, follower, { type: 'receiveFollowRequest' }));
 	}
 }
@@ -694,6 +693,10 @@ export async function insertFollowingWithSideEffects(
 		options.silent ? Promise.resolve() : publishFollowToLocalFollower(deps, follower, followee),
 		publishFollowedToLocalFollowee(deps, followee, follower, options.awaitNotification),
 	]);
+	// 一括の承認では、すべて終えてから 1 回だけ知らせる。
+	if (requestExists && !options.byUnlocking && isLocalUser(followee)) {
+		await publishMeUpdated(deps, followee);
+	}
 	return true;
 }
 
@@ -1051,11 +1054,7 @@ export async function acceptAllFollowRequests(deps: FollowingDependencies, follo
 
 	if (accepted) {
 		const freshFollowee = await fetchUserByIdOrFailFromDatabase(deps.db, followee.id);
-		deps.publishMainStream?.(
-			followee.id,
-			'meUpdated',
-			await packMeDetailed(deps, freshFollowee, { includeSecrets: false }),
-		);
+		await publishMeUpdated(deps, freshFollowee);
 	}
 	if (failures.length > 0) throw new AggregateError(failures, 'Some follow requests could not be approved');
 	return accepted;
@@ -1121,13 +1120,7 @@ export async function handleApiFollowingRequestsCancel(
 	}
 
 	if (isLocalUser(followee)) {
-		deps.publishMainStream?.(
-			followee.id,
-			'meUpdated',
-			await packMeDetailed(deps, followee, {
-				includeSecrets: false,
-			}),
-		);
+		await publishMeUpdated(deps, followee);
 	}
 
 	return await packUserLite(deps, followee);
@@ -1141,7 +1134,9 @@ export async function handleApiFollowingRequestsReject(
 	const followee = me;
 	const follower = await fetchTargetUserOrThrow(deps, params.userId, followingRequestsRejectNoSuchUserError);
 
-	await cancelFollowRequest(deps, follower, followee);
+	if (await cancelFollowRequest(deps, follower, followee)) {
+		await publishMeUpdated(deps, followee);
+	}
 
 	if (isLocalUser(follower)) {
 		await publishUnfollowToLocalFollower(deps, follower, followee);

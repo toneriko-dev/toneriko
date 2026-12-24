@@ -13,10 +13,10 @@ import type { MiLocalUser } from '@/models/User.js';
 import type { MainStreamPublisher } from '../../../core/events.js';
 import { ApiError } from '../error.js';
 import { packUserDetailed } from '../user/user.js';
-import type { UserPackingDependencies } from '../../../core/user/user-packing.js';
+import type { MePackingDependencies } from '../../../core/user/user-packing.js';
 import { parseApiParams } from '../validation.js';
 
-export type PagePushDependencies = UserPackingDependencies & {
+export type PagePushDependencies = MePackingDependencies & {
 	publishMainStream?: MainStreamPublisher;
 };
 

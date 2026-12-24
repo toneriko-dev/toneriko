@@ -28,11 +28,11 @@ import type { RelayDeliverDependencies } from '../../../core/activitypub/notes-a
 import { fetchRolePolicies } from '../../../core/role/role-policy.js';
 import type { RolePolicyDependencies } from '../../../core/role/role-policy.js';
 import { packMeDetailed } from '../user/user.js';
-import type { UserPackingDependencies } from '../../../core/user/user-packing.js';
+import type { MePackingDependencies } from '../../../core/user/user-packing.js';
 import type { MeDetailedApiResponse } from '../user/user.js';
 import { parseApiParams } from '../validation.js';
 
-export type AccountPinDependencies = RolePolicyDependencies & RelayDeliverDependencies & UserPackingDependencies;
+export type AccountPinDependencies = RolePolicyDependencies & RelayDeliverDependencies & MePackingDependencies;
 
 function iPinNoSuchNoteError(): ApiError {
 	return new ApiError({

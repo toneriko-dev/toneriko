@@ -27,7 +27,7 @@ import type { MiUser } from '@/models/User.js';
 import { packNoteMany } from '../note/note.js';
 import type { NoteDependencies } from '../../../core/note/note-packing.js';
 import { packUserDetailedMany } from '../user/user.js';
-import type { UserPackingDependencies } from '../../../core/user/user-packing.js';
+import type { MePackingDependencies } from '../../../core/user/user-packing.js';
 import type { MeDetailedApiResponse, UserDetailedNotMeApiResponse } from '../user/user.js';
 import { collectRedisListTimelineNotes } from '../note/redis-list-timeline.js';
 import { resolveApiDateIdBounds } from '../date-id-pagination.js';
@@ -87,7 +87,7 @@ export async function handleApiRolesShow(
 }
 
 export async function handleApiRolesUsers(
-	deps: RoleDependencies & UserPackingDependencies,
+	deps: RoleDependencies & MePackingDependencies,
 	me: { id: MiUser['id'] } | null | undefined,
 	params: Params<typeof rolesUsersParamDef>,
 	errors: ContractErrors<(typeof miscContracts)['roles/users']>,

@@ -59,6 +59,7 @@ import { assertApiRateLimit, isApiRateLimitedForUser } from '../rate-limit.js';
 import { completeApiSignin } from './signin.js';
 import type { SigninDependencies, SigninFlowResult, SigninRequest } from './signin.js';
 import { packUserLite } from '../../../core/user/user-packing.js';
+import type { MePackingDependencies } from '../../../core/user/user-packing.js';
 import { packMeDetailed } from '../user/user.js';
 
 type SignupBody = {
@@ -143,9 +144,14 @@ function assertUsernameAvailableForNonRoot(meta: MiMeta, usernameLower: string):
 	}
 }
 
-export async function packSignupUser(deps: SignupDependencies, user: MiUser, token: string): Promise<SignupResponse> {
+export async function packSignupUser(
+	deps: MePackingDependencies,
+	user: MiUser,
+	token: string,
+	options: { includeUnread?: boolean } = {},
+): Promise<SignupResponse> {
 	// MeDetailed は交差型なので、展開すると片方の省略可能な項目の型が混ざる。組み立てたものに token だけを足す。
-	return Object.assign(await packMeDetailed(deps, user, { includeSecrets: true }), { token });
+	return Object.assign(await packMeDetailed(deps, user, { ...options, includeSecrets: true }), { token });
 }
 
 export async function createLocalSignupAccount(
@@ -249,10 +255,11 @@ export async function createLocalSignupAccount(
 	return { account, token };
 }
 
-type EmailSignupDependencies = SignupDependencies & {
-	redis: Redis.Redis;
-	emailService: Pick<EmailService, 'sendEmail' | 'validateEmailAddress'>;
-};
+type EmailSignupDependencies = SignupDependencies &
+	MePackingDependencies & {
+		redis: Redis.Redis;
+		emailService: Pick<EmailService, 'sendEmail' | 'validateEmailAddress'>;
+	};
 
 /**
  * 登録を確認待ちとして保存し、確認メールを送る。アカウントは確認が済んだときに作る。

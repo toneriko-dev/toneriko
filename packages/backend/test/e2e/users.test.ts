@@ -327,6 +327,16 @@ describe('ユーザー', () => {
 			await post(userFollowRequesting, { text: 'test' });
 			userFollowRequested = userLocking;
 			await api('following/create', { userId: userFollowRequested.id }, userFollowRequesting);
+
+			// 未読の通知は届いてから 2 秒後に数えられる。自分の情報を比べる検査の途中で数が変わらないよう、
+			// フォローされた通知が数えられるまで待つ。
+			await vi.waitFor(
+				async () => {
+					const me = await successfulApiCall({ endpoint: 'i', parameters: {}, user: alice });
+					if (me.unreadNotificationsCount !== 1) throw new Error('まだ数えられていない');
+				},
+				{ timeout: 20_000, interval: 200 },
+			);
 		},
 		1000 * 60 * 10,
 	);

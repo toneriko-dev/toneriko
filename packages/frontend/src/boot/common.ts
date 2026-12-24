@@ -283,12 +283,13 @@ export async function common(app: App<Element>, prepareVue: () => Promise<void>,
 	}
 
 	//#region ユーザー情報の取得
+	let accountRefreshed: Promise<void> = Promise.resolve();
 	if ($i?.token) {
 		if (_DEV_) {
 			console.log('account cache found. refreshing...');
 		}
 
-		refreshCurrentAccount();
+		accountRefreshed = refreshCurrentAccount();
 	}
 	//#endregion
 
@@ -386,6 +387,8 @@ export async function common(app: App<Element>, prepareVue: () => Promise<void>,
 
 	return {
 		isClientUpdated,
+		/** 自分の情報を取り直すと解決する。失敗したときも、手元の情報のまま解決する。 */
+		accountRefreshed,
 		lastVersion,
 		app,
 	};

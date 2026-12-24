@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Config } from '@/config.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { MiMeta, MiRole, MiUser, MiUserProfile } from '@/models/entities.js';
+import type { MePackingDependencies } from '@/core/user/user-packing.js';
 
 const {
 	getApiRolePoliciesMock,
@@ -145,10 +146,12 @@ async function packWithRoles(roles: MiRole[], rootUserId: string | null = null) 
 				showRoleBadgesOfRemoteUsers: true,
 				iconUrl: null,
 			} as MiMeta,
+			redis: {} as MePackingDependencies['redis'],
 		},
 		createUser(),
 		{
 			includeSecrets: false,
+			includeUnread: false,
 			profile: createProfile(),
 		},
 	);

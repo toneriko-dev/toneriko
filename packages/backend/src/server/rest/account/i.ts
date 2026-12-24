@@ -16,11 +16,11 @@ import type { MiSignin } from '@/models/Signin.js';
 import type { MiLocalUser } from '@/models/User.js';
 import { userDeletedError } from '../error.js';
 import { packMeDetailed } from '../user/user.js';
-import type { UserPackingDependencies } from '../../../core/user/user-packing.js';
+import type { MePackingDependencies } from '../../../core/user/user-packing.js';
 import { parseApiParams } from '../validation.js';
 import { resolveApiDateIdPagination } from '../date-id-pagination.js';
 
-export type IDependencies = UserPackingDependencies & {
+export type IDependencies = MePackingDependencies & {
 	db: MiDrizzleDatabase;
 };
 
@@ -29,10 +29,7 @@ export const iSigninHistoryParamDef = z.object({
 	...paginationParams,
 });
 
-export function packApiSignin(
-	deps: IDependencies,
-	src: MiSignin,
-): {
+export function packApiSignin(src: MiSignin): {
 	id: string;
 	createdAt: string;
 	ip: string;
@@ -88,5 +85,5 @@ export async function handleApiISigninHistory(
 		untilId,
 	});
 
-	return history.map((record) => packApiSignin(deps, record));
+	return history.map((record) => packApiSignin(record));
 }

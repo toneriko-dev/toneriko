@@ -14,6 +14,8 @@ import type { SQL } from 'drizzle-orm';
 import type { Config } from '@/config.js';
 import * as Acct from '@/misc/acct.js';
 import { maximum } from '@/misc/prelude/array.js';
+import { listUnreadAnnouncementsForUserFromDatabase } from '@/core/announcement/announcement-store.js';
+import { countUnreadNotifications } from '@/core/notification/unread-notifications.js';
 import { listFrequentlyRepliedUsersFromDatabase, listHydratedNotesByIdsFromDatabase } from '@/core/note/note-store.js';
 import { getIdenticonUrl } from '@/core/drive/identicon-url.js';
 import {
@@ -51,6 +53,7 @@ import {
 	followRequestExistsInDatabase,
 	listFollowRequestFolloweeIdsByFollowerIdAndFolloweeIdsFromDatabase,
 	listFollowRequestFollowerIdsByFolloweeIdAndFollowerIdsFromDatabase,
+	receivedFollowRequestExistsInDatabase,
 } from '@/core/user/follow-request-store.js';
 import {
 	fetchFollowingByFollowerIdAndFolloweeIdFromDatabase,
@@ -81,6 +84,7 @@ import type { MiRole } from '@/models/Role.js';
 import type { MiUser } from '@/models/User.js';
 import type { MiUserNotePining } from '@/models/UserNotePining.js';
 import type { MiUserProfile } from '@/models/UserProfile.js';
+import { packAnnouncement } from '../admin/admin-announcements.js';
 import { ApiError } from '../error.js';
 import { populateEmojis } from '../../../core/note/note-packing.js';
 import { packNoteMany } from '../note/note.js';
@@ -95,7 +99,7 @@ import {
 } from '../../../core/role/role-policy.js';
 import type { RolePolicyDependencies } from '../../../core/role/role-policy.js';
 import { parseApiParams } from '../validation.js';
-import type { AvatarDecorationLite, UserPackingDependencies } from '@/core/user/user-packing.js';
+import type { AvatarDecorationLite, MePackingDependencies, UserPackingDependencies } from '@/core/user/user-packing.js';
 import {
 	buildAvatarDecorations,
 	getOnlineStatus,
@@ -109,6 +113,36 @@ export type UserDetailedNotMeApiResponse = Packed<'UserDetailedNotMe'>;
 type PackMeDetailedOptions = {
 	includeSecrets: boolean;
 	profile?: MiUserProfile;
+	/** 本人以外へ返すときは false にする。未読と届いた申請は、無いものとして返す。 */
+	includeUnread?: boolean;
+};
+
+async function fetchMyUnreadState(deps: MePackingDependencies, userId: MiUser['id']) {
+	const [announcements, hasPendingReceivedFollowRequest, unreadNotificationsCount, unreadChats] = await Promise.all([
+		listUnreadAnnouncementsForUserFromDatabase(deps.db, userId),
+		receivedFollowRequestExistsInDatabase(deps.db, userId),
+		countUnreadNotifications(deps, userId),
+		deps.redis.exists(`newChatMessagesExists:${userId}`),
+	]);
+	return {
+		hasUnreadAnnouncement: announcements.length > 0,
+		unreadAnnouncements: announcements.map((announcement) =>
+			packAnnouncement(deps.config, { ...announcement, isRead: false }, { id: userId }),
+		),
+		hasUnreadChatMessages: unreadChats > 0,
+		hasUnreadNotification: unreadNotificationsCount > 0,
+		unreadNotificationsCount,
+		hasPendingReceivedFollowRequest,
+	};
+}
+
+const NO_UNREAD_STATE: Awaited<ReturnType<typeof fetchMyUnreadState>> = {
+	hasUnreadAnnouncement: false,
+	unreadAnnouncements: [],
+	hasUnreadChatMessages: false,
+	hasUnreadNotification: false,
+	unreadNotificationsCount: 0,
+	hasPendingReceivedFollowRequest: false,
 };
 
 /**
@@ -544,7 +578,7 @@ function backupCodesStock(profile: MiUserProfile): 'none' | 'partial' | 'full' {
 }
 
 export async function packMeDetailed(
-	deps: UserPackingDependencies,
+	deps: MePackingDependencies,
 	user: MiUser,
 	options: PackMeDetailedOptions,
 ): Promise<MeDetailedApiResponse> {
@@ -570,6 +604,7 @@ export async function packMeDetailed(
 	);
 
 	const avatarDecorations = (await buildAvatarDecorations(deps, [user])).get(user.id) ?? [];
+	const unreadState = options.includeUnread === false ? NO_UNREAD_STATE : await fetchMyUnreadState(deps, user.id);
 
 	return {
 		id: user.id,
@@ -644,14 +679,9 @@ export async function packMeDetailed(
 		hideOnlineStatus: user.hideOnlineStatus,
 		hasUnreadSpecifiedNotes: false,
 		hasUnreadMentions: false,
-		hasUnreadAnnouncement: false,
 		hasUnreadAntenna: false,
 		hasUnreadChannel: false,
-		hasUnreadChatMessages: false,
-		hasUnreadNotification: false,
-		unreadNotificationsCount: 0,
-		hasPendingReceivedFollowRequest: false,
-		unreadAnnouncements: [],
+		...unreadState,
 		mutedWords: profile.mutedWords,
 		hardMutedWords: profile.hardMutedWords,
 		mutedInstances: profile.mutedInstances,
@@ -676,7 +706,7 @@ export async function packMeDetailed(
 }
 
 export async function packUserDetailed(
-	deps: UserPackingDependencies,
+	deps: MePackingDependencies,
 	user: MiUser,
 	me: { id: MiUser['id'] } | null | undefined,
 ): Promise<MeDetailedApiResponse | UserDetailedNotMeApiResponse> {
@@ -689,7 +719,7 @@ export async function packUserDetailed(
 
 /** packUserDetailedNotMeMany と同じく srcs の並びで返し、削除が確定したユーザーは null にする。 */
 export async function packUserDetailedMany(
-	deps: UserPackingDependencies,
+	deps: MePackingDependencies,
 	srcs: (MiUser['id'] | MiUser)[],
 	me: { id: MiUser['id'] } | null | undefined,
 ): Promise<(MeDetailedApiResponse | UserDetailedNotMeApiResponse | null)[]> {
@@ -714,7 +744,7 @@ export async function packUserDetailedMany(
 export const pinnedUsersParamDef = z.object({});
 
 export async function handleApiPinnedUsers(
-	deps: UserPackingDependencies,
+	deps: MePackingDependencies,
 	me: { id: MiUser['id'] } | null | undefined,
 ): Promise<(MeDetailedApiResponse | UserDetailedNotMeApiResponse)[]> {
 	const accounts = deps.meta.pinnedUsers.map((acct) => Acct.parse(acct));
@@ -727,7 +757,7 @@ export async function handleApiPinnedUsers(
 	return (await packUserDetailedMany(deps, orderedUsers, me)).filter((user) => user != null);
 }
 
-export type UsersShowDependencies = UserPackingDependencies &
+export type UsersShowDependencies = MePackingDependencies &
 	RolePolicyDependencies & {
 		chartWriters: ChartWriters;
 		resolveUser: (username: string, host: string) => Promise<MiUser>;
@@ -1031,7 +1061,7 @@ export const usersSearchParamDef = z.object({
 });
 
 export async function handleApiUsersSearch(
-	deps: UserPackingDependencies,
+	deps: MePackingDependencies,
 	me: MiUser | null | undefined,
 	params: Params<typeof usersSearchParamDef>,
 ) {
@@ -1141,7 +1171,7 @@ export const usersSearchByUsernameAndHostParamDef = z.union([
 ]);
 
 export async function handleApiUsersSearchByUsernameAndHost(
-	deps: UserPackingDependencies,
+	deps: MePackingDependencies,
 	me: MiUser | null | undefined,
 	params: Params<typeof usersSearchByUsernameAndHostParamDef>,
 ) {
@@ -1176,7 +1206,7 @@ export const usersRecommendationParamDef = z.object({
 });
 
 export async function handleApiUsersRecommendation(
-	deps: UserPackingDependencies,
+	deps: MePackingDependencies,
 	me: MiUser,
 	params: Params<typeof usersRecommendationParamDef>,
 ) {
@@ -1195,7 +1225,7 @@ export const usersGetFrequentlyRepliedUsersParamDef = z.object({
 });
 
 export async function handleApiUsersGetFrequentlyRepliedUsers(
-	deps: UserPackingDependencies,
+	deps: MePackingDependencies,
 	me: MiUser | null | undefined,
 	params: Params<typeof usersGetFrequentlyRepliedUsersParamDef>,
 	errors: ContractErrors<(typeof usersContracts)['users/get-frequently-replied-users']>,
@@ -1234,7 +1264,7 @@ export const usersParamDef = z.object({
 });
 
 export async function handleApiUsers(
-	deps: UserPackingDependencies,
+	deps: MePackingDependencies,
 	me: MiUser | null | undefined,
 	params: Params<typeof usersParamDef>,
 ) {

@@ -223,6 +223,9 @@ export async function xaddNotifications(
 	}
 }
 
+/** 通知を保存してから未読の知らせを流すまでの時間。 */
+export const UNREAD_NOTIFICATION_DELAY = 2000;
+
 type NotificationReceiveType = keyof MiUserProfile['notificationRecieveConfig'];
 
 export async function receivesNotification(
@@ -236,7 +239,7 @@ export async function receivesNotification(
 }
 
 /**
- * 既読にならないまま 2 秒たてば未読の知らせ (unreadNotification) を流す。クライアントの未読数のバッジはこれで増える。
+ * 既読にならないまま UNREAD_NOTIFICATION_DELAY たてば未読の知らせ (unreadNotification) を流す。クライアントの未読数のバッジはこれで増える。
  * redisId は通知を保存したストリームの ID。
  */
 function scheduleUnreadNotification(
@@ -246,7 +249,7 @@ function scheduleUnreadNotification(
 	packed: unknown,
 ): void {
 	trackPromise(
-		unrefDelay(2000)
+		unrefDelay(UNREAD_NOTIFICATION_DELAY)
 			.then(async () => {
 				const latestReadNotificationId = await deps.redis.get(`latestReadNotification:${userId}`);
 				if (latestReadNotificationId && latestReadNotificationId >= redisId) return;

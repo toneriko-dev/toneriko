@@ -72,7 +72,7 @@ function importRootComponent(): Promise<Component> {
 
 export async function mainBoot(app: App<Element>, setRootComponent: (component: Component) => void) {
 	let rootComponentPromise: Promise<Component> | null = null;
-	const { isClientUpdated } = await common(
+	const { isClientUpdated, accountRefreshed } = await common(
 		app,
 		async () => {
 			const rootComponent = await (rootComponentPromise ?? importRootComponent());
@@ -135,19 +135,22 @@ export async function mainBoot(app: App<Element>, setRootComponent: (component: 
 			}
 		});
 
-		for (const announcement of ($i.unreadAnnouncements ?? []).filter(
-			(x) => x.display === 'dialog' && isAnnouncementActive(x, Date.now()),
-		)) {
-			const { dispose } = popup(
-				MkAnnouncementDialog,
-				{
-					announcement,
-				},
-				{
-					closed: () => dispose(),
-				},
-			);
-		}
+		// 手元に残っている未読は前に開いたときのものなので、取り直してから開く。
+		void accountRefreshed.then(() => {
+			for (const announcement of ($i?.unreadAnnouncements ?? []).filter(
+				(x) => x.display === 'dialog' && isAnnouncementActive(x, Date.now()),
+			)) {
+				const { dispose } = popup(
+					MkAnnouncementDialog,
+					{
+						announcement,
+					},
+					{
+						closed: () => dispose(),
+					},
+				);
+			}
+		});
 
 		function onAnnouncementCreated(ev: { announcement: Misskey.entities.Announcement }) {
 			const announcement = ev.announcement;
@@ -251,7 +254,14 @@ export async function mainBoot(app: App<Element>, setRootComponent: (component: 
 			const main = markRaw(stream.useChannel('main', null, 'System'));
 
 			main.on('meUpdated', (i) => {
-				updateCurrentAccountPartial(i);
+				// 既読の知らせと入れ違いに、読む前の数が届くことがある。増えた分は unreadNotification で届くので、ここでは増やさない。
+				const { unreadNotificationsCount: received } = i as Misskey.entities.MeDetailed;
+				const unreadNotificationsCount = Math.min(received, $i?.unreadNotificationsCount ?? 0);
+				updateCurrentAccountPartial({
+					...i,
+					hasUnreadNotification: unreadNotificationsCount > 0,
+					unreadNotificationsCount,
+				});
 			});
 
 			main.on('readAllNotifications', () => {

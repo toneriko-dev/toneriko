@@ -16,6 +16,7 @@ vi.mock('@/store.js', () => ({ store: { realtimeMode: true } }));
 vi.mock('@/stream.js', () => ({
 	useStream: () => ({ useChannel: () => ({ on: vi.fn(), dispose: disposeConnection }) }),
 }));
+vi.mock('@/accounts.js', () => ({ updateCurrentAccountPartial: vi.fn() }));
 vi.mock('@/os.js', () => ({ contextMenu: vi.fn(), popup: vi.fn() }));
 vi.mock('@/features/notification/components/MkNotification.vue', () => ({ default: { template: '<div />' } }));
 vi.mock('@/features/note/components/MkNote.vue', () => ({ default: { template: '<div />' } }));

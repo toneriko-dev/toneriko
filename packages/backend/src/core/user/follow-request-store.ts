@@ -60,6 +60,29 @@ export async function followRequestExistsInDatabase(
 	return row != null;
 }
 
+const receivedFollowRequestExistsPlan = defineCachedQueryPlan((db) => {
+	const selection = { id: followRequest.id };
+	return {
+		query: db
+			.select(selection)
+			.from(followRequest)
+			.where(eq(followRequest.followeeId, sql.placeholder('followeeId')))
+			.limit(1),
+		selection,
+		metadata: { type: 'select', tables: [getTableName(followRequest)] },
+	};
+});
+
+/** 返事を待っているフォロー申請が、1 件でも届いているか。 */
+export async function receivedFollowRequestExistsInDatabase(
+	db: MiDrizzleDatabase,
+	followeeId: MiUser['id'],
+): Promise<boolean> {
+	const [row] = await receivedFollowRequestExistsPlan.execute(db, { followeeId });
+
+	return row != null;
+}
+
 export async function createFollowRequestInDatabase(
 	db: MiDrizzleDatabase,
 	data: FollowRequestInsert,

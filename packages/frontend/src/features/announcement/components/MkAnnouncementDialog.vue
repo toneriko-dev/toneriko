@@ -37,8 +37,7 @@ import { misskeyApi } from '@/utility/misskey-api.js';
 import MkModal from '@/components/overlay/MkModal.vue';
 import MkButton from '@/components/form/MkButton.vue';
 import { i18n } from '@/i18n.js';
-import { $i } from '@/i.js';
-import { updateCurrentAccountPartial } from '@/accounts.js';
+import { removeUnreadAnnouncement } from '@/features/announcement/read-state.js';
 
 const props = defineProps<{
 	announcement: Misskey.entities.Announcement;
@@ -66,9 +65,7 @@ async function ok() {
 
 	modal.value?.close();
 	misskeyApi('i/read-announcement', { announcementId: props.announcement.id });
-	updateCurrentAccountPartial({
-		unreadAnnouncements: $i!.unreadAnnouncements.filter((a) => a.id !== props.announcement.id),
-	});
+	removeUnreadAnnouncement(props.announcement.id);
 }
 
 function onBgClick() {

@@ -32,11 +32,11 @@ import { userIsAdministrator } from '../../../core/role/role-policy.js';
 import { createLocalSignupAccount, packSignupUser } from '../auth/signup.js';
 import type { SignupDependencies, SignupResponse } from '../auth/signup.js';
 import { packMeDetailed, packUserDetailedNotMe } from '../user/user.js';
-import type { UserPackingDependencies } from '../../../core/user/user-packing.js';
+import type { MePackingDependencies } from '../../../core/user/user-packing.js';
 import type { MeDetailedApiResponse, UserDetailedNotMeApiResponse } from '../user/user.js';
 import { parseApiParams } from '../validation.js';
 
-export type AdminAccountsDependencies = UserPackingDependencies &
+export type AdminAccountsDependencies = MePackingDependencies &
 	AccountUpdateDependencies &
 	SignupDependencies & {
 		dbQueue: DbQueue;
@@ -130,7 +130,7 @@ export async function handleApiAdminAccountsCreate(
 		throw error;
 	}
 
-	return await packSignupUser(deps, created.account, created.token);
+	return await packSignupUser(deps, created.account, created.token, { includeUnread: false });
 }
 
 export async function handleApiAdminAccountsFindByEmail(
@@ -208,5 +208,6 @@ export async function handleApiAdminUpdateProxyAccount(
 
 	return await packMeDetailed(deps, after.user, {
 		includeSecrets: false,
+		includeUnread: false,
 	});
 }
