@@ -33,7 +33,11 @@ import {
 	updatePollVotesInDatabase,
 } from '@/core/note/poll-store.js';
 import { createPollVoteInDatabase, listPollVotesByNoteAndUserFromDatabase } from '@/core/note/poll-vote-store.js';
-import { fetchNoteByUriFromDatabase, updateRemoteNoteContentInDatabase } from '@/core/note/note-store.js';
+import {
+	fetchNoteByIdFromDatabase,
+	fetchNoteByUriFromDatabase,
+	updateRemoteNoteContentInDatabase,
+} from '@/core/note/note-store.js';
 import { fetchUserByIdFromDatabase } from '@/core/user/user-store.js';
 import { blockingExistsInDatabase } from '@/core/user/blocking-store.js';
 import { genId } from '@/misc/id/gen-id.js';
@@ -350,14 +354,14 @@ export async function voteFromAp(deps: ApNoteDependencies, actor: MiUser, note: 
 /**
  * ノートの本文を MFM で取り出す。Misskey 系の元の MFM があればそれを、無ければ HTML から変換する。
  *
- * 引用先を取り込めている (hasQuote) なら、HTML にある引用先の URL を除く。取り込めていなければ、引用先をたどる
- * 手がかりはその URL だけなので残す。本文が URL だけで、ほかに中身 (hasOtherContent) もないときも残す。
+ * 引用先 (quote) を取り込めているなら、HTML にある引用先へのリンクを除く。取り込めていなければ、引用先をたどる
+ * 手がかりはそのリンクだけなので残す。本文が URL だけで、ほかに中身 (hasOtherContent) もないときも残す。
  * 除くと引用先だけのノートになり、単なるリノートに変わる。
  */
 function extractNoteText(
 	deps: ApNoteDependencies,
 	note: IPost,
-	{ hasQuote, hasOtherContent }: { hasQuote: boolean; hasOtherContent: boolean },
+	{ quote, hasOtherContent }: { quote: MiNote | null; hasOtherContent: boolean },
 ): string | null {
 	if (note.source?.mediaType === 'text/x.misskeymarkdown' && typeof note.source.content === 'string') {
 		return note.source.content;
@@ -367,8 +371,12 @@ function extractNoteText(
 	}
 	if (typeof note.content === 'string') {
 		const { htmlToMfm } = createApMfmService(createMfmService(deps.config as Config));
-		if (hasQuote) {
-			const text = htmlToMfm(note.content, note.tag, { removeQuoteUrl: true });
+		if (quote != null) {
+			const quoteUrls =
+				quote.userHost == null
+					? [`${deps.config.instance.url}/notes/${quote.id}`]
+					: [quote.uri, quote.url].filter((url) => url != null);
+			const text = htmlToMfm(note.content, note.tag, { quoteUrls });
 			if (text !== '' || hasOtherContent) {
 				return text;
 			}
@@ -537,7 +545,7 @@ export async function createNoteFromAp(
 	}
 
 	const text = extractNoteText(deps, note, {
-		hasQuote: quote != null,
+		quote: quote ?? null,
 		hasOtherContent: cw != null || files.length > 0 || poll != null || reply != null,
 	});
 
@@ -639,7 +647,8 @@ export async function updateNoteFromAp(
 	const declaredComments = new Map<MiDriveFile['id'], string | null>();
 	const files = await resolveNoteAttachments(deps, actor, note, { declaredComments });
 	const text = extractNoteText(deps, note, {
-		hasQuote: existing.renoteId != null,
+		// 引用先が消えても renoteId は残るので、今もあるかを読んで確かめる。
+		quote: existing.renoteId == null ? null : await fetchNoteByIdFromDatabase(deps.db, existing.renoteId),
 		hasOtherContent: cw != null || files.length > 0 || existing.hasPoll || existing.replyId != null,
 	});
 

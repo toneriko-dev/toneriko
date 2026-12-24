@@ -97,16 +97,16 @@ describe('引用に付く引用先の URL の受信', () => {
 		expect(withCw).toMatchObject({ renoteId: expect.any(String), text: null, cw: 'cw' });
 	});
 
-	test('編集でも、引用先のあるノートからだけ URL を除く', async () => {
-		const quotedId = genId();
+	test('編集では、引用先が今もあり、その引用先へのリンクのときだけ URL を除く', async () => {
 		const base = { userId: actor.id, userHost: actor.host, text: 'quoted', visibility: 'public' as const };
-		await createNoteInDatabase(runtime.db, { ...base, id: quotedId, uri: uri() });
-		const edit = async (renoteId: string | null) => {
+		const [quotedId, quotedUri, publicUrl] = [genId(), uri(), uri('public')];
+		await createNoteInDatabase(runtime.db, { ...base, id: quotedId, uri: quotedUri, url: publicUrl });
+		const edit = async (renoteId: string | null, link: string) => {
 			const id = genId();
 			const noteUri = uri();
 			await createNoteInDatabase(runtime.db, { ...base, id, uri: noteUri, text: 'original', renoteId });
 			const object = note(noteUri, {
-				content: `<p>edited</p>${quoteInline('https://example.com/1')}`,
+				content: `<p>edited</p>${quoteInline(link)}`,
 				updated: '2026-01-02T03:04:05Z',
 			});
 			await performOneActivity(
@@ -117,7 +117,32 @@ describe('引用に付く引用先の URL の受信', () => {
 			);
 			return (await fetchNoteByIdFromDatabase(runtime.db, id))!.text;
 		};
-		expect(await edit(quotedId)).toBe('edited');
-		expect(await edit(null)).toContain('RE: https://example.com/1');
+		expect(await edit(quotedId, quotedUri)).toBe('edited');
+		expect(await edit(quotedId, publicUrl)).toBe('edited');
+		const another = uri();
+		expect(await edit(quotedId, another)).toContain(`RE: ${another}`);
+		expect(await edit(null, quotedUri)).toContain(`RE: ${quotedUri}`);
+		// 引用先が消えても、引用した側の renoteId は残る。
+		expect(await edit(genId(), quotedUri)).toContain(`RE: ${quotedUri}`);
+	});
+
+	test('こちらのノートの引用でも URL を除き、別のノートへの補足は残す', async () => {
+		const id = genId();
+		await createNoteInDatabase(runtime.db, {
+			id,
+			userId: actor.id,
+			userHost: null,
+			text: 'local',
+			visibility: 'public',
+		});
+		const local = `${runtime.config.instance.url}/notes/${id}`;
+		const another = uri();
+		const [same, different] = await Promise.all([
+			receive({ quoteUrl: local, content: `<p>hello</p>${quoteInline(local)}` }),
+			receive({ quoteUrl: local, content: `<p>hello</p>${quoteInline(another)}` }),
+		]);
+		expect(same).toMatchObject({ renoteId: id, text: 'hello' });
+		expect(different.renoteId).toBe(id);
+		expect(different.text).toContain(`RE: ${another}`);
 	});
 });

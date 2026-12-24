@@ -44,18 +44,39 @@ describe('MfmService', () => {
 	});
 
 	describe('fromHtml', () => {
-		test('removeQuoteUrl なら、引用先の URL を足した要素を、最も外側の 1 つだけ除く', () => {
-			const re = 'RE: <a href="https://example.com/1">https://example.com/1</a>';
-			const remove = (html: string) => mfmService.fromHtml(html, undefined, { removeQuoteUrl: true });
+		test('quoteUrls があれば、引用先への定型のリンクだけの要素を、最も外側の 1 つだけ除く', () => {
+			const [url, other] = ['https://example.com/1', 'https://example.com/2'];
+			const re = (href: string) => `RE: <a href="${href}">${href}</a>`;
+			const q = (href: string) => `<span class="quote-inline">${re(href)}</span>`;
+			const remove = (html: string) => mfmService.fromHtml(html, undefined, { quoteUrls: [url] });
 			// Misskey 系は本文の後ろの span、Mastodon は本文の前の p に入れる。
-			expect(remove(`<p>a</p><br><br><span class="quote-inline">${re}</span>`)).toBe('a');
-			expect(remove(`<p class="quote-inline">${re}</p><p>a</p>`)).toBe('a');
-			expect(remove(`a<span class="x quote-inline">${re}<span class="quote-inline">${re}</span></span>`)).toBe('a');
-			expect(remove(`<p>a</p><span class="quote-inline">${re}</span><p><span class="quote-inline">b</span></p>`)).toBe(
-				'a\n\nb',
-			);
-			expect(remove(`<p>a</p><p>${re}</p>`)).toBe('a\n\nRE: https://example.com/1');
-			expect(mfmService.fromHtml(`a <span class="quote-inline">${re}</span>`)).toBe('a RE: https://example.com/1');
+			expect(remove(`<p>a</p><br><br>${q(url)}`)).toBe('a');
+			expect(remove(`<p class="quote-inline">${re(url)}</p><p>a</p>`)).toBe('a');
+			const shortened = '<span class="invisible">https://</span><span>example.com/1</span>';
+			expect(remove(`<p class="quote-inline">RE: <a href="${url}">${shortened}</a></p><p>a</p>`)).toBe('a');
+			expect(remove(`<p>hello ${q(other)}</p>${q(url)}`)).toBe(`hello RE: ${other}`);
+			expect(remove(`<p>hello ${q(url)}</p>${q(url)}`)).toBe(`hello RE: ${url}`);
+			expect(mfmService.fromHtml(`a ${q(url)}`)).toBe(`a RE: ${url}`);
+		});
+
+		test('quoteUrls があっても、引用先への定型のリンクと言い切れない要素は残す', () => {
+			const [url, other] = ['https://example.com/1', 'https://example.com/2'];
+			const link = (href: string, text = href) => `<a href="${href}">${text}</a>`;
+			for (const html of [
+				'a<span class="quote-inline">my own text</span>',
+				`a<span class="quote-inline">RE: ${link(other)}</span>`,
+				`a<span class="quote-inline">RE: ${link(url, 'my own text')}</span>`,
+				`a<span class="quote-inline">see ${link(url)}</span>`,
+				`a<span class="quote-inline">RE: ${link(url)} ok</span>`,
+				`a<span class="quote-inline">RE: ${link(url)}${link(other)}</span>`,
+				`a<span>RE: ${link(url)}</span>`,
+				// 終了タグがなく、後ろの段落まで中に入る。
+				`<p>hello</p><span class="quote-inline">RE: ${link(url)}<p>important</p>`,
+				// 同じ深さに 2 つあり、どちらが送り手の足したものか分からない。
+				`<span class="quote-inline">RE: ${link(url)}</span>a<span class="quote-inline">RE: ${link(url)}</span>`,
+			]) {
+				expect(mfmService.fromHtml(html, undefined, { quoteUrls: [url] }), html).toBe(mfmService.fromHtml(html));
+			}
 		});
 
 		test('p', () => {
