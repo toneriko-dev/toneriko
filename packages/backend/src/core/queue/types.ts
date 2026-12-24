@@ -4,7 +4,6 @@
  */
 
 import type * as Bull from 'bullmq';
-import type { AccountMoveStage } from '@/core/queue/const.js';
 import type { MiDriveFile } from '@/models/DriveFile.js';
 import type { ParsedSignature } from '@/core/activitypub/http-signature.js';
 import type { MiNote } from '@/models/Note.js';
@@ -63,8 +62,6 @@ export type RelationshipJobData = {
 	requestId?: string;
 	withReplies?: boolean;
 	userStateGuard?: UserStateGuard;
-	/** 引っ越しに伴う処理なら、移行元の ID。実行する時点でも引き継ぐ条件を満たすときだけ行う。 */
-	movedFromId?: MiUser['id'];
 };
 
 type UserStateGuard = {
@@ -116,10 +113,9 @@ export type DbScheduleNoteDraftJobData = {
 
 type DbAccountMoveJobData = {
 	srcId: MiUser['id'];
-	dstId: MiUser['id'];
-	stage: AccountMoveStage;
-	/** 引っ越しを確定した時点の対象者。後の操作で変わった関係から選び直さない。 */
-	userIds: MiUser['id'][];
+	movedToUri: string;
+	/** 連鎖する引っ越しをたどってきた移行元の URI。循環と長すぎる連鎖を止める。 */
+	movePreventUris: string[];
 };
 
 export type DbJobDataWithUser = {

@@ -817,36 +817,6 @@ export async function updateUserIfNotDeletedInDatabase(
 	return rows.length > 0;
 }
 
-export async function decrementUsersFollowingCountInDatabase(
-	db: MiDrizzleDatabase,
-	ids: MiUser['id'][],
-	amount: number,
-): Promise<void> {
-	if (ids.length === 0) {
-		return;
-	}
-
-	await db
-		.update(userTable)
-		.set({ followingCount: sql`${userTable.followingCount} - ${amount}` })
-		.where(sql`${userTable.id} = ANY(${sql.param(ids)})`);
-}
-
-export async function decrementUsersFollowersCountInDatabase(
-	db: MiDrizzleDatabase,
-	ids: MiUser['id'][],
-	amount: number,
-): Promise<void> {
-	if (ids.length === 0) {
-		return;
-	}
-
-	await db
-		.update(userTable)
-		.set({ followersCount: sql`${userTable.followersCount} - ${amount}` })
-		.where(sql`${userTable.id} = ANY(${sql.param(ids)})`);
-}
-
 export async function deleteUserByIdFromDatabase(db: MiDrizzleDatabase, id: MiUser['id']): Promise<void> {
 	await db.delete(userTable).where(eq(userTable.id, id));
 }

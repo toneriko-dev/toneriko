@@ -4,7 +4,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import type { DeliverJobData } from '@/core/queue/types.js';
 import { loadConfig } from '@/config.js';
@@ -23,6 +23,8 @@ import { createFollowRequestInDatabase, fetchFollowRequestFromDatabase } from '@
 import { fetchBlockingByBlockerIdAndBlockeeIdFromDatabase } from '@/core/user/blocking-store.js';
 import { createNoteInDatabase, fetchNoteByIdFromDatabase, fetchNoteByUriFromDatabase } from '@/core/note/note-store.js';
 import { fetchNoteReactionByUserAndNoteFromDatabase } from '@/core/note/note-reaction-store.js';
+import { handleQueueAccountMove } from '@/server/rest/account/account-move.js';
+import type { DbJobMap } from '@/core/queue/types.js';
 import { genId } from '@/misc/id/gen-id.js';
 import { performOneActivity } from '@/server/activitypub/inbox-dispatch.js';
 import type { InboxDispatchDependencies } from '@/server/activitypub/inbox-dispatch.js';
@@ -130,7 +132,18 @@ describe('hono-ap-inbox performOneActivity', () => {
 				object: actor.uri!,
 				target: destinationUri,
 			};
+			// worker の代わりに、予定した引き継ぎを行う。
+			const runPendingMoves = async () => {
+				const isPending = sql`${queueOutbox.data} ->> 'srcId' = ${actor.id}`;
+				const rows = await deps.db.select().from(queueOutbox).where(isPending);
+				for (const row of rows) {
+					await handleQueueAccountMove(moveDeps, `outbox-${row.id}`, row.data as DbJobMap['accountMove']);
+				}
+				await deps.db.delete(queueOutbox).where(isPending);
+				return rows.length;
+			};
 			await performOneActivity(moveDeps, asRemote(actor), activity, new Set());
+			expect(await runPendingMoves()).toBe(1);
 			const movedActor = asRemote(await fetchUserByIdOrFailFromDatabase(deps.db, actor.id));
 			expect(movedActor.movedToUri).toBe(destinationUri);
 			expect(movedActor.movedAt).not.toBeNull();
@@ -143,49 +156,12 @@ describe('hono-ap-inbox performOneActivity', () => {
 			expect(await getFollowTargets()).toEqual(alias === 'source' ? [destination.id] : []);
 			if (alias === 'source') {
 				await performOneActivity(moveDeps, movedActor, activity, new Set());
+				expect(await runPendingMoves()).toBe(0);
 				expect(await getFollowTargets()).toEqual([destination.id]);
 				expect((await fetchUserByIdOrFailFromDatabase(deps.db, actor.id)).movedAt).toEqual(movedActor.movedAt);
 			}
 		},
 	);
-
-	test('Move: 移行先を一時的に取得できなければ、受信の再試行で引き継ぐ', async () => {
-		const actor = await createTestRemoteUser(deps, 'moveretry', 'move-retry.example.com');
-		const targetUri = 'https://move-retry-target.example.com/users/target';
-		let isAvailable = false;
-		const moveDeps = {
-			...deps,
-			meta: { ...deps.meta, signToActivityPubGet: false },
-			httpRequestService: Object.assign(Object.create(deps.httpRequestService), {
-				getActivityJson: vi.fn(async (url: string) => {
-					if (url === targetUri && !isAvailable) throw new StatusError('unavailable', 503);
-					return {
-						'@context': 'https://www.w3.org/ns/activitystreams',
-						type: 'Person',
-						id: url,
-						preferredUsername: url === targetUri ? 'target' : actor.username,
-						inbox: `${url}/inbox`,
-						...(url === targetUri ? { alsoKnownAs: [actor.uri] } : {}),
-					};
-				}),
-			}),
-		};
-		const activity: IMove = { type: 'Move', actor: actor.uri!, object: actor.uri!, target: targetUri };
-		const receive = async () =>
-			await performOneActivity(
-				moveDeps,
-				asRemote(await fetchUserByIdOrFailFromDatabase(deps.db, actor.id)),
-				activity,
-				new Set(),
-			);
-
-		await expect(receive()).rejects.toThrow('temporarily unavailable');
-		expect((await fetchUserByIdOrFailFromDatabase(deps.db, actor.id)).movedToUri).toBeNull();
-
-		isAvailable = true;
-		await receive();
-		expect((await fetchUserByIdOrFailFromDatabase(deps.db, actor.id)).movedToUri).toBe(targetUri);
-	});
 
 	test.each([403, 404, 410])('Create: 返信元が HTTP %i でも宛先付き返信を保存する', async (status) => {
 		const actor = await createTestRemoteUser(deps, 'replyactor', 'private-reply.example.com');

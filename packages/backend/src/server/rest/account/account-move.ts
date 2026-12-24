@@ -26,29 +26,31 @@ import {
 	listUserListMembershipsByUserIdFromDatabase,
 } from '@/core/user/user-list-membership-store.js';
 import {
-	decrementUsersFollowersCountInDatabase,
-	decrementUsersFollowingCountInDatabase,
+	fetchUserByIdFromDatabase,
 	fetchUserByIdOrFailFromDatabase,
+	lockUserByIdInDatabase,
 	updateUserInDatabase,
 } from '@/core/user/user-store.js';
 import {
 	listAllFollowingsByFollowerIdFromDatabase,
 	listFollowerIdsByFolloweeIdAndFollowerIdsFromDatabase,
 	listLocalFollowerFollowingsByFolloweeIdFromDatabase,
-	lockAccountMoveUsersInDatabase,
+	lockUsersInDatabase,
+	recountFollowingsInDatabase,
 } from '@/core/user/following-store.js';
-import type { BulkJobOptions } from 'bullmq';
 import type { DbQueue, RelationshipQueue } from '@/core/queue/queues.js';
-import type { DbJobMap, ThinUser } from '@/core/queue/types.js';
-import { ACCOUNT_MOVE_STAGES, queueRetentionOptions } from '@/core/queue/const.js';
-import type { AccountMoveStage } from '@/core/queue/const.js';
-import { enqueueDbJobInOutbox, publishAfterCommit, runDbOutboxJobEagerly } from '@/core/queue/queue-outbox-store.js';
+import type { DbJobMap, RelationshipJobData, ThinUser } from '@/core/queue/types.js';
+import { queueRetentionOptions } from '@/core/queue/const.js';
+import {
+	enqueueDbJobInOutbox,
+	publishAfterCommit,
+	publishDbOutboxRowEagerly,
+} from '@/core/queue/queue-outbox-store.js';
 import { genId } from '@/misc/id/gen-id.js';
 import * as Acct from '@/misc/acct.js';
 import { createLogger } from '@/logger.js';
 import type { Config } from '@/config.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
-import type { MiRole } from '@/models/Role.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
 import { ApiError } from '../error.js';
 import {
@@ -76,10 +78,12 @@ import type { MeDetailedApiResponse } from '../user/user.js';
 import { genLocalUserUri } from '../user/following.js';
 import type { FollowingDependencies } from '../user/following.js';
 import { parseApiParams } from '../validation.js';
-import { resolveUser } from '../activitypub/ap-person.js';
-import type { ApPersonDependencies } from '../activitypub/ap-person.js';
+import { resolveMoveDestination, resolveUser } from '../activitypub/ap-person.js';
+import type { ApPersonDependencies, UpdatePersonDependencies } from '../activitypub/ap-person.js';
 
 const accountMoveLogger = createLogger('account-move', 'yellow');
+
+const MOVE_BATCH_SIZE = 500;
 
 export type AccountMoveDependencies = RolePolicyDependencies &
 	FollowingDependencies &
@@ -138,15 +142,40 @@ function renderMove(config: Pick<Config, 'instance'>, src: { id: MiUser['id'] },
 	};
 }
 
-/** 1 行の予定と 1 つの INSERT で扱う人数。 */
-const ACCOUNT_MOVE_CHUNK_SIZE = 500;
-
-function chunk<T>(items: T[]): T[][] {
-	const chunks: T[][] = [];
-	for (let start = 0; start < items.length; start += ACCOUNT_MOVE_CHUNK_SIZE) {
-		chunks.push(items.slice(start, start + ACCOUNT_MOVE_CHUNK_SIZE));
+/** 後続の処理を再実行しても、同じ相手のジョブは同じ ID になり、キューに残っている間は二重に登録しない。 */
+async function enqueueRelationshipJobs(
+	deps: Pick<AccountMoveDependencies, 'config' | 'relationshipQueue'>,
+	moveJobId: string,
+	name: 'follow' | 'unfollow' | 'block',
+	rels: { from: ThinUser; to: ThinUser }[],
+	opts: { delay?: number } = {},
+): Promise<void> {
+	const jobs = rels.map(({ from, to }) => ({
+		name,
+		data: { from: { id: from.id }, to: { id: to.id } } satisfies RelationshipJobData,
+		opts: { ...opts, ...queueRetentionOptions(deps.config), jobId: `${moveJobId}-${name}-${from.id}-${to.id}` },
+	}));
+	for (let start = 0; start < jobs.length; start += MOVE_BATCH_SIZE) {
+		await deps.relationshipQueue.addBulk(jobs.slice(start, start + MOVE_BATCH_SIZE));
 	}
-	return chunks;
+}
+
+async function copyBlocking(
+	deps: AccountMoveDependencies,
+	moveJobId: string,
+	src: ThinUser,
+	dst: ThinUser,
+): Promise<void> {
+	const dstBlockerIds = new Set(await listBlockerIdsByBlockeeIdFromDatabase(deps.db, dst.id));
+	const blockerIds = (await listBlockerIdsByBlockeeIdFromDatabase(deps.db, src.id)).filter(
+		(id) => id !== dst.id && !dstBlockerIds.has(id),
+	);
+	await enqueueRelationshipJobs(
+		deps,
+		moveJobId,
+		'block',
+		blockerIds.map((id) => ({ from: { id }, to: dst })),
+	);
 }
 
 async function copyMutings(deps: AccountMoveDependencies, src: ThinUser, dst: ThinUser): Promise<void> {
@@ -177,25 +206,21 @@ async function copyMutings(deps: AccountMoveDependencies, src: ThinUser, dst: Th
 		});
 	}
 
-	for (const values of chunk(Array.from(newMutings.entries()))) {
-		await createOrExtendMutingsInDatabase(
-			deps.db,
-			values.map(([id, value]) => ({ id, ...value })),
-		);
+	const values = Array.from(newMutings.entries()).map(([id, value]) => ({ id, ...value }));
+	for (let start = 0; start < values.length; start += MOVE_BATCH_SIZE) {
+		const batch = values.slice(start, start + MOVE_BATCH_SIZE);
+		await deps.db.transaction(async (transaction) => {
+			const tx = transaction as MiDrizzleDatabase;
+			await lockUsersInDatabase(tx, [dst.id, ...batch.map((value) => value.muterId)]);
+			await createOrExtendMutingsInDatabase(tx, batch);
+		});
 	}
 	for (const { muterId, muteeId } of newMutings.values()) {
 		deps.publishInternalEvent?.('mute', { muterId, muteeId });
 	}
 }
 
-type RoleAssignedNotifier = (userId: MiUser['id'], role: MiRole) => void;
-
-async function copyRoles(
-	deps: AccountMoveDependencies,
-	src: ThinUser,
-	dst: MiUser,
-	notifyRoleAssigned: RoleAssignedNotifier,
-): Promise<void> {
+async function copyRoles(deps: AccountMoveDependencies, src: ThinUser, dst: MiUser): Promise<void> {
 	const oldRoleAssignments = await listRoleAssignmentsByUserIdFromDatabase(deps.db, src.id);
 	if (oldRoleAssignments.length === 0) {
 		return;
@@ -224,7 +249,8 @@ async function copyRoles(
 					db: deps.db,
 					genId,
 					publishInternalEvent: deps.publishInternalEvent,
-					notifyRoleAssigned: (userId, _roleId, assignedRole) => notifyRoleAssigned(userId, assignedRole),
+					notifyRoleAssigned: (userId, _roleId, assignedRole) =>
+						createRoleAssignedNotification(deps, userId, assignedRole),
 				},
 				{
 					userId: dst.id,
@@ -278,156 +304,124 @@ async function updateLists(deps: AccountMoveDependencies, src: ThinUser, dst: Mi
 		});
 	}
 
-	for (const values of chunk(Array.from(newMemberships.entries()))) {
-		await createUserListMembershipsInDatabase(
-			deps.db,
-			values.map(([id, value]) => ({ id, ...value })),
-		);
-	}
-}
-
-async function adjustFollowingCounts(
-	db: MiDrizzleDatabase,
-	src: ThinUser,
-	followerIds: MiUser['id'][],
-	followeeIds: MiUser['id'][],
-): Promise<void> {
-	await updateUserInDatabase(db, src.id, { followersCount: 0, followingCount: 0 });
-	await decrementUsersFollowingCountInDatabase(db, followerIds, 1);
-	await decrementUsersFollowersCountInDatabase(db, followeeIds, 1);
-}
-
-/** 移行元を移行先が別名として認めていて、移行先に引き継げる状態か。 */
-export function acceptsMove(dst: MiUser, srcUri: string): boolean {
-	return !dst.isDeleted && !dst.isSuspended && (dst.alsoKnownAs?.some((knownAs) => knownAs.includes(srcUri)) ?? false);
-}
-
-/**
- * 引っ越しを保存し、移行元に向いた設定と件数を、同じ transaction で移行先に合わせる。
- * 後から行うと、確定した後に利用者が変えた設定を上書きする。
- * 相手のサーバーへの配送を伴う関係は、対象者だけを決めて予定を保存する。
- */
-export async function commitAccountMove(
-	deps: AccountMoveDependencies,
-	srcId: MiUser['id'],
-	dstId: MiUser['id'],
-	/** ロックした時点の状態で引っ越しを保存する。false を返すと、何も引き継がない。 */
-	save: (db: MiDrizzleDatabase, src: MiUser, dst: MiUser) => Promise<boolean>,
-): Promise<string[]> {
-	const proxy = await fetchOrCreateSystemAccountInDatabase({ db: deps.db, meta: deps.meta, genId }, 'proxy');
-	// 確定前に知らせると、ほかのプロセスが古い内容をキャッシュに読み直す。
-	const effects: (() => void)[] = [];
-	const outboxIds = await deps.db.transaction(async (transaction) => {
-		const db = transaction as MiDrizzleDatabase;
-		const txDeps: AccountMoveDependencies = {
-			...deps,
-			db,
-			publishInternalEvent: (type, value) => effects.push(() => deps.publishInternalEvent?.(type, value)),
-		};
-		await lockAccountMoveUsersInDatabase(db, srcId, dstId);
-		const src = await fetchUserByIdOrFailFromDatabase(db, srcId);
-		const dst = await fetchUserByIdOrFailFromDatabase(db, dstId);
-		if (!(await save(db, src, dst))) return [];
-
-		const followerIds = (
-			await listLocalFollowerFollowingsByFolloweeIdFromDatabase(db, src.id, { excludeFollowerIds: [proxy.id] })
-		).map((f) => f.followerId);
-		const followeeIds = (await listAllFollowingsByFollowerIdFromDatabase(db, src.id)).map((f) => f.followeeId);
-		const blockerIds = await listBlockerIdsByBlockeeIdFromDatabase(db, src.id);
-
-		await copyMutings(txDeps, src, dst);
-		await copyRoles(txDeps, src, dst, (userId, role) =>
-			effects.push(() => createRoleAssignedNotification(deps, userId, role)),
-		);
-		await updateLists(txDeps, src, dst);
-		await onMoveAccount(txDeps, src, dst);
-		// 引っ越し済みの利用者は、既に件数から除かれている。
-		if (src.movedToUri == null) await adjustFollowingCounts(db, src, followerIds, followeeIds);
-
-		const followerCandidates = [...followerIds];
-		if (dst.host != null && (await listUserListMembershipsByUserIdFromDatabase(db, dst.id)).length > 0) {
-			// リストに入ったリモートの利用者の投稿は、プロキシアカウントのフォローで受け取る。
-			followerCandidates.push(proxy.id);
-		}
-		const already = {
-			follows: new Set(await listFollowerIdsByFolloweeIdAndFollowerIdsFromDatabase(db, dst.id, followerCandidates)),
-			blockings: new Set(await listBlockerIdsByBlockeeIdFromDatabase(db, dst.id)),
-		};
-		const targets: Record<AccountMoveStage, MiUser['id'][]> = {
-			blockings: blockerIds.filter((id) => id !== dst.id && !already.blockings.has(id)),
-			follows: followerCandidates.filter((id) => id !== dst.id && !already.follows.has(id)),
-			// リモートの利用者のフォローは、その利用者のサーバーが解除する。
-			unfollows: src.host == null ? followeeIds : [],
-		};
-		const ids: string[] = [];
-		for (const stage of ACCOUNT_MOVE_STAGES) {
-			for (const userIds of chunk(targets[stage])) {
-				ids.push(
-					await enqueueDbJobInOutbox(
-						db,
-						'accountMove',
-						{ srcId: src.id, dstId: dst.id, stage, userIds },
-						{ ...accountMoveRetryOptions, removeOnComplete: true, removeOnFail: false },
-					),
-				);
-			}
-		}
-		return ids;
-	});
-	for (const effect of effects) effect();
-	return outboxIds;
-}
-
-const accountMoveRetryOptions = {
-	attempts: 12,
-	backoff: { type: 'exponential', delay: 1000 },
-} satisfies Pick<BulkJobOptions, 'attempts' | 'backoff'>;
-
-/**
- * 予定した 1 組の対象者を、1 人ずつのジョブにして relationship キューに登録する。
- * 途中で止まって再実行しても、相手ごとのジョブ ID が同じなので二重に登録しない。
- */
-export async function handleQueueAccountMove(
-	deps: Pick<AccountMoveDependencies, 'config' | 'relationshipQueue'>,
-	jobId: string,
-	{ srcId, dstId, stage, userIds }: DbJobMap['accountMove'],
-): Promise<void> {
-	const options = { ...accountMoveRetryOptions, ...queueRetentionOptions(deps.config) };
-	await deps.relationshipQueue.addBulk(
-		userIds.map((userId) =>
-			stage === 'unfollows'
-				? {
-						name: 'unfollow',
-						data: { from: { id: srcId }, to: { id: userId } },
-						opts: {
-							...options,
-							jobId: `${jobId}-${userId}`,
-							// 移行先のフォロー申請が、移行元の関係をもとに承認されるよう、移行元のフォローはしばらく残す。
-							delay: process.env['NODE_ENV'] === 'test' ? 10_000 : 1000 * 60 * 60 * 24,
-						},
-					}
-				: {
-						name: stage === 'follows' ? 'follow' : 'block',
-						data: { from: { id: userId }, to: { id: dstId }, movedFromId: srcId },
-						opts: { ...options, jobId: `${jobId}-${userId}` },
-					},
-		),
+	await createUserListMembershipsInDatabase(
+		deps.db,
+		Array.from(newMemberships.entries()).map(([id, value]) => ({ id, ...value })),
 	);
 }
 
-/** 予定を保存した transaction の確定後に呼ぶ。失敗した組は SQL に残り、ポーリングが DB キューで再実行する。 */
-export async function runAccountMoveEagerly(deps: AccountMoveDependencies, outboxIds: string[]): Promise<void> {
-	for (const outboxId of outboxIds) {
+async function moveFollowers(
+	deps: AccountMoveDependencies,
+	moveJobId: string,
+	src: ThinUser,
+	dst: MiUser,
+): Promise<void> {
+	if (dst.isSuspended) return;
+	const proxy = await fetchOrCreateSystemAccountInDatabase({ db: deps.db, meta: deps.meta, genId }, 'proxy');
+	const followerIds = (
+		await listLocalFollowerFollowingsByFolloweeIdFromDatabase(deps.db, src.id, { excludeFollowerIds: [proxy.id] })
+	).map((following) => following.followerId);
+	if (dst.host != null && (await listUserListMembershipsByUserIdFromDatabase(deps.db, dst.id)).length > 0) {
+		// リストに入ったリモートの利用者の投稿は、プロキシアカウントのフォローで受け取る。
+		followerIds.push(proxy.id);
+	}
+	const alreadyFollowing = new Set(
+		await listFollowerIdsByFolloweeIdAndFollowerIdsFromDatabase(deps.db, dst.id, followerIds),
+	);
+	await enqueueRelationshipJobs(
+		deps,
+		moveJobId,
+		'follow',
+		followerIds.filter((id) => id !== dst.id && !alreadyFollowing.has(id)).map((id) => ({ from: { id }, to: dst })),
+	);
+}
+
+/**
+ * 引っ越した利用者を、相手の件数から除く。
+ * この経路はリモートインスタンス統計と PerUserFollowingChart を更新しない。
+ */
+async function adjustFollowingCounts(deps: AccountMoveDependencies, src: ThinUser): Promise<void> {
+	await updateUserInDatabase(deps.db, src.id, { followersCount: 0, followingCount: 0 });
+	const followers = await listLocalFollowerFollowingsByFolloweeIdFromDatabase(deps.db, src.id);
+	const followees = await listAllFollowingsByFollowerIdFromDatabase(deps.db, src.id);
+	await recountFollowingsInDatabase(deps.db, [
+		...followers.map((following) => following.followerId),
+		...followees.map((following) => following.followeeId),
+	]);
+}
+
+async function unfollowFromMovedAccount(deps: AccountMoveDependencies, moveJobId: string, src: MiUser): Promise<void> {
+	// リモートの利用者のフォローは、その利用者のサーバーが解除する。
+	if (src.host != null) return;
+	const followings = await listAllFollowingsByFollowerIdFromDatabase(deps.db, src.id);
+	await enqueueRelationshipJobs(
+		deps,
+		moveJobId,
+		'unfollow',
+		followings.map((following) => ({ from: src, to: { id: following.followeeId } })),
+		// 移行先のフォロー申請が、移行元の関係をもとに承認されるよう、移行元のフォローはしばらく残す。
+		{ delay: process.env['NODE_ENV'] === 'test' ? 10_000 : 1000 * 60 * 60 * 24 },
+	);
+}
+
+/** 引っ越しを保存する transaction の中で呼び、後続の処理を予定する。 */
+export async function enqueueAccountMoveInOutbox(
+	db: MiDrizzleDatabase,
+	srcId: MiUser['id'],
+	movedToUri: string,
+	movePreventUris: string[] = [],
+): Promise<string> {
+	return await enqueueDbJobInOutbox(
+		db,
+		'accountMove',
+		{ srcId, movedToUri, movePreventUris },
+		{ attempts: 12, backoff: { type: 'exponential', delay: 1000 }, removeOnComplete: true, removeOnFail: false },
+	);
+}
+
+export function publishAccountMoveAfterCommit(
+	deps: Pick<AccountMoveDependencies, 'db' | 'dbQueue'>,
+	outboxId: string,
+): void {
+	publishAfterCommit(
+		`account move ${outboxId}`,
+		async () => await publishDbOutboxRowEagerly(deps.db, deps.dbQueue, outboxId),
+	);
+}
+
+/** 移行元に向いた設定と関係を移行先に引き継ぐ。失敗すると最初からやり直すので、どの処理も繰り返せる。 */
+export async function handleQueueAccountMove(
+	deps: AccountMoveDependencies,
+	moveJobId: string,
+	{ srcId, movedToUri, movePreventUris }: DbJobMap['accountMove'],
+): Promise<void> {
+	const src = await fetchUserByIdFromDatabase(deps.db, srcId);
+	// 取り消した引っ越しと、別の移行先に変えた引っ越しは引き継がない。
+	if (src == null || src.movedToUri !== movedToUri) return;
+	// deps の型に UpdatePersonDependencies を混ぜると型エイリアスが循環参照になるため、呼び出し時にキャストする。
+	const dst = await resolveMoveDestination(deps as unknown as UpdatePersonDependencies, src, movePreventUris);
+	if (dst == null || dst.isDeleted) return;
+
+	const errors: unknown[] = [];
+	for (const [name, run] of [
+		['copyBlocking', () => copyBlocking(deps, moveJobId, src, dst)],
+		['copyMutings', () => copyMutings(deps, src, dst)],
+		['copyRoles', () => copyRoles(deps, src, dst)],
+		['updateLists', () => updateLists(deps, src, dst)],
+		['onMoveAccount', () => onMoveAccount(deps, src, dst)],
+		['adjustFollowingCounts', () => adjustFollowingCounts(deps, src)],
+		['moveFollowers', () => moveFollowers(deps, moveJobId, src, dst)],
+		['unfollowFromMovedAccount', () => unfollowFromMovedAccount(deps, moveJobId, src)],
+	] as const) {
+		// 1 つの失敗で、ほかの引き継ぎを遅らせない。
 		try {
-			await runDbOutboxJobEagerly(
-				deps.db,
-				outboxId,
-				async (_db, data) => await handleQueueAccountMove(deps, `outbox-${outboxId}`, data as DbJobMap['accountMove']),
-			);
+			await run();
 		} catch (error) {
-			accountMoveLogger.error(`Failed to eagerly run account move ${outboxId}`, { error });
+			accountMoveLogger.error(`${name} failed for ${src.id} -> ${dst.id}`, { error });
+			errors.push(error);
 		}
 	}
+	if (errors.length > 0) throw new AggregateError(errors, `Account move ${src.id} -> ${dst.id} is incomplete`);
 }
 
 async function moveFromLocal(
@@ -446,39 +440,37 @@ async function moveFromLocal(
 		: (src.alsoKnownAs?.concat([dstUri]) ?? [dstUri]);
 	const movedAt = new Date();
 	const updatedSrc: MiLocalUser = { ...src, alsoKnownAs, movedToUri: dstUri, movedAt };
-	const outboxIds = { update: '', move: '' };
-	const followUpIds = await commitAccountMove(deps, src.id, dst.id, async (tx, currentSrc, currentDst) => {
+	const outboxIds = await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
 		// 同時に届いた要求のうち、先に確定した 1 つだけを受け付ける。
-		if (currentSrc.movedToUri) throw errors.alreadyMoved();
-		if (currentDst.movedToUri || !acceptsMove(currentDst, genLocalUserUri(deps.config, src.id))) {
-			throw errors.destinationAccountForbids();
-		}
+		if ((await lockUserByIdInDatabase(tx, src.id)).movedToUri) throw errors.alreadyMoved();
 		await updateUserInDatabase(tx, src.id, {
 			alsoKnownAs: alsoKnownAs.join(','),
 			movedToUri: dstUri,
 			movedAt,
 		});
-		outboxIds.update = await enqueueAccountUpdateDeliveryInOutbox(tx, deps.config, src.id);
-		outboxIds.move = await enqueueActivityBroadcastInOutbox(tx, {
-			user: src,
-			activity: addActivityContext(deps.config, renderMove(deps.config, updatedSrc, dst)),
-			visibility: 'followers',
-			directRecipients: [],
-		});
-		return true;
+		return {
+			update: await enqueueAccountUpdateDeliveryInOutbox(tx, deps.config, src.id),
+			move: await enqueueActivityBroadcastInOutbox(tx, {
+				user: src,
+				activity: addActivityContext(deps.config, renderMove(deps.config, updatedSrc, dst)),
+				visibility: 'followers',
+				directRecipients: [],
+			}),
+			followUp: await enqueueAccountMoveInOutbox(tx, src.id, dstUri),
+		};
 	});
 
 	deps.publishInternalEvent?.('localUserUpdated', updatedSrc);
 
 	publishAccountUpdateDeliveryAfterCommit(deps, outboxIds.update);
 	publishActivityBroadcastAfterCommit(deps, outboxIds.move);
+	publishAccountMoveAfterCommit(deps, outboxIds.followUp);
 	// リレー配信は fire-and-forget とし、アカウント移行の完了を待たせない。
 	const updateAct = renderOnce(async () =>
 		addActivityContext(deps.config, renderUpdate(deps.config, await renderPerson(deps, updatedSrc), updatedSrc)),
 	);
 	void deliverToRelays(deps, { id: updatedSrc.id, host: null }, updateAct).catch(() => {});
-
-	publishAfterCommit(`account move ${src.id}`, async () => await runAccountMoveEagerly(deps, followUpIds));
 
 	const iObj = await packMeDetailed(deps, updatedSrc, { includeSecrets: true });
 	deps.publishMainStream?.(updatedSrc.id, 'meUpdated', iObj);
@@ -506,7 +498,18 @@ export async function handleApiIMove(
 	const destination = await fetchUserByIdOrFailFromDatabase(deps.db, moveTo.id);
 	moveTo = destination;
 
-	if (moveTo.movedToUri || !acceptsMove(moveTo, genLocalUserUri(deps.config, me.id))) {
+	const fromUrl = genLocalUserUri(deps.config, me.id);
+	let allowed = false;
+	if (moveTo.alsoKnownAs) {
+		for (const knownAs of moveTo.alsoKnownAs) {
+			if (knownAs.includes(fromUrl)) {
+				allowed = true;
+				break;
+			}
+		}
+	}
+
+	if (!allowed || moveTo.movedToUri) {
 		throw errors.destinationAccountForbids();
 	}
 

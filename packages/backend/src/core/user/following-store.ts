@@ -472,27 +472,6 @@ export async function lockFollowingUserPairInDatabase(
 		.for('update');
 }
 
-/** 引っ越しで件数が変わる利用者と、移行先をロックする。フォローやブロックと同じ順に取り、互いに待ち合わせない。 */
-export async function lockAccountMoveUsersInDatabase(
-	db: MiDrizzleDatabase,
-	srcId: MiUser['id'],
-	dstId: MiUser['id'],
-): Promise<void> {
-	await db
-		.select({ id: userTable.id })
-		.from(userTable)
-		.where(
-			sql`${userTable.id} IN (
-				SELECT unnest(${sql.param([srcId, dstId])}::varchar[])
-				UNION SELECT ${following.followerId} FROM ${following}
-					WHERE ${following.followeeId} = ${srcId} AND ${following.followerHost} IS NULL
-				UNION SELECT ${following.followeeId} FROM ${following} WHERE ${following.followerId} = ${srcId}
-			)`,
-		)
-		.orderBy(asc(userTable.id))
-		.for('no key update');
-}
-
 export async function createFollowingInDatabase(db: MiDrizzleDatabase, data: FollowingInsert): Promise<MiFollowing> {
 	const [row] = await db.insert(following).values(data).returning();
 
@@ -552,6 +531,39 @@ export async function deleteFollowingAndUpdateUserCountsByIdFromDatabase(
 
 		return true;
 	});
+}
+
+/** フォローやブロックと同じ順にロックし、互いに待ち合わせない。 */
+export async function lockUsersInDatabase(db: MiDrizzleDatabase, userIds: MiUser['id'][]): Promise<void> {
+	await db
+		.select({ id: userTable.id })
+		.from(userTable)
+		.where(inArray(userTable.id, userIds))
+		.orderBy(asc(userTable.id))
+		.for('no key update');
+}
+
+const RECOUNT_BATCH_SIZE = 500;
+
+/**
+ * フォローとフォロワーの件数を、引っ越していない相手だけで数え直す。引っ越した利用者の件数は変えない。
+ * 行をロックしてから数えるので、同時に行うフォローや解除の増減と食い違わない。
+ */
+export async function recountFollowingsInDatabase(db: MiDrizzleDatabase, userIds: MiUser['id'][]): Promise<void> {
+	const ids = [...new Set(userIds)].sort();
+	for (let start = 0; start < ids.length; start += RECOUNT_BATCH_SIZE) {
+		const batch = ids.slice(start, start + RECOUNT_BATCH_SIZE);
+		await db.transaction(async (tx) => {
+			await lockUsersInDatabase(tx as MiDrizzleDatabase, batch);
+			await tx
+				.update(userTable)
+				.set({
+					followingCount: sql`(SELECT count(*) FROM "following" f JOIN "user" u ON u."id" = f."followeeId" WHERE f."followerId" = "user"."id" AND u."movedToUri" IS NULL)`,
+					followersCount: sql`(SELECT count(*) FROM "following" f JOIN "user" u ON u."id" = f."followerId" WHERE f."followeeId" = "user"."id" AND u."movedToUri" IS NULL)`,
+				})
+				.where(and(inArray(userTable.id, batch), isNull(userTable.movedToUri)));
+		});
+	}
 }
 
 const followingExistsPlan = defineCachedQueryPlan((db) => {

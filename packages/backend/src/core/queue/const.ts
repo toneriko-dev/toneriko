@@ -20,11 +20,6 @@ export const QUEUE = {
 	SYSTEM_WEBHOOK_DELIVER: 'systemWebhookDeliver',
 } as const;
 
-/** 引っ越しの後続の処理のうち、相手のサーバーへの配送を伴うので、確定した後に 1 人ずつ行うもの。 */
-export const ACCOUNT_MOVE_STAGES = ['blockings', 'follows', 'unfollows'] as const;
-
-export type AccountMoveStage = (typeof ACCOUNT_MOVE_STAGES)[number];
-
 export function baseQueueOptions(config: Config, queueName: (typeof QUEUE)[keyof typeof QUEUE]) {
 	for (const [name, timeout] of Object.entries({
 		connectionTimeout: config.valkey.jobQueue.connectTimeout,

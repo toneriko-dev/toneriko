@@ -27,8 +27,7 @@ import { acquireAdvisoryTransactionLockInDatabase } from '@/misc/db-advisory-loc
 import { genId } from '@/misc/id/gen-id.js';
 import { noteVisibilities } from '@/types.js';
 import { trackPromise } from '@/misc/promise-tracker.js';
-import { ACCOUNT_MOVE_STAGES, QUEUE } from '@/core/queue/const.js';
-import type { AccountMoveStage } from '@/core/queue/const.js';
+import { QUEUE } from '@/core/queue/const.js';
 import type { DbBroadcastActivityData, DbJobMap, DeliverJobBulkInput, DeliverJobData } from '@/core/queue/types.js';
 
 const CLAIM_LEASE_MS = 30_000;
@@ -231,10 +230,9 @@ function parseDbJobData(name: OutboxDbJobName, value: SerializedDbJobData): DbJo
 				: null;
 		case 'accountMove':
 			return typeof value['srcId'] === 'string' &&
-				typeof value['dstId'] === 'string' &&
-				ACCOUNT_MOVE_STAGES.includes(value['stage'] as AccountMoveStage) &&
-				Array.isArray(value['userIds']) &&
-				value['userIds'].every((id) => typeof id === 'string')
+				typeof value['movedToUri'] === 'string' &&
+				Array.isArray(value['movePreventUris']) &&
+				value['movePreventUris'].every((uri) => typeof uri === 'string')
 				? (value as DbJobMap['accountMove'])
 				: null;
 		case 'deliverAccountUpdate':

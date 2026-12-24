@@ -653,12 +653,6 @@ async function flagFromAp(deps: InboxDispatchDependencies, actor: MiRemoteUser, 
 	return 'ok';
 }
 
-/** 移行先を一時的に取得できなければ、受信ジョブを失敗させて再試行する。 */
-async function updateActorFromAp(deps: InboxDispatchDependencies, actor: MiRemoteUser, person: IObject): Promise<void> {
-	const { moveUnresolved } = await updatePerson(deps, actor.uri, actor, [], person);
-	if (moveUnresolved) throw new Error(`Move destination of ${actor.uri} is temporarily unavailable`);
-}
-
 /** 移行カスケードは updatePerson が movedToUri の新規出現・変更を検知したときに実行する。 */
 async function moveFromAp(
 	deps: InboxDispatchDependencies,
@@ -676,7 +670,7 @@ async function moveFromAp(
 		...(await resolveApObject(deps, actor.uri, FetchAllowSoftFailMask.Strict, history)),
 		movedTo: targetUri,
 	};
-	await updateActorFromAp(deps, actor, person);
+	await updatePerson(deps, actor.uri, actor, [], person);
 	return 'ok';
 }
 
@@ -757,7 +751,7 @@ async function updateFromAp(
 	if (isActor(object)) {
 		// 解決済みオブジェクトを使う。再フェッチすると中間キャッシュ (nginx 等、Cache-Control: max-age=180)
 		// の古い Person を取得して更新を反映できない。
-		await updateActorFromAp(deps, actor, object);
+		await updatePerson(deps, actor.uri, actor, [], object);
 		return 'ok: Person updated';
 	} else if (getApType(object) === 'Question') {
 		await updateQuestionFromAp(deps, object, actor, history).catch((err) => console.error(err));
