@@ -407,18 +407,18 @@ async function announceNoteFromAp(
 
 		let renote;
 		try {
-			// 種別を見るために取得した URI は履歴に残っている。残したままだと、未取得のノートを取り込めない。
-			history.delete(getApId(target));
-			renote = await resolveNote(deps, target, { resolver: history });
+			renote = await resolveNote(deps, target, {
+				resolver: history,
+				// 種別を見るために URI から取得した内容は、ID と取得元の一致を確かめてあるので、取り直さずに取り込む。
+				// 活動に埋め込まれた内容は、ID の URI から取り直して確かめる。
+				...(typeof activity.object === 'string' ? { sentFrom: new URL(activity.object) } : {}),
+			});
 			if (renote == null) {
 				return 'announce target is null';
 			}
 		} catch (err) {
-			if (err instanceof StatusError) {
-				if (!err.isRetryable) {
-					return `Ignored announce target ${target.id} - ${err.statusCode}`;
-				}
-				return `Error in announce target ${target.id} - ${err.statusCode}`;
+			if (err instanceof StatusError && !err.isRetryable) {
+				return `Ignored announce target ${target.id} - ${err.statusCode}`;
 			}
 			throw err;
 		}

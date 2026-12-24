@@ -132,6 +132,19 @@ function buildSendResponse(res: Response, body: Uint8Array): HttpRequestSendResp
 	};
 }
 
+/** 中断されたら待つのをやめる。promise の処理は止めないので、名前解決の結果はほかの呼び出しのために残る。 */
+async function waitUntilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	const aborted = Promise.withResolvers<never>();
+	const abort = () => aborted.reject(signal.reason);
+	signal.addEventListener('abort', abort, { once: true });
+	if (signal.aborted) abort();
+	try {
+		return await Promise.race([promise, aborted.promise]);
+	} finally {
+		signal.removeEventListener('abort', abort);
+	}
+}
+
 export function createHttpRequestService(config: Config, useAgent = false) {
 	const agentClient = useAgent ? createAgentHttpClient(config) : undefined;
 	// 設定の CIDR は初回の SSRF 検査時だけパースし、以降の DNS 候補にも使い回す。
@@ -285,7 +298,10 @@ export function createHttpRequestService(config: Config, useAgent = false) {
 			if (currentUrl.protocol !== 'http:' && currentUrl.protocol !== 'https:') {
 				throw new StatusError('Unsupported URL protocol', 400, 'Bad Request');
 			}
-			let allowedAddresses = await assertUrlAllowed(currentUrl, isLocalAddressAllowed);
+			let allowedAddresses = await waitUntilAborted(
+				assertUrlAllowed(currentUrl, isLocalAddressAllowed),
+				baseInit.signal,
+			);
 
 			const proxyUrl = config.outboundNetwork.proxy.url;
 			const useProxy =

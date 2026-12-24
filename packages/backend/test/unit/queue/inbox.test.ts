@@ -8,7 +8,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { parseRequestSignature } from '@/core/activitypub/http-signature.js';
 import * as Bull from 'bullmq';
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { loadConfig } from '@/config.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
@@ -17,6 +17,7 @@ import { fetchFollowingByFollowerIdAndFolloweeIdFromDatabase } from '@/core/user
 import { genRsaKeyPair } from '@/misc/gen-key-pair.js';
 import { genId } from '@/misc/id/gen-id.js';
 import { ApRequestCreator } from '@/core/activitypub/ap-request.js';
+import { createJsonLd } from '@/core/activitypub/json-ld.js';
 import { handleQueueInbox, flushQueueInboxUpdateInstanceQueue } from '@/queue/handlers/inbox.js';
 import type { QueueInboxDependencies } from '@/queue/handlers/inbox.js';
 import type { InboxJobData } from '@/core/queue/types.js';
@@ -219,6 +220,75 @@ describe('hono-queue-inbox handleQueueInbox', () => {
 		delete (data.activity as { actor?: unknown }).actor;
 
 		await expect(handleQueueInbox(deps, data)).rejects.toThrow(Bull.UnrecoverableError);
+	});
+
+	describe('LD 署名の検証での、外部の文書の取得', () => {
+		const contextUrl = 'https://contexts.example/slow';
+
+		/** 別のサーバーが中継した、作者の LD 署名が付いた活動。 */
+		async function createRelayedFollow() {
+			const relay = await createSignedInboxPayload(`relay-${genId()}.example.com`);
+			const author = await createSignedInboxPayload(`author-${genId()}.example.com`);
+			const followee = await createTestLocalUser('ldfollowee');
+			let expire = false;
+			const deadline = new AbortController();
+			const send = vi.fn(async () => {
+				if (expire) deadline.abort(new DOMException('expired', 'TimeoutError'));
+				return { ok: true, json: async () => ({ '@context': {} }) };
+			});
+			const httpRequestService = Object.assign(Object.create(deps.httpRequestService), { send });
+			const activity = (await createJsonLd(httpRequestService).signRsaSignature2017(
+				{
+					'@context': ['https://www.w3.org/ns/activitystreams', contextUrl],
+					id: `${author.user.uri}/follows/1`,
+					type: 'Follow',
+					actor: author.user.uri,
+					object: `${deps.config.instance.url}/users/${followee.id}`,
+				},
+				keyPair.privateKey,
+				`${author.user.uri}#main-key`,
+			)) as unknown as IActivity;
+			const data: InboxJobData = { activity, signature: relay.data.signature };
+			const original = structuredClone(activity);
+			return {
+				data,
+				original,
+				handle: async (attemptsMade: number, isSlow: boolean) => {
+					expire = isSlow;
+					const timeout = AbortSignal.timeout.bind(AbortSignal);
+					const spy = vi
+						.spyOn(AbortSignal, 'timeout')
+						.mockImplementation((ms) => (isSlow && ms === 10_000 ? deadline.signal : timeout(ms)));
+					try {
+						return await handleQueueInbox({ ...deps, httpRequestService }, data, attemptsMade);
+					} finally {
+						spy.mockRestore();
+					}
+				},
+				isFollowing: async () =>
+					(await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(deps.db, author.user.id, followee.id)) != null,
+			};
+		}
+
+		test('期限を過ぎたら再試行の対象にし、次に間に合えば同じ入力で受け取る', async () => {
+			const follow = await createRelayedFollow();
+
+			const error = await follow.handle(0, true).catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(Error);
+			expect(error).not.toBeInstanceOf(Bull.UnrecoverableError);
+			expect(follow.data.activity).toStrictEqual(follow.original);
+			expect(await follow.isFollowing()).toBe(false);
+
+			expect(await follow.handle(1, false)).toBe('ok');
+			expect(follow.data.activity).toStrictEqual(follow.original);
+			expect(await follow.isFollowing()).toBe(true);
+		});
+
+		test('3 回目の試行でも期限を過ぎたら、再試行しない', async () => {
+			const follow = await createRelayedFollow();
+			await expect(follow.handle(1, true)).rejects.not.toBeInstanceOf(Bull.UnrecoverableError);
+			await expect(follow.handle(2, true)).rejects.toBeInstanceOf(Bull.UnrecoverableError);
+		});
 	});
 
 	test('federationでブロックされたホストからのリクエストはBlocked requestを返す', async () => {

@@ -167,6 +167,41 @@ describe('hono-ap-inbox performOneActivity', () => {
 			const target = await fetchNoteByUriFromDatabase(deps.db, uri);
 			expect(target?.text).toBe('remote note');
 			expect(note?.renoteId).toBe(target?.id);
+			expect(remote.getActivityJson).toHaveBeenCalledExactlyOnceWith(uri, undefined, expect.anything());
+		});
+
+		test('Announce: リノート先の取り込みが一時的に失敗したら再試行の対象にし、回復したら 1 件だけ作る', async () => {
+			const actor = await createTestRemoteUser(deps, 'announcer', `announce-retry-${genId()}.example.com`);
+			const id = `https://${actor.host}/activities/${genId()}`;
+			const uri = `https://${actor.host}/notes/${genId()}`;
+			const parentUri = `https://${actor.host}/notes/${genId()}`;
+			const remote = serveNotes(actor, (requested) => (requested === uri ? { inReplyTo: parentUri } : {}));
+			const respond = remote.getActivityJson.getMockImplementation()!;
+			const failParentWith = (status: number) =>
+				remote.getActivityJson.mockImplementation(async (requested) => {
+					if (requested === parentUri) throw new StatusError('parent failed', status);
+					return await respond(requested);
+				});
+			const deliver = async () =>
+				await performOneActivity(
+					remote.deps,
+					asRemote(actor),
+					{ type: 'Announce', id, actor: actor.uri!, object: uri, to: [PUBLIC] } as IObject,
+					new Set(),
+				);
+
+			for (const status of [429, 503]) {
+				failParentWith(status);
+				await expect(deliver()).rejects.toMatchObject({ statusCode: status });
+				expect(await fetchNoteByUriFromDatabase(deps.db, id)).toBeNull();
+			}
+
+			remote.getActivityJson.mockImplementation(respond);
+			await deliver();
+			await deliver();
+			const target = await fetchNoteByUriFromDatabase(deps.db, uri);
+			expect(target?.replyId).toBe((await fetchNoteByUriFromDatabase(deps.db, parentUri))?.id);
+			expect((await fetchNoteByUriFromDatabase(deps.db, id))?.renoteId).toBe(target?.id);
 		});
 
 		test('Announce: 引用はリノートし、引用でないリノートはリノートしない', async () => {

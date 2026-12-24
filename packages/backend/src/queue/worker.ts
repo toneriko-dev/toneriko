@@ -468,7 +468,7 @@ export function createQueueWorkers(
 
 	const inboxQueueWorker = new Bull.Worker(
 		QUEUE.INBOX,
-		(job) => runInBackgroundScope(() => handleQueueInbox(deps, job.data)),
+		(job) => runInBackgroundScope(() => handleQueueInbox(deps, job.data, job.attemptsMade)),
 		{
 			...baseWorkerOptions(deps.config, QUEUE.INBOX),
 			autorun: false,

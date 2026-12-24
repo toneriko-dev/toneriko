@@ -110,7 +110,7 @@ class JsonLdForbiddenDirectiveError extends JsonLdError {
 	}
 }
 
-class JsonLdCompactionTimeoutError extends JsonLdError {
+export class JsonLdCompactionTimeoutError extends JsonLdError {
 	constructor() {
 		super('2a6641c1-bbfe-4b96-8d50-55df9ef3a185', 'JSON-LD compaction timed out');
 	}
