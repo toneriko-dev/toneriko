@@ -70,6 +70,7 @@ import {
 	dispatchQueueOutbox,
 	runOutboxDelivery,
 	runQueuedDbOutboxJob,
+	runDbOutboxJobWithoutTransaction,
 } from '@/core/queue/queue-outbox-store.js';
 import { runDeliveryQueueCleanup } from '@/core/queue/delivery-queue-cleanup-store.js';
 import type { DbJobData, DbJobName } from '@/core/queue/types.js';
@@ -581,12 +582,7 @@ export function createQueueWorkers(
 		userSuspensionPostEffects: (job) => handleQueueUserSuspensionPostEffects(deps, job.data),
 		acceptAllFollowRequests: (job) => handleQueueAcceptAllFollowRequests(deps, job.data),
 		accountMove: (job) =>
-			runQueuedDbOutboxJob(
-				deps.db,
-				job.id!,
-				() => handleQueueAccountMove(deps, job.id!, job.data),
-				job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
-			),
+			runDbOutboxJobWithoutTransaction(deps.db, job.id!, () => handleQueueAccountMove(deps, job.id!, job.data)),
 		broadcastActivity: (job) =>
 			runQueuedDbOutboxJob(
 				deps.db,

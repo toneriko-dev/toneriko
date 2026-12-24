@@ -265,7 +265,6 @@ describe('updatePerson の引っ越し 処理', () => {
 		});
 
 		await updatePerson(deps, srcUri, srcUser);
-		await runPendingMoves(srcUser.id);
 
 		const updatedSrc = await fetchUserByIdOrFailFromDatabase(deps.db, srcUser.id);
 		expect(updatedSrc.movedToUri).toBe(dstUri);
@@ -328,7 +327,6 @@ describe('updatePerson の引っ越し 処理', () => {
 		});
 
 		await updatePerson(deps, srcUri, srcUser);
-		await runPendingMoves(srcUser.id);
 
 		const updatedSrc = await fetchUserByIdOrFailFromDatabase(deps.db, srcUser.id);
 		expect(updatedSrc.movedToUri).toBe(dstUri);
@@ -451,7 +449,7 @@ describe('updatePerson の引っ越し 処理', () => {
 			};
 		}
 
-		test.each([500, 429])('移行先が一時的に %i を返しても、予定の再実行で引き継ぐ', async (status) => {
+		test.each([500, 429, 408])('移行先が一時的に %i を返しても、予定の再実行で引き継ぐ', async (status) => {
 			const { id, destination, srcUri, dstUri, fetchSource, countFollowJobs } = await createRemoteMove();
 			destination.status = status;
 			await updatePerson(deps, srcUri, await fetchSource());
@@ -492,7 +490,6 @@ describe('updatePerson の引っ越し 処理', () => {
 			const { id, destination, srcUri, dstUri, fetchSource, countFollowJobs } = await createRemoteMove();
 			destination.status = 404;
 			await updatePerson(deps, srcUri, await fetchSource());
-			await runPendingMoves(id);
 			expect((await fetchSource()).movedToUri).toBe(dstUri);
 			expect(await listPendingMoves(id)).toEqual([]);
 			expect(await countFollowJobs()).toBe(0);
@@ -504,10 +501,9 @@ describe('updatePerson の引っ越し 処理', () => {
 
 			await Promise.all([updatePerson(deps, srcUri, source), updatePerson(deps, srcUri, source)]);
 
-			expect(await listPendingMoves(id)).toHaveLength(1);
-			await runPendingMoves(id);
 			expect((await fetchSource()).movedToUri).toBe(dstUri);
 			expect(await countFollowJobs()).toBe(1);
+			expect(await listPendingMoves(id)).toEqual([]);
 		});
 	});
 });

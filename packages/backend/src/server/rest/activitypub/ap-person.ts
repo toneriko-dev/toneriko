@@ -75,7 +75,7 @@ import {
 } from './ap-resolve.js';
 import type { ApResolveDependencies, AuthUser } from './ap-resolve.js';
 import { ApiError } from '../error.js';
-import { enqueueAccountMoveInOutbox, publishAccountMoveAfterCommit } from '../account/account-move.js';
+import { enqueueAccountMoveInOutbox, runAccountMove } from '../account/account-move.js';
 import type { AccountMoveDependencies } from '../account/account-move.js';
 import { uploadDriveFileFromUrl } from '../drive/drive-file-upload.js';
 import { parseDeclaredMedia } from './declared-media.js';
@@ -450,7 +450,10 @@ export async function resolveMoveDestination(
 	try {
 		return await resolveRemoteMoveDestination(deps, src as MiRemoteUser, src.movedToUri, movePreventUris);
 	} catch (error) {
-		if (error instanceof IdentifiableError || (error instanceof StatusError && !error.isRetryable)) return null;
+		const isPermanent =
+			error instanceof IdentifiableError ||
+			(error instanceof StatusError && !error.isRetryable && error.statusCode !== 408);
+		if (isPermanent) return null;
 		throw error;
 	}
 }
@@ -593,7 +596,7 @@ export async function updatePerson(
 	const cascades = moving && (exist.movedAt == null || exist.movedAt.getTime() + 1000 * 60 * 60 * 24 * 14 < Date.now());
 	const { alsoKnownAs, ...userUpdates } = updatesWithMove;
 	const serializedAlsoKnownAs = serializeAlsoKnownAs(alsoKnownAs);
-	const { updated, moveOutboxId } = await deps.db.transaction(async (transaction) => {
+	const { updated, moveJob } = await deps.db.transaction(async (transaction) => {
 		const tx = transaction as MiDrizzleDatabase;
 		// 同じ引っ越しを知らせる Update と Move を同時に処理しても、1 回だけ引き継ぐ。
 		const inherits = cascades && (await lockUserByIdInDatabase(tx, exist.id)).movedToUri !== updates.movedToUri;
@@ -607,7 +610,7 @@ export async function updatePerson(
 		);
 		return {
 			updated,
-			moveOutboxId:
+			moveJob:
 				updated && inherits
 					? await enqueueAccountMoveInOutbox(tx, exist.id, updates.movedToUri!, movePreventUris)
 					: null,
@@ -616,7 +619,6 @@ export async function updatePerson(
 	if (!updated) {
 		return;
 	}
-	if (moveOutboxId != null) publishAccountMoveAfterCommit(deps, moveOutboxId);
 
 	if (person.publicKey) {
 		await updateUserPublickeyInDatabase(deps.db, exist.id, {
@@ -657,6 +659,8 @@ export async function updatePerson(
 	await updateFollowingsByFollowerIdInDatabase(deps.db, exist.id, {
 		followerSharedInbox: person.sharedInbox ?? person.endpoints?.sharedInbox ?? null,
 	});
+
+	if (moveJob != null) await runAccountMove(deps, moveJob);
 }
 
 /**

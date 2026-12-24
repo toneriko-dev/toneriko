@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import type { DbJobMap, DeliverJobData } from '@/core/queue/types.js';
+import { handleQueueAccountMove } from '@/server/rest/account/account-move.js';
 import { loadConfig } from '@/config.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
@@ -23,9 +24,8 @@ import { createFollowRequestInDatabase, fetchFollowRequestFromDatabase } from '@
 import { fetchBlockingByBlockerIdAndBlockeeIdFromDatabase } from '@/core/user/blocking-store.js';
 import { createNoteInDatabase, fetchNoteByIdFromDatabase, fetchNoteByUriFromDatabase } from '@/core/note/note-store.js';
 import { fetchNoteReactionByUserAndNoteFromDatabase } from '@/core/note/note-reaction-store.js';
-import { handleQueueAccountMove } from '@/server/rest/account/account-move.js';
 import { genId } from '@/misc/id/gen-id.js';
-import { performOneActivity } from '@/server/activitypub/inbox-dispatch.js';
+import { performActivity, performOneActivity } from '@/server/activitypub/inbox-dispatch.js';
 import type { InboxDispatchDependencies } from '@/server/activitypub/inbox-dispatch.js';
 import type { MiRemoteUser, MiUser } from '@/models/User.js';
 import type { IAccept, IFollow, IMove, IObject } from '@/core/activitypub/type.js';
@@ -131,18 +131,7 @@ describe('hono-ap-inbox performOneActivity', () => {
 				object: actor.uri!,
 				target: destinationUri,
 			};
-			// worker の代わりに、予定した引き継ぎを行う。
-			const runPendingMoves = async () => {
-				const isPending = sql`${queueOutbox.data} ->> 'srcId' = ${actor.id}`;
-				const rows = await deps.db.select().from(queueOutbox).where(isPending);
-				for (const row of rows) {
-					await handleQueueAccountMove(moveDeps, `outbox-${row.id}`, row.data as DbJobMap['accountMove']);
-				}
-				await deps.db.delete(queueOutbox).where(isPending);
-				return rows.length;
-			};
 			await performOneActivity(moveDeps, asRemote(actor), activity, new Set());
-			expect(await runPendingMoves()).toBe(1);
 			const movedActor = asRemote(await fetchUserByIdOrFailFromDatabase(deps.db, actor.id));
 			expect(movedActor.movedToUri).toBe(destinationUri);
 			expect(movedActor.movedAt).not.toBeNull();
@@ -155,10 +144,65 @@ describe('hono-ap-inbox performOneActivity', () => {
 			expect(await getFollowTargets()).toEqual(alias === 'source' ? [destination.id] : []);
 			if (alias === 'source') {
 				await performOneActivity(moveDeps, movedActor, activity, new Set());
-				expect(await runPendingMoves()).toBe(0);
 				expect(await getFollowTargets()).toEqual([destination.id]);
 				expect((await fetchUserByIdOrFailFromDatabase(deps.db, actor.id)).movedAt).toEqual(movedActor.movedAt);
 			}
+		},
+	);
+
+	test.each([200, 503])(
+		'Move: しばらく取得していない actor でも、中間キャッシュの古い内容で引っ越しを取り消さない (移行先=%i)',
+		async (status) => {
+			const actor = await createTestRemoteUser(deps, 'stalemove', 'stale-move.example.com');
+			const target = `https://stale-move-target.example.com/users/${genId()}`;
+			const follower = await createTestLocalUser(deps, 'stalefollower');
+			await createFollowingInDatabase(deps.db, {
+				id: genId(),
+				followerId: follower.id,
+				followeeId: actor.id,
+				followerHost: null,
+				followeeHost: actor.host,
+			});
+			let targetStatus = status;
+			const getActivityJson = vi.fn(async (url: string) => {
+				if (url === target && targetStatus !== 200) throw new StatusError('unavailable', targetStatus);
+				// 移行元の応答は、引っ越しの前の内容のままにする。
+				return {
+					'@context': 'https://www.w3.org/ns/activitystreams',
+					type: 'Person',
+					id: url,
+					preferredUsername: url === target ? `target${status}` : actor.username,
+					inbox: `${url}/inbox`,
+					...(url === target ? { alsoKnownAs: [actor.uri] } : {}),
+				};
+			});
+			const moveDeps = {
+				...deps,
+				meta: { ...deps.meta, signToActivityPubGet: false },
+				httpRequestService: Object.assign(Object.create(deps.httpRequestService), { getActivityJson }),
+			};
+			await performActivity(moveDeps, asRemote({ ...actor, lastFetchedAt: null }), {
+				id: `https://${actor.host}/moves/${genId()}`,
+				type: 'Move',
+				actor: actor.uri!,
+				object: actor.uri!,
+				target,
+			} as IMove);
+			// 取り直しは応答を待たずに始まるので、始まっていれば終わるだけの時間を置く。
+			await new Promise((resolve) => setTimeout(resolve, 200));
+
+			expect(getActivityJson.mock.calls.filter(([url]) => url === actor.uri)).toHaveLength(1);
+			expect((await fetchUserByIdOrFailFromDatabase(deps.db, actor.id)).movedToUri).toBe(target);
+			targetStatus = 200;
+			const isPending = sql`${queueOutbox.data} ->> 'srcId' = ${actor.id}`;
+			const pending = await deps.db.select().from(queueOutbox).where(isPending);
+			expect(pending).toHaveLength(status === 200 ? 0 : 1);
+			for (const row of pending) {
+				await handleQueueAccountMove(moveDeps, `outbox-${row.id}`, row.data as DbJobMap['accountMove']);
+			}
+			await deps.db.delete(queueOutbox).where(isPending);
+			const jobs = await deps.relationshipQueue.getJobs(['waiting', 'delayed']);
+			expect(jobs.filter((job) => job.name === 'follow' && job.data.from.id === follower.id)).toHaveLength(1);
 		},
 	);
 

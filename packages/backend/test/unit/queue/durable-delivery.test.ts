@@ -32,6 +32,7 @@ import {
 } from '@/core/queue/queue-admin-logic.js';
 import {
 	dispatchQueueOutbox,
+	enqueueDbJobInOutbox,
 	enqueueDeliverJobInOutbox,
 	enqueueOrderedDeliverJobsInOutbox,
 	publishAfterCommit,
@@ -109,6 +110,7 @@ import { performOneActivity } from '@/server/activitypub/inbox-dispatch.js';
 import { createQueueWorkers } from '@/queue/worker.js';
 import type { QueueShellDependencies, QueueWorkers } from '@/queue/worker.js';
 import { blockUser, handleApiBlockingCreate, handleApiBlockingDelete } from '@/server/rest/account/account-blocking.js';
+import { resolveDatabasePoolSize, resolveHostProcessCounts } from '@/misc/process-topology.js';
 import { handleApiIMove, handleQueueAccountMove } from '@/server/rest/account/account-move.js';
 import { handleApiIPin, handleApiIUnpin } from '@/server/rest/account/account-pin.js';
 import { handleApiIUpdate, iUpdateParamDef } from '@/server/rest/account/account-update.js';
@@ -964,9 +966,9 @@ describe('durable delivery', () => {
 				.where(eq(user.id, destination.id));
 		}
 
-		const move = async (source: MiLocalUser, destination: MiUser) =>
+		const move = async (source: MiLocalUser, destination: MiUser, queues: Partial<typeof outage> = outage) =>
 			await handleApiIMove(
-				{ ...deps, ...outage },
+				{ ...deps, ...queues },
 				source,
 				{ moveToAccount: `@${destination.username}${destination.host == null ? '' : `@${destination.host}`}` },
 				contractErrors(iContracts['i/move']),
@@ -1213,6 +1215,175 @@ describe('durable delivery', () => {
 				}
 			},
 		);
+
+		test('ふだんは応答の前に引き継ぎ、その後に移行先の設定を外しても戻らない', async () => {
+			const [source, destination, follower, muter] = [
+				await createLocalUser(),
+				await createLocalUser(),
+				await createLocalUser(),
+				await createLocalUser(),
+			];
+			await allowMove(source, destination);
+			await follow(follower, source);
+			await mute(muter, source, null);
+			await mute(muter, destination, null);
+			const list = await createList(muter, [source, destination]);
+			const anotherList = await createList(follower, [source]);
+
+			await move(source, destination, {});
+
+			expect(await pendingMoves()).toEqual([]);
+			expect(await membersOf(anotherList)).toEqual([source.id, destination.id].sort());
+			expect(await countsOf(source)).toEqual({ followersCount: 0, followingCount: 0 });
+			expect(await countsOf(follower)).toEqual({ followersCount: 0, followingCount: 0 });
+			expect(await listRelationshipJobs()).toEqual([['follow', follower.id, destination.id]]);
+
+			await runtime.db.delete(muting).where(eq(muting.muteeId, destination.id));
+			await runtime.db.delete(userListMembership).where(eq(userListMembership.userId, destination.id));
+			await startWorkers();
+			await vi.waitFor(
+				async () => expect(await followingExistsInDatabase(runtime.db, follower.id, destination.id)).toBe(true),
+				{ timeout: 30_000 },
+			);
+			expect(await mutesOf(muter)).toEqual([[source.id, null]]);
+			expect(await membersOf(list)).toEqual([source.id]);
+		}, 60_000);
+
+		test('その場で引き継いでいる間は、worker が同じ予定を動かさない', async () => {
+			const [source, destination, follower] = [
+				await createLocalUser(),
+				await createLocalUser(),
+				await createLocalUser(),
+			];
+			await allowMove(source, destination);
+			await follow(follower, source);
+			await startWorkers();
+			let moving: Promise<unknown> | undefined;
+			await runtime.db.transaction(async (tx) => {
+				await tx.select().from(user).where(eq(user.id, follower.id)).for('update');
+				moving = move(source, destination, {});
+				moving.catch(() => {});
+				await vi.waitFor(async () => expect(await pendingMoves()).toHaveLength(1));
+				// worker は 1 秒ごとに予定を探す。
+				await delay(2500);
+				const rows = await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.name, 'accountMove'));
+				expect(rows).toMatchObject([{ state: 'ready' }]);
+			});
+			await moving;
+			expect(await pendingMoves()).toEqual([]);
+		}, 60_000);
+
+		test.each(['論理削除', '物理削除'])('移行先が%sされていても、移行元の件数とフォローを整理する', async (kind) => {
+			const [source, destination, follower, followee] = [
+				await createLocalUser(),
+				await createLocalUser(),
+				await createLocalUser(),
+				await createLocalUser(),
+			];
+			await follow(follower, source);
+			await follow(source, followee);
+			const data = await saveMove(source, destination);
+			if (kind === '論理削除') {
+				await runtime.db.update(user).set({ isDeleted: true }).where(eq(user.id, destination.id));
+			} else {
+				await runtime.db.delete(user).where(eq(user.id, destination.id));
+			}
+			await handleQueueAccountMove(deps, 'outbox-move', data);
+			expect(await listRelationshipJobs()).toEqual([['unfollow', source.id, followee.id]]);
+			for (const target of [source, follower, followee]) {
+				expect(await countsOf(target)).toEqual({ followersCount: 0, followingCount: 0 });
+			}
+		});
+
+		test('ミュートの保存が途中で失敗しても、保存した分はすべて知らせる', async () => {
+			const [source, destination] = [await createLocalUser(), await createLocalUser()];
+			const muterIds = Array.from({ length: 501 }, () => genId());
+			await runtime.db
+				.insert(user)
+				.values(muterIds.map((id) => ({ id, username: `muter${id}`, usernameLower: `muter${id}` })));
+			await runtime.db
+				.insert(muting)
+				.values(muterIds.map((muterId) => ({ id: genId(), muterId, muteeId: source.id, expiresAt: null })));
+			const data = await saveMove(source, destination);
+			const notified: string[] = [];
+			const publishInternalEvent = ((type: string, value: { muterId: string }) => {
+				if (type === 'mute') notified.push(value.muterId);
+			}) as NonNullable<typeof deps.publishInternalEvent>;
+			let transactions = 0;
+			const db = Object.assign(Object.create(runtime.db), {
+				transaction: async (...args: Parameters<typeof runtime.db.transaction>) => {
+					if (++transactions === 2) throw new Error('stopped');
+					return await runtime.db.transaction(...args);
+				},
+			}) as typeof runtime.db;
+			await expect(handleQueueAccountMove({ ...deps, db, publishInternalEvent }, 'outbox-move', data)).rejects.toThrow(
+				'incomplete',
+			);
+			expect(notified).toHaveLength(500);
+			await handleQueueAccountMove({ ...deps, publishInternalEvent }, 'outbox-move', data);
+			expect(notified.sort()).toEqual(muterIds.sort());
+		});
+
+		test('再実行がすべて失敗した予定はデッドレターに残り、管理画面から再試行できる', async () => {
+			const [source, destination, follower] = [
+				await createLocalUser(),
+				await createLocalUser(),
+				await createLocalUser(),
+			];
+			await follow(follower, source);
+			const data = await saveMove(source, destination);
+			let isAvailable = false;
+			const relationshipQueue = new Proxy(runtime.relationshipQueue, {
+				get(target, key) {
+					if (key === 'addBulk' && !isAvailable) return async () => await Promise.reject(new Error('stopped'));
+					const value: unknown = Reflect.get(target, key);
+					return typeof value === 'function' ? value.bind(target) : value;
+				},
+			});
+			await enqueueDbJobInOutbox(runtime.db, 'accountMove', data, { attempts: 1, removeOnFail: false });
+			workers = createQueueWorkers({ ...deps, relationshipQueue });
+			await workers.start();
+			const rows = async () => await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.name, 'accountMove'));
+			await vi.waitFor(async () => expect(await rows()).toMatchObject([{ state: 'deadLetter' }]), { timeout: 20_000 });
+
+			isAvailable = true;
+			const [row] = await rows();
+			expect(await retryQueueOutboxDeadLetter(runtime, row!.id, row!.revision)).toBe(true);
+			await vi.waitFor(
+				async () => expect(await followingExistsInDatabase(runtime.db, follower.id, destination.id)).toBe(true),
+				{ timeout: 20_000 },
+			);
+			expect(await pendingMoves()).toEqual([]);
+		}, 60_000);
+
+		test('DB の接続が 1 本でも、再実行を終える', async () => {
+			const [source, destination, follower] = [
+				await createLocalUser(),
+				await createLocalUser(),
+				await createLocalUser(),
+			];
+			await follow(follower, source);
+			const data = await saveMove(source, destination);
+			const limited = structuredClone(config);
+			const { http, queue, total } = resolveHostProcessCounts(limited);
+			limited.database.pool.maximumConnectionsPerHost = Math.min(http + queue, total);
+			expect(resolveDatabasePoolSize(limited)).toBe(1);
+			const limitedRuntime = await createRuntimeDependencies(limited);
+			const limitedWorkers = createQueueWorkers({ ...deps, ...limitedRuntime });
+			try {
+				await enqueueDbJobInOutbox(runtime.db, 'accountMove', data, { attempts: 1 });
+				await limitedWorkers.start();
+				await vi.waitFor(async () => expect(await pendingMoves()).toEqual([]), { timeout: 20_000 });
+				expect(await countsOf(source)).toEqual({ followersCount: 0, followingCount: 0 });
+				await vi.waitFor(
+					async () => expect(await followingExistsInDatabase(runtime.db, follower.id, destination.id)).toBe(true),
+					{ timeout: 20_000 },
+				);
+			} finally {
+				await limitedWorkers.stop();
+				await limitedRuntime.dispose();
+			}
+		}, 60_000);
 
 		test('同時に届いた引っ越しの要求は、1 つだけを受け付ける', async () => {
 			const [source, first, second] = [await createLocalUser(), await createLocalUser(), await createLocalUser()];

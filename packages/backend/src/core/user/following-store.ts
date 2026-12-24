@@ -555,13 +555,26 @@ export async function recountFollowingsInDatabase(db: MiDrizzleDatabase, userIds
 		const batch = ids.slice(start, start + RECOUNT_BATCH_SIZE);
 		await db.transaction(async (tx) => {
 			await lockUsersInDatabase(tx as MiDrizzleDatabase, batch);
-			await tx
-				.update(userTable)
-				.set({
-					followingCount: sql`(SELECT count(*) FROM "following" f JOIN "user" u ON u."id" = f."followeeId" WHERE f."followerId" = "user"."id" AND u."movedToUri" IS NULL)`,
-					followersCount: sql`(SELECT count(*) FROM "following" f JOIN "user" u ON u."id" = f."followerId" WHERE f."followeeId" = "user"."id" AND u."movedToUri" IS NULL)`,
-				})
-				.where(and(inArray(userTable.id, batch), isNull(userTable.movedToUri)));
+			// 1 人ずつ数えると、統計がないときや一部の利用者に偏るときに、人数分だけ表を読むことがある。
+			const ids = sql`${sql.param(batch)}::varchar[]`;
+			await tx.execute(sql`
+				WITH followees AS (
+					SELECT f."followerId" AS id, count(*) AS value FROM "following" f
+					JOIN "user" u ON u."id" = f."followeeId" AND u."movedToUri" IS NULL
+					WHERE f."followerId" = ANY(${ids}) GROUP BY f."followerId"
+				), followers AS (
+					SELECT f."followeeId" AS id, count(*) AS value FROM "following" f
+					JOIN "user" u ON u."id" = f."followerId" AND u."movedToUri" IS NULL
+					WHERE f."followeeId" = ANY(${ids}) GROUP BY f."followeeId"
+				)
+				UPDATE "user" SET
+					"followingCount" = COALESCE(followees.value, 0),
+					"followersCount" = COALESCE(followers.value, 0)
+				FROM unnest(${ids}) AS target(id)
+				LEFT JOIN followees ON followees.id = target.id
+				LEFT JOIN followers ON followers.id = target.id
+				WHERE "user"."id" = target.id AND "user"."movedToUri" IS NULL
+			`);
 		});
 	}
 }
