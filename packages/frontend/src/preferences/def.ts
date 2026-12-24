@@ -61,6 +61,7 @@ export type ColumnType =
 	| 'antenna'
 	| 'list'
 	| 'channel'
+	| 'clip'
 	| 'mentions'
 	| 'direct'
 	| 'roleTimeline'
@@ -97,6 +98,7 @@ export type Column = {
 	antennaId?: string;
 	listId?: string;
 	channelId?: string;
+	clipId?: string;
 	roleId?: string;
 	excludeTypes?: (typeof Misskey.notificationTypes)[number][];
 	tl?: BasicTimelineType;
@@ -106,7 +108,7 @@ export type Column = {
 	onlyFiles?: boolean;
 	mediaView?: boolean;
 	soundSetting?: SoundStore;
-	// アンテナ・チャンネル・リスト・ロールの名前をキャッシュする。
+	// アンテナ・チャンネル・クリップ・リスト・ロールの名前をキャッシュする。
 	timelineNameCache?: string;
 };
 
