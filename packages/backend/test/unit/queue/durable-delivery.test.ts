@@ -43,9 +43,16 @@ import {
 	handleQueueDeliverQuestionUpdate,
 } from '@/core/activitypub/notes-ap.js';
 import type { IAccept, IActivity, ICreate, IReject } from '@/core/activitypub/type.js';
+import { createAntennaInDatabase, fetchAntennaByIdFromDatabase } from '@/core/antenna/antenna-store.js';
+import { createRoleInDatabase } from '@/core/role/role-store.js';
+import {
+	createRoleAssignmentInDatabase,
+	listRoleAssignmentsByUserIdFromDatabase,
+} from '@/core/role/role-assignment-store.js';
 import { createBlockingInDatabase, blockingExistsInDatabase } from '@/core/user/blocking-store.js';
 import {
 	createFollowingInDatabase,
+	deleteFollowingAndUpdateUserCountsByIdFromDatabase,
 	fetchFollowingByFollowerIdAndFolloweeIdFromDatabase,
 	followingExistsInDatabase,
 	lockFollowingUserPairInDatabase,
@@ -81,6 +88,7 @@ import { note } from '@/db/schema/note.js';
 import { userNotePining } from '@/db/schema/user-note-pining.js';
 import { poll } from '@/db/schema/poll.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
+import { blocking as blockingTable } from '@/db/schema/blocking.js';
 import { muting } from '@/db/schema/muting.js';
 import { relay } from '@/db/schema/relay.js';
 import { userList } from '@/db/schema/user-list.js';
@@ -92,12 +100,16 @@ import { genRsaKeyPair } from '@/misc/gen-key-pair.js';
 import { genId } from '@/misc/id/gen-id.js';
 import type { MiLocalUser, MiRemoteUser, MiUser } from '@/models/User.js';
 import { ApiError } from '@/server/rest/error.js';
-import { followWithSideEffects } from '@/queue/handlers/relationship.js';
+import {
+	followWithSideEffects,
+	handleQueueRelationshipBlock,
+	handleQueueRelationshipFollow,
+} from '@/queue/handlers/relationship.js';
 import { performOneActivity } from '@/server/activitypub/inbox-dispatch.js';
 import { createQueueWorkers } from '@/queue/worker.js';
 import type { QueueShellDependencies, QueueWorkers } from '@/queue/worker.js';
 import { blockUser, handleApiBlockingCreate, handleApiBlockingDelete } from '@/server/rest/account/account-blocking.js';
-import { enqueueAccountMoveInOutbox, handleApiIMove, runAccountMoveStage } from '@/server/rest/account/account-move.js';
+import { commitAccountMove, handleApiIMove, runAccountMoveEagerly } from '@/server/rest/account/account-move.js';
 import { handleApiIPin, handleApiIUnpin } from '@/server/rest/account/account-pin.js';
 import { handleApiIUpdate, iUpdateParamDef } from '@/server/rest/account/account-update.js';
 import { endpointMetas as iContracts } from '@/server/rest/contracts/i.js';
@@ -949,7 +961,7 @@ describe('durable delivery', () => {
 				contractErrors(iContracts['i/move']),
 			);
 
-		test('キューが止まっていても保存し、SQL だけの処理はすぐに、キューが要る処理は再開後に、1 回ずつ終える', async () => {
+		test('設定と件数は引っ越しと一緒に移し、キューが要る処理は再開後に 1 回ずつ終える', async () => {
 			const [source, destination, follower, blocker, followee] = [
 				await createLocalUser(),
 				await createLocalUser(),
@@ -960,7 +972,29 @@ describe('durable delivery', () => {
 			await allowMove(source, destination);
 			await follow(follower, source);
 			await follow(source, followee);
+			await follow(followee, source);
 			await createBlockingInDatabase(runtime.db, { id: genId(), blockerId: blocker.id, blockeeId: source.id });
+			const [roleId, antennaId] = [genId(), genId()];
+			await createRoleInDatabase(runtime.db, {
+				id: roleId,
+				name: 'move',
+				description: '',
+				updatedAt: new Date(),
+				lastUsedAt: new Date(),
+				preserveAssignmentOnMoveAccount: true,
+			});
+			await createRoleAssignmentInDatabase(runtime.db, { id: genId(), userId: source.id, roleId });
+			await createAntennaInDatabase(runtime.db, {
+				id: antennaId,
+				userId: follower.id,
+				name: 'move',
+				src: 'users',
+				users: [`@${source.username}`],
+				withFile: false,
+				keywords: [[]],
+				excludeKeywords: [[]],
+				lastUsedAt: new Date(),
+			});
 			// 移行先にも期限付きのミュートがあるときは、長く続くほうを残す。
 			const [soon, later] = [new Date(Date.now() + 3_600_000), new Date(Date.now() + 7_200_000)];
 			await mute(follower, source, null);
@@ -973,9 +1007,15 @@ describe('durable delivery', () => {
 
 			await move(source, destination);
 
-			await vi.waitFor(async () => expect(await pendingStages()).toEqual(['blockings', 'follows', 'unfollows']), {
-				timeout: 10_000,
-			});
+			expect(await pendingStages()).toEqual(['blockings', 'follows', 'unfollows']);
+			expect((await listRoleAssignmentsByUserIdFromDatabase(runtime.db, destination.id)).map((a) => a.roleId)).toEqual([
+				roleId,
+			]);
+			expect((await fetchAntennaByIdFromDatabase(runtime.db, antennaId))!.users).toEqual([
+				`@${source.username}`,
+				`@${destination.username}`,
+			]);
+			expect(await countsOf(source)).toEqual({ followersCount: 0, followingCount: 0 });
 			expect(await mutesOf(follower)).toEqual([
 				[source.id, null],
 				[destination.id, null],
@@ -998,14 +1038,15 @@ describe('durable delivery', () => {
 			await vi.waitFor(
 				async () => {
 					expect(await followingExistsInDatabase(runtime.db, follower.id, destination.id)).toBe(true);
+					expect(await followingExistsInDatabase(runtime.db, followee.id, destination.id)).toBe(true);
 					expect(await blockingExistsInDatabase(runtime.db, blocker.id, destination.id)).toBe(true);
 					expect(await followingExistsInDatabase(runtime.db, source.id, followee.id)).toBe(false);
 				},
 				{ timeout: 30_000 },
 			);
 			expect(await countsOf(follower)).toEqual({ followersCount: 0, followingCount: 1 });
-			expect(await countsOf(destination)).toEqual({ followersCount: 1, followingCount: 0 });
-			expect(await countsOf(followee)).toEqual({ followersCount: 0, followingCount: 0 });
+			expect(await countsOf(destination)).toEqual({ followersCount: 2, followingCount: 0 });
+			expect(await countsOf(followee)).toEqual({ followersCount: 0, followingCount: 1 });
 			await vi.waitFor(async () => expect(await runtime.db.select().from(queueOutbox)).toEqual([]), {
 				timeout: 15_000,
 			});
@@ -1033,7 +1074,7 @@ describe('durable delivery', () => {
 			expect(await followRequestExistsInDatabase(runtime.db, follower.id, destination.id)).toBe(true);
 		}, 60_000);
 
-		test('どの段も、確定する前に止まって再実行しても、結果は 1 回分になる', async () => {
+		test('登録の途中で止まって再実行しても、対象者ごとに 1 つだけ登録する', async () => {
 			const [source, destination, follower, blocker, followee] = [
 				await createLocalUser(),
 				await createLocalUser(),
@@ -1046,34 +1087,21 @@ describe('durable delivery', () => {
 			await follow(destination, source);
 			await follow(source, followee);
 			await createBlockingInDatabase(runtime.db, { id: genId(), blockerId: blocker.id, blockeeId: source.id });
-			await mute(blocker, source, null);
-			const list = await createList(blocker, [source]);
-			const outboxIds = await enqueueAccountMoveInOutbox(runtime.db, source, destination);
+			const outboxIds = await commitAccountMove(deps, source.id, destination.id, async () => true);
+			expect(await pendingStages()).toEqual(['blockings', 'follows', 'unfollows']);
 
-			const publishInternalEvent = vi.fn();
-			for (const outboxId of outboxIds) {
-				const [row] = await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, outboxId));
-				const run = async (stops: boolean) =>
-					await runAccountMoveStage({ ...deps, publishInternalEvent }, `outbox-${outboxId}`, async (task) => {
-						await runtime.db.transaction(async (tx) => {
-							await task(tx as unknown as typeof runtime.db, row!.data);
-							if (stops) throw new Error('stopped before commit');
-						});
-					});
-				publishInternalEvent.mockClear();
-				await expect(run(true)).rejects.toThrow('stopped before commit');
-				// 取り消した変更を、ほかのプロセスに知らせない。
-				expect(publishInternalEvent).not.toHaveBeenCalled();
-				await run(false);
-			}
+			// キューが受け取った後、予定の行を消す前に接続が切れた状態。
+			const relationshipQueue = {
+				addBulk: async (...args: Parameters<typeof runtime.relationshipQueue.addBulk>) => {
+					await runtime.relationshipQueue.addBulk(...args);
+					throw new Error('stopped');
+				},
+			} as unknown as typeof runtime.relationshipQueue;
+			await runAccountMoveEagerly({ ...deps, relationshipQueue }, outboxIds);
+			expect(await pendingStages()).toEqual(['blockings', 'follows', 'unfollows']);
+			await runAccountMoveEagerly(deps, outboxIds);
 
-			expect(await mutesOf(blocker)).toEqual([
-				[source.id, null],
-				[destination.id, null],
-			]);
-			expect(await membersOf(list)).toEqual([source.id, destination.id].sort());
-			expect(await countsOf(follower)).toEqual({ followersCount: 0, followingCount: 0 });
-			expect(await countsOf(followee)).toEqual({ followersCount: 0, followingCount: 0 });
+			expect(await pendingStages()).toEqual([]);
 			const jobs = await runtime.relationshipQueue.getJobs(['waiting', 'delayed']);
 			expect(jobs.map(({ name, data }) => [name, data.from.id, data.to.id]).sort()).toEqual([
 				['block', blocker.id, destination.id],
@@ -1081,6 +1109,94 @@ describe('durable delivery', () => {
 				['unfollow', source.id, followee.id],
 			]);
 		});
+
+		test('引っ越した後に利用者が変えた設定と関係を、遅れて動く処理で戻さない', async () => {
+			const [source, destination] = [await createLocalUser(), await createLocalUser()];
+			await allowMove(source, destination);
+			const [both, left, blocking, unblocked, muter, waiting] = [
+				await createLocalUser(),
+				await createLocalUser(),
+				await createLocalUser(),
+				await createLocalUser(),
+				await createLocalUser(),
+				await createLocalUser(),
+			];
+			for (const follower of [both, left, blocking, waiting]) await follow(follower, source);
+			await follow(both, destination);
+			await createBlockingInDatabase(runtime.db, { id: genId(), blockerId: unblocked.id, blockeeId: source.id });
+			await mute(muter, source, null);
+			const list = await createList(muter, [source]);
+
+			await move(source, destination);
+			const remove = async (follower: MiUser, followee: MiUser) => {
+				const row = await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(runtime.db, follower.id, followee.id);
+				await deleteFollowingAndUpdateUserCountsByIdFromDatabase(runtime.db, row!.id, follower.id, followee.id);
+			};
+			await remove(both, destination);
+			await remove(left, source);
+			await createBlockingInDatabase(runtime.db, { id: genId(), blockerId: blocking.id, blockeeId: destination.id });
+			await runtime.db.delete(blockingTable).where(eq(blockingTable.blockerId, unblocked.id));
+			await runtime.db.delete(muting).where(eq(muting.muteeId, destination.id));
+			await runtime.db.delete(userListMembership).where(eq(userListMembership.userId, destination.id));
+
+			await startWorkers();
+			await vi.waitFor(
+				async () => expect(await followingExistsInDatabase(runtime.db, waiting.id, destination.id)).toBe(true),
+				{ timeout: 30_000 },
+			);
+			await vi.waitFor(async () => {
+				const counts = await runtime.relationshipQueue.getJobCounts('waiting', 'active', 'delayed');
+				expect([counts['waiting'], counts['active'], counts['delayed']]).toEqual([0, 0, 0]);
+				expect(await pendingStages()).toEqual([]);
+			});
+			for (const follower of [both, left, blocking]) {
+				expect(await followingExistsInDatabase(runtime.db, follower.id, destination.id)).toBe(false);
+			}
+			expect(await blockingExistsInDatabase(runtime.db, unblocked.id, destination.id)).toBe(false);
+			expect(await mutesOf(muter)).toEqual([[source.id, null]]);
+			expect(await membersOf(list)).toEqual([source.id]);
+			expect(await countsOf(both)).toEqual({ followersCount: 0, followingCount: 0 });
+		}, 60_000);
+
+		test.each(['取り消した', '別の移行先に変えた'])(
+			'移行元が引っ越しを%s後は、フォローもブロックも引き継がない',
+			async (change) => {
+				const [source, destination, follower, blocker] = [
+					await createRemoteUser(),
+					await createLocalUser(),
+					await createLocalUser(),
+					await createLocalUser(),
+				];
+				await runtime.db
+					.update(user)
+					.set({ movedToUri: actorUri(destination.id) })
+					.where(eq(user.id, source.id));
+				await follow(follower, source);
+				await createBlockingInDatabase(runtime.db, { id: genId(), blockerId: blocker.id, blockeeId: source.id });
+				const inherit = async () => {
+					const to = { id: destination.id };
+					await handleQueueRelationshipFollow(deps, { from: { id: follower.id }, to, movedFromId: source.id });
+					await handleQueueRelationshipBlock(deps, { from: { id: blocker.id }, to, movedFromId: source.id });
+					return [
+						await followingExistsInDatabase(runtime.db, follower.id, destination.id),
+						await blockingExistsInDatabase(runtime.db, blocker.id, destination.id),
+					];
+				};
+				await runtime.db
+					.update(user)
+					.set({ movedToUri: change === '取り消した' ? null : 'https://example.test/users/other' })
+					.where(eq(user.id, source.id));
+				expect(await inherit()).toEqual([false, false]);
+
+				await runtime.db
+					.update(user)
+					.set({ movedToUri: actorUri(destination.id) })
+					.where(eq(user.id, source.id));
+				expect(await inherit()).toEqual([true, true]);
+				// 同じ処理をもう一度行っても、結果は変わらず、失敗もしない。
+				expect(await inherit()).toEqual([true, true]);
+			},
+		);
 
 		test('同時に届いた引っ越しの要求は、1 つだけを受け付ける', async () => {
 			const [source, first, second] = [await createLocalUser(), await createLocalUser(), await createLocalUser()];
@@ -1094,7 +1210,7 @@ describe('durable delivery', () => {
 			expect(rejected).toHaveLength(1);
 			expect(rejected[0]!.reason).toBeInstanceOf(ApiError);
 			expect((rejected[0]!.reason as ApiError).code).toBe('ALREADY_MOVED');
-			await vi.waitFor(async () => expect(await pendingStages()).toEqual(['follows']), { timeout: 10_000 });
+			expect(await pendingStages()).toEqual(['follows']);
 		});
 	});
 

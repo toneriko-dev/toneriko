@@ -56,6 +56,7 @@ import {
 } from '@/core/emoji/emoji-store.js';
 import { fetchDriveFileByIdOrFailFromDatabase, updateDriveFileInDatabase } from '@/core/drive/drive-file-store.js';
 import { adjustInstanceUsersCountInDatabase } from '@/core/instance/instance-store.js';
+import { IdentifiableError } from '@/misc/identifiable-error.js';
 import { StatusError } from '@/misc/status-error.js';
 import { getDriveFilePublicUrl } from '@/core/drive/drive-file-public-url.js';
 import { query as urlQuery } from '@/misc/prelude/url.js';
@@ -74,7 +75,7 @@ import {
 } from './ap-resolve.js';
 import type { ApResolveDependencies, AuthUser } from './ap-resolve.js';
 import { ApiError } from '../error.js';
-import { enqueueAccountMoveInOutbox, runAccountMoveEagerly } from '../account/account-move.js';
+import { acceptsMove, commitAccountMove, runAccountMoveEagerly } from '../account/account-move.js';
 import type { AccountMoveDependencies } from '../account/account-move.js';
 import { uploadDriveFileFromUrl } from '../drive/drive-file-upload.js';
 import { parseDeclaredMedia } from './declared-media.js';
@@ -493,14 +494,17 @@ async function resolveRemoteMove(
 	return { dst };
 }
 
-/** リモートユーザーの再取得だけではピン留めノート一覧は更新しない。 */
+/**
+ * リモートユーザーの再取得だけではピン留めノート一覧は更新しない。
+ * 移行先を一時的に取得できないときは、引っ越しを保存せずに moveUnresolved を返す。次に更新するときに、もう一度確かめる。
+ */
 export async function updatePerson(
 	deps: UpdatePersonDependencies,
 	uri: string,
 	exist: MiRemoteUser,
 	movePreventUris: string[] = [],
 	hint?: IObject,
-): Promise<void> {
+): Promise<{ moveUnresolved: boolean }> {
 	const history = new Set<string>();
 	// Update に埋め込まれた Person を優先し、中間キャッシュから古い情報を再取得しない。
 	const object = hint ?? (await resolveApObject(deps, uri, FetchAllowSoftFailMask.Strict, history));
@@ -591,7 +595,7 @@ export async function updatePerson(
 		}),
 	);
 	if (!updated) {
-		return;
+		return { moveUnresolved: false };
 	}
 
 	if (person.publicKey) {
@@ -634,28 +638,38 @@ export async function updatePerson(
 		followerSharedInbox: person.sharedInbox ?? person.endpoints?.sharedInbox ?? null,
 	});
 
-	if (!cascades) return;
+	if (!cascades) return { moveUnresolved: false };
 	const mergedUpdated = { ...exist, ...updatesWithMove } as MiRemoteUser;
-	const move = await resolveRemoteMove(deps, mergedUpdated, movePreventUris).catch(() => 'failed');
-	const outboxIds = await deps.db.transaction(async (transaction) => {
-		const tx = transaction as MiDrizzleDatabase;
-		const current = await lockUserByIdInDatabase(tx, exist.id);
-		// 同じ引っ越しを知らせる Update と Move を同時に処理しても、後続の処理は 1 回だけ予定する。
-		if (
-			current.isDeleted ||
-			current.movedToUri !== exist.movedToUri ||
-			current.movedAt?.getTime() !== exist.movedAt?.getTime()
-		) {
-			return [];
-		}
-		await updateUserInDatabase(tx, exist.id, {
-			movedToUri: mergedUpdated.movedToUri,
-			movedAt: mergedUpdated.movedAt,
+	let move: { dst: MiUser } | string;
+	try {
+		move = await resolveRemoteMove(deps, mergedUpdated, movePreventUris);
+	} catch (error) {
+		const isPermanent = error instanceof IdentifiableError || (error instanceof StatusError && !error.isRetryable);
+		if (!isPermanent) return { moveUnresolved: true };
+		move = 'failed';
+	}
+	const isUnchanged = (current: MiUser) =>
+		!current.isDeleted &&
+		current.movedToUri === exist.movedToUri &&
+		current.movedAt?.getTime() === exist.movedAt?.getTime();
+	const record = { movedToUri: mergedUpdated.movedToUri, movedAt: mergedUpdated.movedAt };
+	let outboxIds: string[] = [];
+	if (typeof move === 'string') {
+		await deps.db.transaction(async (transaction) => {
+			const tx = transaction as MiDrizzleDatabase;
+			if (isUnchanged(await lockUserByIdInDatabase(tx, exist.id))) await updateUserInDatabase(tx, exist.id, record);
 		});
-		return typeof move === 'string' ? [] : await enqueueAccountMoveInOutbox(tx, exist, move.dst);
-	});
+	} else {
+		outboxIds = await commitAccountMove(deps, exist.id, move.dst.id, async (tx, src, dst) => {
+			// 同じ引っ越しを知らせる Update と Move を同時に処理しても、1 回だけ引き継ぐ。
+			if (!isUnchanged(src)) return false;
+			await updateUserInDatabase(tx, exist.id, record);
+			return !src.isSuspended && dst.movedToUri !== exist.uri && acceptsMove(dst, exist.uri);
+		});
+	}
 	deps.publishInternalEvent?.('remoteUserUpdated', { id: exist.id });
 	await runAccountMoveEagerly(deps, outboxIds);
+	return { moveUnresolved: false };
 }
 
 /**

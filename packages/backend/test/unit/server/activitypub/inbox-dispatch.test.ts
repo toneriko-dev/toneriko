@@ -149,6 +149,44 @@ describe('hono-ap-inbox performOneActivity', () => {
 		},
 	);
 
+	test('Move: 移行先を一時的に取得できなければ、受信の再試行で引き継ぐ', async () => {
+		const actor = await createTestRemoteUser(deps, 'moveretry', 'move-retry.example.com');
+		const targetUri = 'https://move-retry-target.example.com/users/target';
+		let isAvailable = false;
+		const moveDeps = {
+			...deps,
+			meta: { ...deps.meta, signToActivityPubGet: false },
+			httpRequestService: Object.assign(Object.create(deps.httpRequestService), {
+				getActivityJson: vi.fn(async (url: string) => {
+					if (url === targetUri && !isAvailable) throw new StatusError('unavailable', 503);
+					return {
+						'@context': 'https://www.w3.org/ns/activitystreams',
+						type: 'Person',
+						id: url,
+						preferredUsername: url === targetUri ? 'target' : actor.username,
+						inbox: `${url}/inbox`,
+						...(url === targetUri ? { alsoKnownAs: [actor.uri] } : {}),
+					};
+				}),
+			}),
+		};
+		const activity: IMove = { type: 'Move', actor: actor.uri!, object: actor.uri!, target: targetUri };
+		const receive = async () =>
+			await performOneActivity(
+				moveDeps,
+				asRemote(await fetchUserByIdOrFailFromDatabase(deps.db, actor.id)),
+				activity,
+				new Set(),
+			);
+
+		await expect(receive()).rejects.toThrow('temporarily unavailable');
+		expect((await fetchUserByIdOrFailFromDatabase(deps.db, actor.id)).movedToUri).toBeNull();
+
+		isAvailable = true;
+		await receive();
+		expect((await fetchUserByIdOrFailFromDatabase(deps.db, actor.id)).movedToUri).toBe(targetUri);
+	});
+
 	test.each([403, 404, 410])('Create: 返信元が HTTP %i でも宛先付き返信を保存する', async (status) => {
 		const actor = await createTestRemoteUser(deps, 'replyactor', 'private-reply.example.com');
 		const recipient = await createTestLocalUser(deps, 'replyrecipient');

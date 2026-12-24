@@ -78,7 +78,7 @@ import {
 	handleQueueAcceptAllFollowRequests,
 	handleQueueDeliverAccountUpdate,
 } from '@/server/rest/account/account-update.js';
-import { runAccountMoveStage } from '@/server/rest/account/account-move.js';
+import { handleQueueAccountMove } from '@/server/rest/account/account-move.js';
 import type { AdminUserSuspensionDependencies } from '@/server/rest/admin/admin-user-suspension.js';
 import { handleQueueBroadcastActivity, handleQueueDeliverQuestionUpdate } from '@/core/activitypub/notes-ap.js';
 import { handleQueueNotePostCreate } from '@/core/note/note-creation-service.js';
@@ -581,8 +581,11 @@ export function createQueueWorkers(
 		userSuspensionPostEffects: (job) => handleQueueUserSuspensionPostEffects(deps, job.data),
 		acceptAllFollowRequests: (job) => handleQueueAcceptAllFollowRequests(deps, job.data),
 		accountMove: (job) =>
-			runAccountMoveStage(deps, job.id!, (task) =>
-				runQueuedDbOutboxJob(deps.db, job.id!, task, job.attemptsMade + 1 >= (job.opts.attempts ?? 1)),
+			runQueuedDbOutboxJob(
+				deps.db,
+				job.id!,
+				() => handleQueueAccountMove(deps, job.id!, job.data),
+				job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
 			),
 		broadcastActivity: (job) =>
 			runQueuedDbOutboxJob(

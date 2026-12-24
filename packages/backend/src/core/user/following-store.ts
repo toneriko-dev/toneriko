@@ -472,6 +472,27 @@ export async function lockFollowingUserPairInDatabase(
 		.for('update');
 }
 
+/** 引っ越しで件数が変わる利用者と、移行先をロックする。フォローやブロックと同じ順に取り、互いに待ち合わせない。 */
+export async function lockAccountMoveUsersInDatabase(
+	db: MiDrizzleDatabase,
+	srcId: MiUser['id'],
+	dstId: MiUser['id'],
+): Promise<void> {
+	await db
+		.select({ id: userTable.id })
+		.from(userTable)
+		.where(
+			sql`${userTable.id} IN (
+				SELECT unnest(${sql.param([srcId, dstId])}::varchar[])
+				UNION SELECT ${following.followerId} FROM ${following}
+					WHERE ${following.followeeId} = ${srcId} AND ${following.followerHost} IS NULL
+				UNION SELECT ${following.followeeId} FROM ${following} WHERE ${following.followerId} = ${srcId}
+			)`,
+		)
+		.orderBy(asc(userTable.id))
+		.for('no key update');
+}
+
 export async function createFollowingInDatabase(db: MiDrizzleDatabase, data: FollowingInsert): Promise<MiFollowing> {
 	const [row] = await db.insert(following).values(data).returning();
 

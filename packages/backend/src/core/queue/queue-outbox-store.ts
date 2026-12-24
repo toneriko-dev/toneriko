@@ -232,7 +232,9 @@ function parseDbJobData(name: OutboxDbJobName, value: SerializedDbJobData): DbJo
 		case 'accountMove':
 			return typeof value['srcId'] === 'string' &&
 				typeof value['dstId'] === 'string' &&
-				ACCOUNT_MOVE_STAGES.includes(value['stage'] as AccountMoveStage)
+				ACCOUNT_MOVE_STAGES.includes(value['stage'] as AccountMoveStage) &&
+				Array.isArray(value['userIds']) &&
+				value['userIds'].every((id) => typeof id === 'string')
 				? (value as DbJobMap['accountMove'])
 				: null;
 		case 'deliverAccountUpdate':

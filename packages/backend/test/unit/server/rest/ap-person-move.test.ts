@@ -409,6 +409,90 @@ describe('updatePerson の引っ越し (processRemoteMove) 処理', () => {
 			expect(await countFollowJobs()).toBe(1);
 		});
 
+		/** 応答を差し替えられる、リモートの移行先と移行元。 */
+		async function createRemoteMove() {
+			const destination = { status: 200 };
+			const server = createServer((req, res) => {
+				const uri = `http://${req.headers.host}${req.url}`;
+				const isDestination = req.url === '/users/dst';
+				res.writeHead(isDestination ? destination.status : 200, { 'Content-Type': 'application/activity+json' });
+				res.end(
+					JSON.stringify({
+						'@context': 'https://www.w3.org/ns/activitystreams',
+						id: uri,
+						type: 'Person',
+						preferredUsername: req.url!.split('/').at(-1),
+						inbox: `${uri}/inbox`,
+						...(isDestination
+							? { alsoKnownAs: [`http://${req.headers.host}/users/src`] }
+							: { movedTo: `http://${req.headers.host}/users/dst` }),
+					}),
+				);
+			});
+			servers.push(server);
+			await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+			const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+			const id = genId();
+			const srcUri = `http://${host}/users/src`;
+			await createUserWithProfileAndPublickeyInDatabase(deps.db, {
+				user: { id, username: `src${id}`, usernameLower: `src${id}`, host, uri: srcUri, inbox: `${srcUri}/inbox` },
+				profile: { userId: id },
+			});
+			const follower = await createLocalUser('retryfollower');
+			await createFollowingInDatabase(deps.db, {
+				id: genId(),
+				followerId: follower.id,
+				followeeId: id,
+				followerHost: null,
+				followeeHost: host,
+			});
+			return {
+				destination,
+				srcUri,
+				dstUri: `http://${host}/users/dst`,
+				fetchSource: async () => (await fetchUserByIdOrFailFromDatabase(deps.db, id)) as MiRemoteUser,
+				countFollowJobs: async () =>
+					(await deps.relationshipQueue.getJobs(['waiting', 'delayed'])).filter(
+						(job) => job.name === 'follow' && job.data.from.id === follower.id,
+					).length,
+			};
+		}
+
+		test.each([500, 429])('移行先が一時的に %i を返しても、次の更新で引き継ぐ', async (status) => {
+			const { destination, srcUri, dstUri, fetchSource, countFollowJobs } = await createRemoteMove();
+			destination.status = status;
+			expect(await updatePerson(deps, srcUri, await fetchSource())).toEqual({ moveUnresolved: true });
+			expect((await fetchSource()).movedToUri).toBeNull();
+
+			destination.status = 200;
+			expect(await updatePerson(deps, srcUri, await fetchSource())).toEqual({ moveUnresolved: false });
+			expect((await fetchSource()).movedToUri).toBe(dstUri);
+			expect(await countFollowJobs()).toBe(1);
+		});
+
+		test('移行先が存在しなければ、引っ越しだけを保存する', async () => {
+			const { destination, srcUri, dstUri, fetchSource, countFollowJobs } = await createRemoteMove();
+			destination.status = 404;
+			expect(await updatePerson(deps, srcUri, await fetchSource())).toEqual({ moveUnresolved: false });
+			expect((await fetchSource()).movedToUri).toBe(dstUri);
+			expect(await countFollowJobs()).toBe(0);
+		});
+
+		test.each(['失敗が先', '成功が先'])(
+			'同じ引っ越しの通知の片方だけが取得に失敗しても引き継ぐ (%s)',
+			async (order) => {
+				const { destination, srcUri, dstUri, fetchSource, countFollowJobs } = await createRemoteMove();
+				// どちらも、引っ越しを保存する前の同じ状態から処理を始める。
+				const source = await fetchSource();
+				for (const status of order === '失敗が先' ? [500, 200] : [200, 500]) {
+					destination.status = status;
+					await updatePerson(deps, srcUri, source);
+				}
+				expect((await fetchSource()).movedToUri).toBe(dstUri);
+				expect(await countFollowJobs()).toBe(1);
+			},
+		);
+
 		test('Update と Move を同時に処理しても、後続の処理は 1 回だけになる', async () => {
 			const { srcUri, dstUri, fetchSource, countFollowJobs } = await createMovingUser();
 			const source = await fetchSource();

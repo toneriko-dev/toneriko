@@ -173,11 +173,9 @@ export async function listActiveMutingsByMuteeIdFromDatabase(
 	return rows.map((row) => deserializeMuting(row));
 }
 
-export async function listExpiredMutingsFromDatabase(db: MiDrizzleDatabase, now: Date): Promise<MiMuting[]> {
-	const rows = await db
-		.select()
-		.from(muting)
-		.where(and(isNotNull(muting.expiresAt), lt(muting.expiresAt, now)));
+/** 期限切れのミュートを消し、消したものを返す。読んだ後に期限が延びたミュートを消さないよう、1 つの文で行う。 */
+export async function deleteExpiredMutingsFromDatabase(db: MiDrizzleDatabase, now: Date): Promise<MiMuting[]> {
+	const rows = await db.delete(muting).where(lt(muting.expiresAt, now)).returning();
 
 	return rows.map((row) => deserializeMuting(row));
 }

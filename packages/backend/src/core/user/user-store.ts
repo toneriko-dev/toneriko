@@ -829,7 +829,7 @@ export async function decrementUsersFollowingCountInDatabase(
 	await db
 		.update(userTable)
 		.set({ followingCount: sql`${userTable.followingCount} - ${amount}` })
-		.where(inArray(userTable.id, ids));
+		.where(sql`${userTable.id} = ANY(${sql.param(ids)})`);
 }
 
 export async function decrementUsersFollowersCountInDatabase(
@@ -844,7 +844,7 @@ export async function decrementUsersFollowersCountInDatabase(
 	await db
 		.update(userTable)
 		.set({ followersCount: sql`${userTable.followersCount} - ${amount}` })
-		.where(inArray(userTable.id, ids));
+		.where(sql`${userTable.id} = ANY(${sql.param(ids)})`);
 }
 
 export async function deleteUserByIdFromDatabase(db: MiDrizzleDatabase, id: MiUser['id']): Promise<void> {

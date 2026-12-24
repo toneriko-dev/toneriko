@@ -4,7 +4,9 @@
  */
 
 import { isHostInDenyList } from '@/misc/host-list.js';
-import { fetchUserByIdOrFailFromDatabase } from '@/core/user/user-store.js';
+import { fetchUserByIdFromDatabase, fetchUserByIdOrFailFromDatabase } from '@/core/user/user-store.js';
+import { listUserListMembershipsByUserIdFromDatabase } from '@/core/user/user-list-membership-store.js';
+import { fetchSystemAccountUserFromDatabase } from '@/core/system-account/system-account-store.js';
 import { fetchUserProfileByUserIdOrFailFromDatabase } from '@/core/user/user-profile-store.js';
 import {
 	blockingExistsInDatabase,
@@ -24,6 +26,7 @@ import {
 	createFollowRequestWithSideEffects,
 	enqueueFollowCancelDelivery,
 	FollowConditionChangedError,
+	genLocalUserUri,
 	insertFollowingWithSideEffects,
 	isLocalUser,
 	isRemoteUser,
@@ -34,7 +37,7 @@ import type { ApPersonDependencies } from '@/server/rest/activitypub/ap-person.j
 
 export type QueueRelationshipDependencies = AccountBlockingDependencies & FollowingDependencies & ApPersonDependencies;
 
-type FollowOptions = { requestId?: string; silent?: boolean; withReplies?: boolean };
+type FollowOptions = { requestId?: string; silent?: boolean; withReplies?: boolean; movedFromId?: MiUser['id'] };
 
 export async function followWithSideEffects(
 	deps: QueueRelationshipDependencies,
@@ -58,13 +61,52 @@ export async function followWithSideEffects(
 	}
 }
 
+/** 移行元が、今もその移行先に引き継げる状態か。 */
+async function isMovedTo(deps: QueueRelationshipDependencies, movedFromId: MiUser['id'], to: MiUser): Promise<boolean> {
+	const from = await fetchUserByIdFromDatabase(deps.db, movedFromId);
+	return (
+		from != null &&
+		!from.isDeleted &&
+		!from.isSuspended &&
+		from.movedToUri != null &&
+		from.movedToUri === (to.host == null ? genLocalUserUri(deps.config, to.id) : to.uri)
+	);
+}
+
+async function shouldFollowMovedAccount(
+	deps: QueueRelationshipDependencies,
+	movedFromId: MiUser['id'],
+	follower: MiUser,
+	followee: MiUser,
+): Promise<boolean> {
+	if ([follower, followee].some((user) => user.isDeleted || user.isSuspended)) return false;
+	if (!(await isMovedTo(deps, movedFromId, followee))) return false;
+	if (await followingExistsInDatabase(deps.db, follower.id, followee.id)) return false;
+	for (const [blocker, blockee] of [
+		[follower, followee],
+		[followee, follower],
+	] as const) {
+		if (await blockingExistsInDatabase(deps.db, blocker.id, blockee.id)) return false;
+	}
+	if (await followingExistsInDatabase(deps.db, follower.id, movedFromId)) return true;
+	// プロキシアカウントは、移行元のフォローではなく、リストに入っていることを理由にフォローする。
+	const proxy = await fetchSystemAccountUserFromDatabase(deps.db, 'proxy');
+	return (
+		proxy?.id === follower.id && (await listUserListMembershipsByUserIdFromDatabase(deps.db, followee.id)).length > 0
+	);
+}
+
 async function evaluateFollow(
 	deps: QueueRelationshipDependencies,
 	follower: MiLocalUser | MiRemoteUser,
 	followee: MiLocalUser | MiRemoteUser,
 	options: FollowOptions,
 ): Promise<string> {
-	const { requestId, silent = false, withReplies } = options;
+	const { requestId, silent = false, withReplies, movedFromId } = options;
+
+	if (movedFromId != null && !(await shouldFollowMovedAccount(deps, movedFromId, follower, followee))) {
+		return 'skip: no longer inherits this follow';
+	}
 
 	if (isRemoteUser(follower) && isRemoteUser(followee)) {
 		throw new Error('Remote user cannot follow remote user.');
@@ -185,6 +227,7 @@ export async function handleQueueRelationshipFollow(
 			requestId: data.requestId,
 			silent: data.silent,
 			withReplies: data.withReplies,
+			movedFromId: data.movedFromId,
 		}),
 	);
 }
@@ -218,6 +261,17 @@ export async function handleQueueRelationshipBlock(
 		fetchUserByIdOrFailFromDatabase(deps.db, data.from.id),
 		fetchUserByIdOrFailFromDatabase(deps.db, data.to.id),
 	]);
+
+	if (
+		data.movedFromId != null &&
+		(blocker.isDeleted ||
+			blockee.isDeleted ||
+			!(await isMovedTo(deps, data.movedFromId, blockee)) ||
+			!(await blockingExistsInDatabase(deps.db, blocker.id, data.movedFromId)) ||
+			(await blockingExistsInDatabase(deps.db, blocker.id, blockee.id)))
+	) {
+		return 'skip: no longer inherits this block';
+	}
 
 	await blockUser(deps, blocker, blockee, data.silent);
 

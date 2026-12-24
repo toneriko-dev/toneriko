@@ -20,17 +20,8 @@ export const QUEUE = {
 	SYSTEM_WEBHOOK_DELIVER: 'systemWebhookDeliver',
 } as const;
 
-/** 引っ越しの後続の処理の段。SQL だけで終わる段を先に並べる。 */
-export const ACCOUNT_MOVE_STAGES = [
-	'mutings',
-	'roles',
-	'lists',
-	'antennas',
-	'followingCounts',
-	'blockings',
-	'follows',
-	'unfollows',
-] as const;
+/** 引っ越しの後続の処理のうち、相手のサーバーへの配送を伴うので、確定した後に 1 人ずつ行うもの。 */
+export const ACCOUNT_MOVE_STAGES = ['blockings', 'follows', 'unfollows'] as const;
 
 export type AccountMoveStage = (typeof ACCOUNT_MOVE_STAGES)[number];
 

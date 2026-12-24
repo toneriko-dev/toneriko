@@ -398,7 +398,16 @@ async function assertFollowConditionsUnchanged(
 	];
 	if (
 		current == null ||
-		current.isSuspended !== followee.isSuspended ||
+		currentFollower == null ||
+		[
+			[currentFollower, follower],
+			[current, followee],
+		].some(
+			([now, before]) =>
+				now!.isSuspended !== before!.isSuspended ||
+				now!.isDeleted !== before!.isDeleted ||
+				now!.movedToUri !== before!.movedToUri,
+		) ||
 		// 先に承認されていれば、新しい申請は返事を受け取れないまま残る。
 		(await followingExistsInDatabase(db, follower.id, followee.id)) ||
 		(await blockingExistsInDatabase(db, follower.id, followee.id)) ||
@@ -409,7 +418,7 @@ async function assertFollowConditionsUnchanged(
 	if (approval == null) return;
 	const profile = await fetchUserProfileByUserIdOrFailFromDatabase(db, followee.id);
 	if (
-		currentFollower?.isBot !== follower.isBot ||
+		currentFollower.isBot !== follower.isBot ||
 		current.isLocked !== followee.isLocked ||
 		profile.carefulBot !== approval.followeeProfile.carefulBot ||
 		profile.autoAcceptFollowed !== approval.followeeProfile.autoAcceptFollowed ||
