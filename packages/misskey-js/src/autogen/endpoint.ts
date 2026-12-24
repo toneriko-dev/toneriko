@@ -6280,6 +6280,7 @@ export type Endpoints = {
             | 'INVALID_PARAM'
             | 'NO_SUCH_CODE'
             | 'PAYLOAD_TOO_LARGE'
+            | 'USED_EMAIL_ADDRESS'
             | 'YOUR_ACCOUNT_SUSPENDED';
     };
 };
