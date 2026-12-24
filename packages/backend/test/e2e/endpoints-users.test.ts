@@ -2882,6 +2882,16 @@ describe('Endpoints', () => {
 			expect(res.body.emailVerified).toBe(false);
 		});
 
+		test('形式の正しくないメールアドレスは登録できない', async () => {
+			const suffix = Date.now().toString(36).slice(-8);
+			const user = await signup({ username: `hnue3${suffix}`, password: 'password' });
+
+			const res = await api('i/update-email', { password: 'password', email: 'invalid-email' }, user);
+
+			expect(res.status).toBe(400);
+			expect(castAsError(res.body).error.code).toBe('UNAVAILABLE');
+		});
+
 		test('パスワードが間違っていると失敗する', async () => {
 			const suffix = Date.now().toString(36).slice(-8);
 			const user = await signup({ username: `hnue2${suffix}`, password: 'password' });

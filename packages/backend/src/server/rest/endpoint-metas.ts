@@ -271,7 +271,6 @@ export const endpointMetas = {
 	'drive/folders/show': driveMetas['drive/folders/show'],
 	'drive/folders/update': driveMetas['drive/folders/update'],
 	'drive/stream': driveMetas['drive/stream'],
-	'email-address/available': miscMetas['email-address/available'],
 	emoji: miscMetas['emoji'],
 	emojis: miscMetas['emojis'],
 	endpoint: miscMetas['endpoint'],

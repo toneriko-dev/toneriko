@@ -758,11 +758,6 @@ export type DriveStreamRequest = NonNullable<
     operations['drive___stream']['requestBody']
 >['content']['application/json'];
 export type DriveStreamResponse = operations['drive___stream']['responses']['200']['content']['application/json'];
-export type EmailAddressAvailableRequest = NonNullable<
-    operations['email-address___available']['requestBody']
->['content']['application/json'];
-export type EmailAddressAvailableResponse =
-    operations['email-address___available']['responses']['200']['content']['application/json'];
 export type EmojiRequest = NonNullable<operations['emoji']['requestBody']>['content']['application/json'];
 export type EmojiResponse = operations['emoji']['responses']['200']['content']['application/json'];
 export type EmojisResponse = operations['emojis']['responses']['200']['content']['application/json'];

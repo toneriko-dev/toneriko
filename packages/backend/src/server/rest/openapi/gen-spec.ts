@@ -35,7 +35,6 @@ const errorResponseDescriptions: Record<string, string> = {
 };
 
 const unauthenticatedEndpoints = new Set([
-	'email-address/available',
 	'emoji',
 	'emojis',
 	'fetch-rss',

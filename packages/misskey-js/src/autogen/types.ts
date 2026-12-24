@@ -1856,15 +1856,6 @@ export type paths = {
          */
         post: operations['drive___stream'];
     };
-    '/email-address/available': {
-        /**
-         * email-address/available
-         * @description No description provided.
-         *
-         *     **Credential required**: *No*
-         */
-        post: operations['email-address___available'];
-    };
     '/emoji': {
         /**
          * emoji
@@ -21038,56 +21029,6 @@ export interface operations {
             };
             /** @description Forbidden error */
             403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    'application/json': components['schemas']['Error'];
-                };
-            };
-            /** @description Payload too large */
-            413: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    'application/json': components['schemas']['Error'];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    'application/json': components['schemas']['Error'];
-                };
-            };
-        };
-    };
-    'email-address___available': {
-        requestBody: {
-            content: {
-                'application/json': {
-                    emailAddress: string;
-                };
-            };
-        };
-        responses: {
-            /** @description OK (with results) */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    'application/json': {
-                        available: boolean;
-                        reason: string | null;
-                    };
-                };
-            };
-            /** @description Client error */
-            400: {
                 headers: {
                     [name: string]: unknown;
                 };
