@@ -533,6 +533,52 @@ export async function deleteFollowingAndUpdateUserCountsByIdFromDatabase(
 	});
 }
 
+/** フォローやブロックと同じ順にロックし、互いに待ち合わせない。 */
+export async function lockUsersInDatabase(db: MiDrizzleDatabase, userIds: MiUser['id'][]): Promise<void> {
+	await db
+		.select({ id: userTable.id })
+		.from(userTable)
+		.where(inArray(userTable.id, userIds))
+		.orderBy(asc(userTable.id))
+		.for('no key update');
+}
+
+const RECOUNT_BATCH_SIZE = 500;
+
+/**
+ * フォローとフォロワーの件数を、引っ越していない相手だけで数え直す。引っ越した利用者の件数は変えない。
+ * 行をロックしてから数えるので、同時に行うフォローや解除の増減と食い違わない。
+ */
+export async function recountFollowingsInDatabase(db: MiDrizzleDatabase, userIds: MiUser['id'][]): Promise<void> {
+	const ids = [...new Set(userIds)].sort();
+	for (let start = 0; start < ids.length; start += RECOUNT_BATCH_SIZE) {
+		const batch = ids.slice(start, start + RECOUNT_BATCH_SIZE);
+		await db.transaction(async (tx) => {
+			await lockUsersInDatabase(tx as MiDrizzleDatabase, batch);
+			// 1 人ずつ数えると、統計がないときや一部の利用者に偏るときに、人数分だけ表を読むことがある。
+			const ids = sql`${sql.param(batch)}::varchar[]`;
+			await tx.execute(sql`
+				WITH followees AS (
+					SELECT f."followerId" AS id, count(*) AS value FROM "following" f
+					JOIN "user" u ON u."id" = f."followeeId" AND u."movedToUri" IS NULL
+					WHERE f."followerId" = ANY(${ids}) GROUP BY f."followerId"
+				), followers AS (
+					SELECT f."followeeId" AS id, count(*) AS value FROM "following" f
+					JOIN "user" u ON u."id" = f."followerId" AND u."movedToUri" IS NULL
+					WHERE f."followeeId" = ANY(${ids}) GROUP BY f."followeeId"
+				)
+				UPDATE "user" SET
+					"followingCount" = COALESCE(followees.value, 0),
+					"followersCount" = COALESCE(followers.value, 0)
+				FROM unnest(${ids}) AS target(id)
+				LEFT JOIN followees ON followees.id = target.id
+				LEFT JOIN followers ON followers.id = target.id
+				WHERE "user"."id" = target.id AND "user"."movedToUri" IS NULL
+			`);
+		});
+	}
+}
+
 const followingExistsPlan = defineCachedQueryPlan((db) => {
 	const selection = { id: following.id };
 	return {

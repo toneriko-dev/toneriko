@@ -34,6 +34,7 @@ import {
 	fetchUserByIdFromDatabase,
 	fetchUserByUriFromDatabase,
 	fetchUserByUsernameAndHostFromDatabase,
+	lockUserByIdInDatabase,
 	updateUserIfNotDeletedInDatabase,
 	updateUserInDatabase,
 	updateUserLastFetchedAtInDatabase,
@@ -55,13 +56,15 @@ import {
 } from '@/core/emoji/emoji-store.js';
 import { fetchDriveFileByIdOrFailFromDatabase, updateDriveFileInDatabase } from '@/core/drive/drive-file-store.js';
 import { adjustInstanceUsersCountInDatabase } from '@/core/instance/instance-store.js';
+import { IdentifiableError } from '@/misc/identifiable-error.js';
 import { StatusError } from '@/misc/status-error.js';
 import { getDriveFilePublicUrl } from '@/core/drive/drive-file-public-url.js';
 import { query as urlQuery } from '@/misc/prelude/url.js';
 import type { Config } from '@/config.js';
 import type { MiDriveFile } from '@/models/DriveFile.js';
 import type { MiEmoji } from '@/models/Emoji.js';
-import type { MiLocalUser, MiRemoteUser } from '@/models/User.js';
+import type { MiLocalUser, MiRemoteUser, MiUser } from '@/models/User.js';
+import type { MiDrizzleDatabase } from '@/drizzle.js';
 import {
 	extractDbHost,
 	fetchUserFromApId,
@@ -72,7 +75,7 @@ import {
 } from './ap-resolve.js';
 import type { ApResolveDependencies, AuthUser } from './ap-resolve.js';
 import { ApiError } from '../error.js';
-import { postMoveProcess } from '../account/account-move.js';
+import { enqueueAccountMoveInOutbox, runAccountMove } from '../account/account-move.js';
 import type { AccountMoveDependencies } from '../account/account-move.js';
 import { uploadDriveFileFromUrl } from '../drive/drive-file-upload.js';
 import { parseDeclaredMedia } from './declared-media.js';
@@ -435,62 +438,75 @@ async function isPublicCollection(
 
 export type UpdatePersonDependencies = ApPersonDependencies & AccountMoveDependencies;
 
-/**
- * updatePerson が movedToUri の新規出現・変更を検知したときに呼ぶ。
- * 移行先が移行元を alsoKnownAs で承認している場合だけ移行カスケードを実行する。
- */
-async function processRemoteMove(
+/** 引っ越しの後続の処理が呼ぶ。引き継ぐ移行先を返し、引き継がない引っ越しなら null を返す。一時的に取得できなければ例外を投げる。 */
+export async function resolveMoveDestination(
+	deps: UpdatePersonDependencies,
+	src: MiUser,
+	movePreventUris: string[],
+): Promise<MiLocalUser | MiRemoteUser | null> {
+	if (src.movedToUri == null) return null;
+	// ローカルの利用者の移行先は、引っ越しを受け付けるときに確かめている。
+	if (src.host == null) return await fetchPerson(deps, src.movedToUri);
+	try {
+		return await resolveRemoteMoveDestination(deps, src as MiRemoteUser, src.movedToUri, movePreventUris);
+	} catch (error) {
+		const isPermanent =
+			error instanceof IdentifiableError ||
+			(error instanceof StatusError && !error.isRetryable && error.statusCode !== 408);
+		if (isPermanent) return null;
+		throw error;
+	}
+}
+
+/** 移行先が移行元を alsoKnownAs で承認している場合だけ、移行先を返す。 */
+async function resolveRemoteMoveDestination(
 	deps: UpdatePersonDependencies,
 	src: MiRemoteUser,
-	movePreventUris: string[] = [],
-): Promise<string> {
-	if (!src.movedToUri) {
-		return 'skip: no movedToUri';
-	}
-	if (src.uri === src.movedToUri) {
-		return 'skip: movedTo itself (src)';
+	movedToUri: string,
+	movePreventUris: string[],
+): Promise<MiLocalUser | MiRemoteUser | null> {
+	if (src.uri === movedToUri) {
+		return null;
 	}
 	if (movePreventUris.length > 10) {
-		return 'skip: too many moves';
+		return null;
 	}
 
-	let dst: MiLocalUser | MiRemoteUser | null = await fetchPerson(deps, src.movedToUri);
+	let dst: MiLocalUser | MiRemoteUser | null = await fetchPerson(deps, movedToUri);
 
 	if (dst && dst.host != null) {
-		if (movePreventUris.includes(src.movedToUri)) {
-			return 'skip: circular move';
+		if (movePreventUris.includes(movedToUri)) {
+			return null;
 		}
 
 		// 連鎖移行を最新状態まで追跡し、循環検出用の URI を引き継ぐ。
-		await updatePerson(deps, src.movedToUri, dst as MiRemoteUser, [...movePreventUris, src.uri]);
-		dst = (await fetchPerson(deps, src.movedToUri)) ?? dst;
+		await updatePerson(deps, movedToUri, dst as MiRemoteUser, [...movePreventUris, src.uri]);
+		dst = (await fetchPerson(deps, movedToUri)) ?? dst;
 	} else if (dst == null) {
-		if (isSelfHost(deps.config, extractDbHost(src.movedToUri))) {
-			return 'failed: movedTo is local but not found';
+		if (isSelfHost(deps.config, extractDbHost(movedToUri))) {
+			return null;
 		}
-		dst = await resolvePerson(deps, src.movedToUri);
+		dst = await resolvePerson(deps, movedToUri);
 	}
 
 	const dstUri = getUserUriForApPerson(deps.config, dst);
 	if (dst.movedToUri === dstUri) {
-		return 'skip: movedTo itself (dst)';
+		return null;
 	}
-	if (src.movedToUri !== dstUri) {
-		return 'skip: missmatch uri';
+	if (movedToUri !== dstUri) {
+		return null;
 	}
 	if (dst.movedToUri === src.uri) {
-		return 'skip: dst.movedToUri === src.uri';
+		return null;
 	}
 	if (!dst.alsoKnownAs || dst.alsoKnownAs.length === 0) {
-		return 'skip: dst.alsoKnownAs is empty';
+		return null;
 	}
 	if (!dst.alsoKnownAs.includes(src.uri)) {
-		return 'skip: alsoKnownAs does not include from.uri';
+		return null;
 	}
 
-	await postMoveProcess(deps, src, dst);
-
-	return 'ok';
+	return dst;
 }
 
 /** リモートユーザーの再取得だけではピン留めノート一覧は更新しない。 */
@@ -576,16 +592,30 @@ export async function updatePerson(
 	})();
 
 	const updatesWithMove = moving ? { ...updates, movedAt: new Date() } : updates;
+	// 移行カスケードの再実行は 14 日間隔に制限する。
+	const cascades = moving && (exist.movedAt == null || exist.movedAt.getTime() + 1000 * 60 * 60 * 24 * 14 < Date.now());
 	const { alsoKnownAs, ...userUpdates } = updatesWithMove;
 	const serializedAlsoKnownAs = serializeAlsoKnownAs(alsoKnownAs);
-	const updated = await updateUserIfNotDeletedInDatabase(
-		deps.db,
-		exist.id,
-		omitUndefined({
-			...userUpdates,
-			...(serializedAlsoKnownAs === undefined ? {} : { alsoKnownAs: serializedAlsoKnownAs }),
-		}),
-	);
+	const { updated, moveJob } = await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		// 同じ引っ越しを知らせる Update と Move を同時に処理しても、1 回だけ引き継ぐ。
+		const inherits = cascades && (await lockUserByIdInDatabase(tx, exist.id)).movedToUri !== updates.movedToUri;
+		const updated = await updateUserIfNotDeletedInDatabase(
+			tx,
+			exist.id,
+			omitUndefined({
+				...userUpdates,
+				...(serializedAlsoKnownAs === undefined ? {} : { alsoKnownAs: serializedAlsoKnownAs }),
+			}),
+		);
+		return {
+			updated,
+			moveJob:
+				updated && inherits
+					? await enqueueAccountMoveInOutbox(tx, exist.id, updates.movedToUri!, movePreventUris)
+					: null,
+		};
+	});
 	if (!updated) {
 		return;
 	}
@@ -630,15 +660,7 @@ export async function updatePerson(
 		followerSharedInbox: person.sharedInbox ?? person.endpoints?.sharedInbox ?? null,
 	});
 
-	const mergedUpdated = { ...exist, ...updatesWithMove } as MiRemoteUser;
-
-	// 移行カスケードの再実行は 14 日間隔に制限する。
-	if (
-		mergedUpdated.movedAt &&
-		(exist.movedAt == null || exist.movedAt.getTime() + 1000 * 60 * 60 * 24 * 14 < mergedUpdated.movedAt.getTime())
-	) {
-		await processRemoteMove(deps, mergedUpdated, movePreventUris).catch(() => 'failed');
-	}
+	if (moveJob != null) await runAccountMove(deps, moveJob);
 }
 
 /**

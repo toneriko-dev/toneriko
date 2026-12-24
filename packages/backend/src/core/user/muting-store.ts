@@ -173,11 +173,9 @@ export async function listActiveMutingsByMuteeIdFromDatabase(
 	return rows.map((row) => deserializeMuting(row));
 }
 
-export async function listExpiredMutingsFromDatabase(db: MiDrizzleDatabase, now: Date): Promise<MiMuting[]> {
-	const rows = await db
-		.select()
-		.from(muting)
-		.where(and(isNotNull(muting.expiresAt), lt(muting.expiresAt, now)));
+/** 期限切れのミュートを消し、消したものを返す。読んだ後に期限が延びたミュートを消さないよう、1 つの文で行う。 */
+export async function deleteExpiredMutingsFromDatabase(db: MiDrizzleDatabase, now: Date): Promise<MiMuting[]> {
+	const rows = await db.delete(muting).where(lt(muting.expiresAt, now)).returning();
 
 	return rows.map((row) => deserializeMuting(row));
 }
@@ -198,12 +196,22 @@ export async function createMutingInDatabase(db: MiDrizzleDatabase, values: Muti
 	await db.insert(muting).values(values);
 }
 
-export async function createMutingsInDatabase(db: MiDrizzleDatabase, values: MutingInsert[]): Promise<void> {
+/** 期限のあるミュートが既にあれば、期限の遅いほうに合わせる。 */
+export async function createOrExtendMutingsInDatabase(db: MiDrizzleDatabase, values: MutingInsert[]): Promise<void> {
 	if (values.length === 0) {
 		return;
 	}
 
-	await db.insert(muting).values(values);
+	await db
+		.insert(muting)
+		.values(values)
+		.onConflictDoUpdate({
+			target: [muting.muterId, muting.muteeId],
+			set: {
+				// GREATEST は NULL を無視するので、無期限は先に選ぶ。
+				expiresAt: sql`CASE WHEN ${muting.expiresAt} IS NULL OR excluded."expiresAt" IS NULL THEN NULL ELSE GREATEST(${muting.expiresAt}, excluded."expiresAt") END`,
+			},
+		});
 }
 
 export async function deleteMutingsByIdsFromDatabase(db: MiDrizzleDatabase, ids: MiMuting['id'][]): Promise<void> {

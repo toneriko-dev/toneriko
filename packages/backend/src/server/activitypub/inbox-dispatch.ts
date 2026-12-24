@@ -60,12 +60,16 @@ import { isDuplicateKeyValueDatabaseError } from '@/misc/is-duplicate-key-value-
 import { followRequestExistsInDatabase } from '@/core/user/follow-request-store.js';
 import { followingExistsInDatabase } from '@/core/user/following-store.js';
 import { fetchNoteByUriAndUserIdFromDatabase } from '@/core/note/note-store.js';
-import { listUsersByIdsFromDatabase, updateUserDeletedStateIfNotDeletedInDatabase } from '@/core/user/user-store.js';
+import {
+	fetchUserByIdFromDatabase,
+	listUsersByIdsFromDatabase,
+	updateUserDeletedStateIfNotDeletedInDatabase,
+} from '@/core/user/user-store.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { DbQueue } from '@/core/queue/queues.js';
 import { enqueueDbJobInOutbox, publishDbOutboxRowEagerly } from '@/core/queue/queue-outbox-store.js';
 import type { Config } from '@/config.js';
-import type { MiRemoteUser } from '@/models/User.js';
+import type { MiRemoteUser, MiUser } from '@/models/User.js';
 import {
 	extractDbHost,
 	fetchNoteFromApId,
@@ -128,6 +132,10 @@ export type InboxDispatchDependencies = ApResolveDependencies &
 		publishNotesStream?: NotesStreamPublisher;
 	};
 
+function isStale(actor: Pick<MiUser, 'lastFetchedAt'>): boolean {
+	return actor.lastFetchedAt == null || Date.now() - actor.lastFetchedAt.getTime() > 1000 * 60 * 60 * 24;
+}
+
 export async function performActivity(
 	deps: InboxDispatchDependencies,
 	actor: MiRemoteUser,
@@ -165,9 +173,17 @@ export async function performActivity(
 		result = await performOneActivity(deps, actor, activity, new Set());
 	}
 
-	if (actor.uri) {
-		if (actor.lastFetchedAt == null || Date.now() - actor.lastFetchedAt.getTime() > 1000 * 60 * 60 * 24) {
-			void updatePerson(deps, actor.uri, actor).catch(() => {});
+	if (actor.uri && isStale(actor)) {
+		try {
+			// この活動で更新した actor を取り直すと、中間キャッシュの古い内容で上書きすることがある。
+			const current = await fetchUserByIdFromDatabase(deps.db, actor.id);
+			if (current == null || isStale(current)) void updatePerson(deps, actor.uri, actor).catch(() => {});
+		} catch (error) {
+			// 活動は処理を終えている。ここで失敗を返すと受信ジョブが再試行され、同じ活動をもう一度適用する。
+			deps.logger.error(
+				`Failed to check when ${actor.uri} was last fetched`,
+				error instanceof Error ? error : new Error(String(error)),
+			);
 		}
 	}
 

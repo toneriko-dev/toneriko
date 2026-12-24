@@ -95,6 +95,7 @@ export type DbJobMap = {
 	deleteAccount: DbUserDeleteJobData;
 	userSuspensionPostEffects: DbUserSuspensionPostEffectsJobData;
 	acceptAllFollowRequests: DbJobDataWithUser;
+	accountMove: DbAccountMoveJobData;
 	broadcastActivity: Record<never, never>;
 	deliverAccountUpdate: DbJobDataWithUser;
 	deliverQuestionUpdate: DbDeliverQuestionUpdateData;
@@ -108,6 +109,13 @@ export type DbScheduleNoteDraftJobData = {
 	noteDraftId: string;
 	/** この変更の前の予約日時 (ミリ秒)。予約がなかったら null。 */
 	previousScheduledAt: number | null;
+};
+
+type DbAccountMoveJobData = {
+	srcId: MiUser['id'];
+	movedToUri: string;
+	/** 連鎖する引っ越しをたどってきた移行元の URI。循環と長すぎる連鎖を止める。 */
+	movePreventUris: string[];
 };
 
 export type DbJobDataWithUser = {

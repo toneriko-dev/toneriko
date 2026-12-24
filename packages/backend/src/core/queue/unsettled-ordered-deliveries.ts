@@ -13,7 +13,13 @@ import type { DeliverQueue } from '@/core/queue/queues.js';
 const BATCH_SIZE = 500;
 const UNFINISHED_JOB_STATES = ['waiting', 'prioritized', 'active', 'delayed'] as const;
 /** 配送の順番を記録しない版では実行できない DB ジョブ。 */
-const UNSUPPORTED_DB_JOBS = ['broadcastActivity', 'deliverAccountUpdate', 'deliverQuestionUpdate', 'scheduleNoteDraft'];
+const UNSUPPORTED_DB_JOBS = [
+	'accountMove',
+	'broadcastActivity',
+	'deliverAccountUpdate',
+	'deliverQuestionUpdate',
+	'scheduleNoteDraft',
+];
 
 export type UnsettledDeliveries = { place: 'queue' | 'outbox'; state: string; type: string; count: number };
 

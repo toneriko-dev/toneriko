@@ -44,6 +44,7 @@ type OutboxDbJobName =
 	| 'deleteDriveFile'
 	| 'userSuspensionPostEffects'
 	| 'acceptAllFollowRequests'
+	| 'accountMove'
 	| 'broadcastActivity'
 	| 'deliverAccountUpdate'
 	| 'deliverQuestionUpdate'
@@ -71,7 +72,13 @@ function hasExecutionWaiter(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>
 function awaitsDbExecution(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>): boolean {
 	return (
 		(row.queue === QUEUE.DB &&
-			['broadcastActivity', 'deliverAccountUpdate', 'deliverQuestionUpdate', 'scheduleNoteDraft'].includes(row.name)) ||
+			[
+				'accountMove',
+				'broadcastActivity',
+				'deliverAccountUpdate',
+				'deliverQuestionUpdate',
+				'scheduleNoteDraft',
+			].includes(row.name)) ||
 		hasExecutionWaiter(row)
 	);
 }
@@ -221,6 +228,13 @@ function parseDbJobData(name: OutboxDbJobName, value: SerializedDbJobData): DbJo
 			return isRecord(value['user']) && typeof value['user']['id'] === 'string'
 				? (value as DbJobMap['acceptAllFollowRequests'])
 				: null;
+		case 'accountMove':
+			return typeof value['srcId'] === 'string' &&
+				typeof value['movedToUri'] === 'string' &&
+				Array.isArray(value['movePreventUris']) &&
+				value['movePreventUris'].every((uri) => typeof uri === 'string')
+				? (value as DbJobMap['accountMove'])
+				: null;
 		case 'deliverAccountUpdate':
 			return isRecord(value['user']) && typeof value['user']['id'] === 'string'
 				? (value as DbJobMap['deliverAccountUpdate'])
@@ -279,6 +293,7 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			'deleteDriveFile',
 			'userSuspensionPostEffects',
 			'acceptAllFollowRequests',
+			'accountMove',
 			'broadcastActivity',
 			'deliverAccountUpdate',
 			'deliverQuestionUpdate',
@@ -348,6 +363,8 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			return { name, data: parsedData as DbJobMap['userSuspensionPostEffects'], opts };
 		case 'acceptAllFollowRequests':
 			return { name, data: parsedData as DbJobMap['acceptAllFollowRequests'], opts };
+		case 'accountMove':
+			return { name, data: parsedData as DbJobMap['accountMove'], opts };
 		case 'broadcastActivity':
 			return { name, data: parsedData as DbJobMap['broadcastActivity'], opts };
 		case 'deliverAccountUpdate':
@@ -1107,6 +1124,61 @@ export async function runDbOutboxJobEagerly(
 		await discardOutdatedFailures(tx, row);
 		await task(tx, row.data);
 	});
+}
+
+const RESERVATION_MS = 2 * 60_000;
+
+async function setOutboxAvailability(db: MiDrizzleDatabase, outboxId: string, delayMs: number): Promise<void> {
+	await db
+		.update(queueOutbox)
+		.set({ availableAt: sql`CURRENT_TIMESTAMP + make_interval(secs => ${delayMs / 1000})` })
+		.where(and(eq(queueOutbox.id, outboxId), eq(queueOutbox.state, 'ready')));
+}
+
+/** 予定を保存した transaction の中で呼ぶ。このプロセスがその場で実行する間、キューに発行させない。 */
+export async function reserveDbOutboxJob(db: MiDrizzleDatabase, outboxId: string): Promise<void> {
+	await setOutboxAvailability(db, outboxId, RESERVATION_MS);
+}
+
+/**
+ * reserveDbOutboxJob で確保した予定をその場で実行し、成功したら消す。失敗したら、すぐにキューが再実行できるようにする。
+ * このプロセスが止まると確保を延ばせなくなり、RESERVATION_MS の後にキューが再実行する。
+ */
+export async function runReservedDbOutboxJob(
+	db: MiDrizzleDatabase,
+	outboxId: string,
+	task: () => Promise<void>,
+): Promise<void> {
+	const renewal = setInterval(() => {
+		void reserveDbOutboxJob(db, outboxId).catch(() => {});
+	}, RESERVATION_MS / 4);
+	try {
+		await task();
+		await db.delete(queueOutbox).where(eq(queueOutbox.id, outboxId));
+	} catch (error) {
+		console.error(`Failed to run outbox ${outboxId} inline`, error);
+		clearInterval(renewal);
+		await setOutboxAvailability(db, outboxId, 0).catch(() => {});
+	} finally {
+		clearInterval(renewal);
+	}
+}
+
+/**
+ * キューが渡した予定を、接続を確保し続けずに実行し、成功したら消す。同じ予定を同時に動かさないことは、キューのジョブのロックで守る。
+ * すべての試行が失敗すると、発行済みの行の照合が失敗を確定する。
+ */
+export async function runDbOutboxJobWithoutTransaction(
+	db: MiDrizzleDatabase,
+	jobId: string,
+	task: () => Promise<void>,
+): Promise<void> {
+	const outboxId = jobId.slice('outbox-'.length);
+	const row = await fetchQueueOutboxByIdFromDatabase(db, outboxId);
+	if (row == null) return;
+	if (row.state === 'deadLetter') throw new Error(row.lastError?.message ?? 'Queue outbox job is dead-lettered');
+	await task();
+	await db.delete(queueOutbox).where(eq(queueOutbox.id, outboxId));
 }
 
 export async function publishDbOutboxRowEagerly(

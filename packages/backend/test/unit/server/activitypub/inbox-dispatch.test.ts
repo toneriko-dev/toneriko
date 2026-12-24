@@ -4,9 +4,10 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
-import type { DeliverJobData } from '@/core/queue/types.js';
+import type { DbJobMap, DeliverJobData } from '@/core/queue/types.js';
+import { handleQueueAccountMove } from '@/server/rest/account/account-move.js';
 import { loadConfig } from '@/config.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
@@ -24,13 +25,29 @@ import { fetchBlockingByBlockerIdAndBlockeeIdFromDatabase } from '@/core/user/bl
 import { createNoteInDatabase, fetchNoteByIdFromDatabase, fetchNoteByUriFromDatabase } from '@/core/note/note-store.js';
 import { fetchNoteReactionByUserAndNoteFromDatabase } from '@/core/note/note-reaction-store.js';
 import { genId } from '@/misc/id/gen-id.js';
-import { performOneActivity } from '@/server/activitypub/inbox-dispatch.js';
+import { performActivity, performOneActivity } from '@/server/activitypub/inbox-dispatch.js';
 import type { InboxDispatchDependencies } from '@/server/activitypub/inbox-dispatch.js';
 import type { MiRemoteUser, MiUser } from '@/models/User.js';
-import type { IAccept, IFollow, IMove, IObject } from '@/core/activitypub/type.js';
+import type { IAccept, IFollow, IMove, IObject, IUpdate } from '@/core/activitypub/type.js';
 import { createNoteFromAp } from '@/server/rest/activitypub/ap-note.js';
 import { unfollow } from '@/server/rest/account/account-blocking.js';
 import { StatusError } from '@/misc/status-error.js';
+
+const userRead = vi.hoisted(() => ({ failingId: null as string | null, failures: 0 }));
+
+vi.mock('@/core/user/user-store.js', async (importOriginal) => {
+	const original = await importOriginal<typeof import('@/core/user/user-store.js')>();
+	return {
+		...original,
+		fetchUserByIdFromDatabase: async (...args: Parameters<typeof original.fetchUserByIdFromDatabase>) => {
+			if (args[1] === userRead.failingId) {
+				userRead.failures++;
+				throw new Error('connection terminated');
+			}
+			return await original.fetchUserByIdFromDatabase(...args);
+		},
+	};
+});
 
 function asRemote(user: MiUser): MiRemoteUser {
 	return user as MiRemoteUser;
@@ -148,6 +165,112 @@ describe('hono-ap-inbox performOneActivity', () => {
 			}
 		},
 	);
+
+	test.each([200, 503])(
+		'Move: しばらく取得していない actor でも、中間キャッシュの古い内容で引っ越しを取り消さない (移行先=%i)',
+		async (status) => {
+			const actor = await createTestRemoteUser(deps, 'stalemove', 'stale-move.example.com');
+			const target = `https://stale-move-target.example.com/users/${genId()}`;
+			const follower = await createTestLocalUser(deps, 'stalefollower');
+			await createFollowingInDatabase(deps.db, {
+				id: genId(),
+				followerId: follower.id,
+				followeeId: actor.id,
+				followerHost: null,
+				followeeHost: actor.host,
+			});
+			let targetStatus = status;
+			const getActivityJson = vi.fn(async (url: string) => {
+				if (url === target && targetStatus !== 200) throw new StatusError('unavailable', targetStatus);
+				// 移行元の応答は、引っ越しの前の内容のままにする。
+				return {
+					'@context': 'https://www.w3.org/ns/activitystreams',
+					type: 'Person',
+					id: url,
+					preferredUsername: url === target ? `target${status}` : actor.username,
+					inbox: `${url}/inbox`,
+					...(url === target ? { alsoKnownAs: [actor.uri] } : {}),
+				};
+			});
+			const moveDeps = {
+				...deps,
+				meta: { ...deps.meta, signToActivityPubGet: false },
+				httpRequestService: Object.assign(Object.create(deps.httpRequestService), { getActivityJson }),
+			};
+			await performActivity(moveDeps, asRemote({ ...actor, lastFetchedAt: null }), {
+				id: `https://${actor.host}/moves/${genId()}`,
+				type: 'Move',
+				actor: actor.uri!,
+				object: actor.uri!,
+				target,
+			} as IMove);
+			// 取り直しは応答を待たずに始まるので、始まっていれば終わるだけの時間を置く。
+			await new Promise((resolve) => setTimeout(resolve, 200));
+
+			expect(getActivityJson.mock.calls.filter(([url]) => url === actor.uri)).toHaveLength(1);
+			expect((await fetchUserByIdOrFailFromDatabase(deps.db, actor.id)).movedToUri).toBe(target);
+			targetStatus = 200;
+			const isPending = sql`${queueOutbox.data} ->> 'srcId' = ${actor.id}`;
+			const pending = await deps.db.select().from(queueOutbox).where(isPending);
+			expect(pending).toHaveLength(status === 200 ? 0 : 1);
+			for (const row of pending) {
+				await handleQueueAccountMove(moveDeps, `outbox-${row.id}`, row.data as DbJobMap['accountMove']);
+			}
+			await deps.db.delete(queueOutbox).where(isPending);
+			const jobs = await deps.relationshipQueue.getJobs(['waiting', 'delayed']);
+			expect(jobs.filter((job) => job.name === 'follow' && job.data.from.id === follower.id)).toHaveLength(1);
+		},
+	);
+
+	test('Update: 適用した後の読み直しに失敗しても、処理の結果を返し、actor を取り直さない', async () => {
+		const actor = await createTestRemoteUser(deps, 'staleupdate', 'stale-update.example.com');
+		const staleActor = asRemote({ ...actor, lastFetchedAt: null });
+		await updateUserInDatabase(deps.db, actor.id, { lastFetchedAt: null });
+		const unavailable = new StatusError('unavailable', 503);
+		const getActivityJson = vi.fn().mockRejectedValue(unavailable);
+		const error = vi.fn();
+		const updateDeps = {
+			...deps,
+			logger: Object.assign(Object.create(deps.logger), { error }),
+			meta: { ...deps.meta, signToActivityPubGet: false },
+			httpRequestService: Object.assign(Object.create(deps.httpRequestService), { getActivityJson }),
+		};
+		const update = (object: IUpdate['object']): IUpdate => ({
+			type: 'Update',
+			id: `https://${actor.host}/updates/${genId()}`,
+			actor: actor.uri!,
+			object,
+		});
+		userRead.failingId = actor.id;
+		userRead.failures = 0;
+		try {
+			await expect(
+				performActivity(
+					updateDeps,
+					staleActor,
+					update({
+						type: 'Person',
+						id: actor.uri!,
+						preferredUsername: actor.username,
+						name: 'updated name',
+						inbox: actor.inbox!,
+					} as IObject),
+				),
+			).resolves.toBe('ok: Person updated');
+			// 取り直しは応答を待たずに始まるので、始まっていれば呼び出しが残るだけの時間を置く。
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(userRead.failures).toBe(1);
+			expect(error).toHaveBeenCalledTimes(1);
+			expect(getActivityJson).not.toHaveBeenCalled();
+			expect((await fetchUserByIdOrFailFromDatabase(deps.db, actor.id)).name).toBe('updated name');
+
+			// 活動そのものの失敗は、受信ジョブの再試行に任せる。
+			await expect(performActivity(updateDeps, staleActor, update(`${actor.uri}/notes/1`))).rejects.toBe(unavailable);
+			expect(userRead.failures).toBe(1);
+		} finally {
+			userRead.failingId = null;
+		}
+	});
 
 	test.each([403, 404, 410])('Create: 返信元が HTTP %i でも宛先付き返信を保存する', async (status) => {
 		const actor = await createTestRemoteUser(deps, 'replyactor', 'private-reply.example.com');

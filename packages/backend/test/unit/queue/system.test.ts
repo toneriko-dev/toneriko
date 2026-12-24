@@ -24,7 +24,11 @@ import {
 	listRetentionAggregationsCreatedAfter,
 } from '@/core/retention/retention-aggregation-store.js';
 import { fetchMetaFromDatabase } from '@/core/meta/meta-store.js';
-import { createMutingInDatabase, mutingExistsInDatabase } from '@/core/user/muting-store.js';
+import {
+	createMutingInDatabase,
+	createOrExtendMutingsInDatabase,
+	mutingExistsInDatabase,
+} from '@/core/user/muting-store.js';
 import { createChannelInDatabase } from '@/core/channel/channel-store.js';
 import {
 	createChannelMutingInDatabase,
@@ -245,6 +249,33 @@ describe('hono-queue-system', () => {
 	});
 
 	describe('handleQueueCheckExpiredMutings', () => {
+		test('清掃と同時に期限を延ばしたミュートは、消さず、解除も知らせない', async () => {
+			const published: unknown[] = [];
+			const [muterId, muteeId] = [genId(), genId()];
+			for (const id of [muterId, muteeId]) {
+				await createUserInDatabase(db, { id, username: `expiry${id}`, usernameLower: `expiry${id}` });
+			}
+			const values = { id: genId(), muterId, muteeId };
+			await createMutingInDatabase(db, { ...values, expiresAt: new Date(Date.now() - 1000) });
+
+			let cleaning: Promise<void> | undefined;
+			await db.transaction(async (tx) => {
+				await createOrExtendMutingsInDatabase(tx as unknown as MiDrizzleDatabase, [
+					{ ...values, id: genId(), expiresAt: null },
+				]);
+				cleaning = handleQueueCheckExpiredMutings({
+					...deps,
+					publishInternalEvent: (type, value) => published.push({ type, value }),
+				});
+				// 清掃が、延長の確定を待つところまで進める。
+				await new Promise((resolve) => setTimeout(resolve, 500));
+			});
+			await cleaning;
+
+			expect(await mutingExistsInDatabase(db, muterId, muteeId)).toBe(true);
+			expect(published).not.toContainEqual({ type: 'unmute', value: { muterId, muteeId } });
+		});
+
 		test('期限切れのユーザーミュート/チャンネルミュートを削除する', async () => {
 			const published: { type: string; value: unknown }[] = [];
 			const muterId = genId();

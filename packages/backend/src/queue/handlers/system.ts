@@ -13,7 +13,7 @@ import {
 	listRetentionAggregationsCreatedAfter,
 	updateRetentionAggregationDataInDatabase,
 } from '@/core/retention/retention-aggregation-store.js';
-import { deleteMutingsByIdsFromDatabase, listExpiredMutingsFromDatabase } from '@/core/user/muting-store.js';
+import { deleteExpiredMutingsFromDatabase } from '@/core/user/muting-store.js';
 import {
 	deleteChannelMutingsByIdsFromDatabase,
 	listExpiredChannelMutingsFromDatabase,
@@ -125,16 +125,8 @@ export async function handleQueueAggregateRetention(deps: QueueSystemDependencie
 }
 
 export async function handleQueueCheckExpiredMutings(deps: QueueSystemDependencies): Promise<void> {
-	const expiredMutings = await listExpiredMutingsFromDatabase(deps.db, new Date());
-	if (expiredMutings.length > 0) {
-		await deleteMutingsByIdsFromDatabase(
-			deps.db,
-			expiredMutings.map((m) => m.id),
-		);
-
-		for (const muting of expiredMutings) {
-			deps.publishInternalEvent?.('unmute', { muterId: muting.muterId, muteeId: muting.muteeId });
-		}
+	for (const muting of await deleteExpiredMutingsFromDatabase(deps.db, new Date())) {
+		deps.publishInternalEvent?.('unmute', { muterId: muting.muterId, muteeId: muting.muteeId });
 	}
 
 	const expiredChannelMutings = await listExpiredChannelMutingsFromDatabase(deps.db, new Date());
