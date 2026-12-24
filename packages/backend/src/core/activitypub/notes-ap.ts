@@ -482,22 +482,16 @@ export async function enqueueActivityBroadcastInOutbox(
 	broadcast: {
 		user: { id: MiUser['id'] };
 		activity: Record<string, unknown>;
-		/** relays は、フォロワーには別の配送で届ける活動に使う。 */
-		visibility: MiNote['visibility'] | 'relays';
+		visibility: MiNote['visibility'];
 		directRecipients: Pick<MiUser, 'inbox' | 'sharedInbox'>[];
 		/** 指定すると、値が同じ活動を、宛先ごとに登録した順で届ける。 */
 		orderingGroup?: string;
 	},
 ): Promise<string> {
-	const { visibility } = broadcast;
-	const followers =
-		visibility !== 'relays' && isDeliveredToFollowers(visibility)
-			? await listRemoteFollowerInboxesFromDatabase(db, broadcast.user.id)
-			: [];
-	const relays =
-		visibility === 'relays' || isDeliveredToRelays(visibility)
-			? await listRelaysByStatusFromDatabase(db, 'accepted')
-			: [];
+	const followers = isDeliveredToFollowers(broadcast.visibility)
+		? await listRemoteFollowerInboxesFromDatabase(db, broadcast.user.id)
+		: [];
+	const relays = isDeliveredToRelays(broadcast.visibility) ? await listRelaysByStatusFromDatabase(db, 'accepted') : [];
 	const inboxes = Array.from(collectInboxes(followers, broadcast.directRecipients));
 	const data: DbBroadcastActivityData = {
 		user: { id: broadcast.user.id },

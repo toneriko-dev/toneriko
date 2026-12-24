@@ -73,10 +73,8 @@ import {
 	createAbuseUserReportInDatabase,
 	fetchAbuseUserReportByIdFromDatabase,
 } from '@/core/abuse/abuse-user-report-store.js';
-import { createJsonLd } from '@/core/activitypub/json-ld.js';
 import { deleteAccountWithSideEffects } from '@/core/account/delete-account-logic.js';
 import { fetchUserProfileByUserIdOrFailFromDatabase } from '@/core/user/user-profile-store.js';
-import { fetchUserKeypairFromDatabaseCached } from '@/core/user/user-keypair-store.js';
 import * as systemAccountRuntime from '@/core/system-account/system-account-runtime.js';
 import { note } from '@/db/schema/note.js';
 import { userNotePining } from '@/db/schema/user-note-pining.js';
@@ -854,6 +852,12 @@ describe('durable delivery', () => {
 			const local = await createLocalUser();
 			const [remote, destination] = [await createRemoteUser(), await createRemoteUser()];
 			await addFollower(local, remote);
+			// リレーには送らない。
+			await createRelayInDatabase(runtime.db, {
+				id: genId(),
+				inbox: `http://127.0.0.1:${receiverPort}/relay-${genId()}`,
+				status: 'accepted',
+			});
 			await runtime.db
 				.update(user)
 				.set({ alsoKnownAs: `${config.instance.url}/users/${local.id}` })
@@ -869,38 +873,11 @@ describe('durable delivery', () => {
 			await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(2), { timeout: 15_000 });
 			await delay(3200);
 			expect(received.map(({ activity }) => activity.type).sort()).toEqual(['Move', 'Update']);
+			expect(received.every(({ path }) => path === new URL(remote.inbox).pathname)).toBe(true);
 			expect(received.find(({ activity }) => activity.type === 'Update')!.activity.object).toMatchObject({
 				movedTo: destination.uri,
 				'vcard:Address': 'Osaka',
 			});
-		});
-
-		test('引っ越しは、キューが止まっている間に保存しても、LD 署名の付いた Update がリレーに 1 回だけ届く', async () => {
-			const local = await createLocalUser();
-			const [remote, destination] = [await createRemoteUser(), await createRemoteUser()];
-			await addFollower(local, remote);
-			const relayInbox = `http://127.0.0.1:${receiverPort}/relay-${genId()}`;
-			await createRelayInDatabase(runtime.db, { id: genId(), inbox: relayInbox, status: 'accepted' });
-			const actor = `${config.instance.url}/users/${local.id}`;
-			await runtime.db.update(user).set({ alsoKnownAs: actor }).where(eq(user.id, destination.id));
-			await handleApiIMove(
-				{ ...deps, ...outage },
-				local,
-				{ moveToAccount: `@${destination.username}@${destination.host}` },
-				contractErrors(iContracts['i/move']),
-			);
-			await startWorkers();
-			await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(3), { timeout: 15_000 });
-			await delay(2200);
-			expect(received).toHaveLength(3);
-			const relayed = received.filter(({ path }) => path === new URL(relayInbox).pathname);
-			// 相手は actor を取得して、movedTo を読む。
-			expect(relayed.map(({ activity }) => activity)).toMatchObject([{ type: 'Update', actor, object: actor }]);
-			const { publicKey } = await fetchUserKeypairFromDatabaseCached(runtime.db, local.id);
-			expect(
-				await createJsonLd(runtime.httpRequestService).verifyRsaSignature2017(relayed[0]!.activity, publicKey),
-			).toBe(true);
-			expect(await runtime.db.select().from(queueOutbox)).toEqual([]);
 		});
 	});
 

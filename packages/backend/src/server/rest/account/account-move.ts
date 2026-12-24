@@ -46,7 +46,6 @@ import {
 	addActivityContext,
 	enqueueActivityBroadcastInOutbox,
 	publishActivityBroadcastAfterCommit,
-	renderUpdate,
 } from '../../../core/activitypub/notes-ap.js';
 import type { NoteApDependencies, RelayDeliverDependencies } from '../../../core/activitypub/notes-ap.js';
 import { onMoveAccount } from '../../../core/antenna/antenna-delivery.js';
@@ -348,18 +347,6 @@ async function moveFromLocal(
 				visibility: 'followers',
 				directRecipients: [],
 			}),
-			// リレーに送る本文には LD 署名を付けるので、JSON-LD の context で定義した項目しか入れられない。
-			// movedTo は、本家と同じこの context では定義していない。独自に定義しても、本家の受信側は movedTo を
-			// 読めず、直接届いた引っ越しの記録まで消す。Actor の URI だけを送り、相手に取得させる。
-			relayUpdate: await enqueueActivityBroadcastInOutbox(tx, {
-				user: src,
-				activity: addActivityContext(
-					deps.config,
-					renderUpdate(deps.config, genLocalUserUri(deps.config, src.id), updatedSrc),
-				),
-				visibility: 'relays',
-				directRecipients: [],
-			}),
 		};
 	});
 
@@ -367,7 +354,8 @@ async function moveFromLocal(
 
 	publishAccountUpdateDeliveryAfterCommit(deps, outboxIds.update);
 	publishActivityBroadcastAfterCommit(deps, outboxIds.move);
-	publishActivityBroadcastAfterCommit(deps, outboxIds.relayUpdate);
+	// リレーには送らない。リレーに送る本文には LD 署名が必要だが、movedTo は本家と同じ context で定義していないので署名できない。
+	// Actor の URI だけを送ると、相手が中間キャッシュの古い Actor を取得し、直接届いた引っ越しの記録を消すことがある。
 
 	const iObj = await packMeDetailed(deps, updatedSrc, { includeSecrets: true });
 	deps.publishMainStream?.(updatedSrc.id, 'meUpdated', iObj);
