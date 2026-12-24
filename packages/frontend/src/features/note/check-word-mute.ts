@@ -78,3 +78,33 @@ export function checkWordMute(
 
 	return false;
 }
+
+/** ノート本体・返信先・引用先の順に見て、最初に合ったノートの、合った語を返す。 */
+export function checkWordMuteWithRelated(
+	note: Misskey.entities.Note,
+	me: Misskey.entities.UserLite | null | undefined,
+	mutedWords: (string | string[])[],
+): (string | string[])[] | false {
+	for (const target of [note, note.reply, note.renote]) {
+		const matched = target != null && checkWordMute(target, me, mutedWords);
+		if (matched) {
+			return matched;
+		}
+	}
+	return false;
+}
+
+/** 通知の文面 (getNoteSummary) に出るノートを、返信先と引用先の奥まで見て、合うものがあるか。 */
+export function isNoteSummaryWordMuted(
+	note: Misskey.entities.Note,
+	me: Misskey.entities.UserLite | null | undefined,
+	mutedWords: (string | string[])[],
+): boolean {
+	if (note.isHidden || note.deletedAt) {
+		return false;
+	}
+	return (
+		checkWordMute(note, me, mutedWords) !== false ||
+		[note.reply, note.renote].some((related) => related != null && isNoteSummaryWordMuted(related, me, mutedWords))
+	);
+}

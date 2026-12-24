@@ -40,6 +40,7 @@ export type PushNotificationDependencies = {
 function truncateNotificationBody<T extends keyof PushNotificationsTypes>(
 	type: T,
 	body: PushNotificationsTypes[T],
+	omitNoteBody: boolean,
 ): PushNotificationsTypes[T] {
 	if (typeof body !== 'object' || body == null) {
 		return body;
@@ -51,13 +52,16 @@ function truncateNotificationBody<T extends keyof PushNotificationsTypes>(
 			? {
 					note: {
 						...(body.note as Packed<'Note'>),
-						text: getNoteSummary(
-							'type' in body && body.type === 'renote'
-								? ((body.note as Packed<'Note'>).renote as Packed<'Note'>)
-								: (body.note as Packed<'Note'>),
-						),
+						text: omitNoteBody
+							? ''
+							: getNoteSummary(
+									'type' in body && body.type === 'renote'
+										? ((body.note as Packed<'Note'>).renote as Packed<'Note'>)
+										: (body.note as Packed<'Note'>),
+								),
 
 						cw: undefined,
+						...(omitNoteBody ? { poll: undefined } : {}),
 						reply: undefined,
 						renote: undefined,
 						user: type === 'notification' ? undefined : (body.note as Packed<'Note'>).user,
@@ -106,12 +110,14 @@ function buildPushRequest(
 /**
  * 購読の読み出しは待つが、送信と失効した購読の削除の完了は待たない。
  * 通信失敗は呼び出し側へ返さないが、購読の読み出しに失敗すると reject する。
+ * omitNoteBody なら、ノートの本文を送る内容に入れない (ワードミュートに合うノートの通知)。
  */
 export async function pushSwNotification<T extends keyof PushNotificationsTypes>(
 	deps: PushNotificationDependencies,
 	userId: MiUser['id'],
 	type: T,
 	body: PushNotificationsTypes[T],
+	options: { omitNoteBody?: boolean } = {},
 ): Promise<void> {
 	const swPublicKey = deps.meta.swPublicKey;
 	const swPrivateKey = deps.meta.swPrivateKey;
@@ -138,7 +144,10 @@ export async function pushSwNotification<T extends keyof PushNotificationsTypes>
 			pushSubscription,
 			{
 				type,
-				body: type === 'notification' || type === 'unreadAntennaNote' ? truncateNotificationBody(type, body) : body,
+				body:
+					type === 'notification' || type === 'unreadAntennaNote'
+						? truncateNotificationBody(type, body, options.omitNoteBody ?? false)
+						: body,
 				userId,
 				dateTime: Date.now(),
 			},

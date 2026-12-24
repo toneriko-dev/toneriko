@@ -66,7 +66,7 @@ export function observeNotifications(runtime: RuntimeDependencies) {
 		/** Push を購読した利用者を作る。 */
 		createNotifiee: async (
 			notificationRecieveConfig: MiUserProfile['notificationRecieveConfig'],
-			profile: { mutedInstances?: string[] } = {},
+			profile: Partial<Pick<MiUserProfile, 'mutedInstances' | 'mutedWords' | 'hardMutedWords'>> = {},
 		): Promise<MiLocalUser> => {
 			const id = genId();
 			const user = await createUserWithProfileAndPublickeyInDatabase(runtime.db, {
