@@ -1865,6 +1865,14 @@ async function reconcilePublishedDbExecutions(
 	dbQueue: DbQueue,
 	{ rows, leaseToken }: ClaimedRows,
 ): Promise<void> {
+	if (rows.length === 0) return;
+	// queue の応答は、行ロックと接続を持たずに待つ。ジョブの実行は SQL の結果を queue より先に確定するので、
+	// 読んだ後に状態が変わっていても、ロック後の token/state の再確認で除かれる。
+	const observe = async (row: QueueOutboxRow) => {
+		const job = await dbQueue.getJob(outboxJobId(row));
+		return { job, state: await job?.getState() };
+	};
+	const observed = new Map(await Promise.all(rows.map(async (row) => [row.id, await observe(row)] as const)));
 	await withOutboxClaim(
 		db,
 		rows.map((row) => row.id),
@@ -1872,9 +1880,12 @@ async function reconcilePublishedDbExecutions(
 		leaseToken,
 		async (tx, owned) => {
 			const waiting: QueueOutboxRow[] = [];
+			const republished: string[] = [];
 			for (const row of owned) {
-				const job = await dbQueue.getJob(outboxJobId(row));
-				const state = await job?.getState();
+				let { job, state } = observed.get(row.id)!;
+				// 管理者による再試行は SQL の行を変えずにジョブだけを動かすので、token/state では見分けられない。
+				// ほかの行の更新を待つ間に再試行したジョブも失敗として確定しないよう、失敗と読んだ行は判定の直前に読み直す。
+				if (state === 'failed') ({ job, state } = await observe(row));
 				if (job != null && state === 'failed') {
 					await markDeadLetter(tx, [row.id], 'reconciling', leaseToken, 'deliveryFailed', {
 						message: job.failedReason || 'DB stage failed',
@@ -1882,22 +1893,26 @@ async function reconcilePublishedDbExecutions(
 					});
 				} else if (job == null || state === 'unknown' || state === 'completed') {
 					// Bull の消失・完了だけでは実行を認めない。SQL 完了がなければ元の payload で再発行する。
+					// 引継ぎ先が発行し直したジョブを消さないよう、所有を確かめた後に消す。
 					if (state === 'completed') await job?.remove();
-					await tx
-						.update(queueOutbox)
-						.set({
-							state: 'ready',
-							availableAt: new Date(),
-							leaseToken: null,
-							leaseExpiresAt: null,
-							pollIntervalMs: 1000,
-							updatedAt: new Date(),
-							revision: sql`${queueOutbox.revision} + 1`,
-						})
-						.where(claimedWhere([row.id], 'reconciling', leaseToken));
+					republished.push(row.id);
 				} else {
 					waiting.push(row);
 				}
+			}
+			if (republished.length > 0) {
+				await tx
+					.update(queueOutbox)
+					.set({
+						state: 'ready',
+						availableAt: new Date(),
+						leaseToken: null,
+						leaseExpiresAt: null,
+						pollIntervalMs: 1000,
+						updatedAt: new Date(),
+						revision: sql`${queueOutbox.revision} + 1`,
+					})
+					.where(claimedWhere(republished, 'reconciling', leaseToken));
 			}
 			await restorePublishedRows(tx, waiting, leaseToken);
 		},
