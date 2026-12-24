@@ -121,7 +121,7 @@ export const endpointMetas = {
 
 			requireCredential: true,
 
-			kind: 'read:drive',
+			kind: 'read:chat',
 
 			res: {
 				type: 'array',

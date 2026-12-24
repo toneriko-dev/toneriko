@@ -3229,6 +3229,7 @@ export type Endpoints = {
             | 'NO_SUCH_FILE'
             | 'PAYLOAD_TOO_LARGE'
             | 'PERMISSION_DENIED'
+            | 'ROLE_PERMISSION_DENIED'
             | 'YOUR_ACCOUNT_SUSPENDED';
     };
     'drive/files/attached-notes': {

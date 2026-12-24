@@ -330,6 +330,37 @@ describe('Endpoints', () => {
 			expect(castAsError(deniedForCarol.body as any).error.id).toBe('485ce26d-f5d2-4313-9783-e689d131eafb');
 		});
 
+		test('drive/files/attached-chat-messages は read:chat を持つアプリだけに応える', async () => {
+			const suffix = Date.now().toString(36);
+			const owner = await signup({ username: `achatscope${suffix}` });
+			const md5 = createHash('md5').update(`hono-attached-chat-scope-${suffix}`).digest('hex');
+			const file = await createDriveFileInDatabase(db, {
+				id: genId(),
+				userId: owner.id,
+				userHost: null,
+				md5,
+				name: `hono-attached-chat-scope-${suffix}.bin`,
+				type: 'application/octet-stream',
+				size: 10,
+				storedInternal: true,
+				url: `${origin}/files/${md5}`,
+			});
+			const request = async (permissions: Parameters<typeof createAppToken>[1]) =>
+				await api(
+					'drive/files/attached-chat-messages',
+					{ fileId: file.id },
+					{ token: await createAppToken(owner, permissions) },
+				);
+
+			const denied = await request(['read:drive']);
+			expect(denied.status).toBe(403);
+			expect(castAsError(denied.body as any).error.code).toBe('PERMISSION_DENIED');
+
+			const allowed = await request(['read:chat']);
+			expect(allowed.status).toBe(200);
+			expect(allowed.body).toStrictEqual([]);
+		});
+
 		test('drive/files/update renames, moves, and toggles sensitivity, rejecting invalid input and foreign access', async () => {
 			const suffix = Date.now().toString(36);
 			const md5 = createHash('md5').update(`hono-drive-update-${suffix}`).digest('hex');

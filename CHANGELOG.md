@@ -653,6 +653,8 @@
 - Fix: パスワードリセット・MFA解除の対象が管理者の場合、本人以外は一律に拒否するように (rootだけでなく、管理者どうしのアカウント乗っ取りも防ぐ。エラーは `CANNOT_RESET_PASSWORD_OF_ROOT_USER` から `ACCESS_DENIED` に変更)
 - Fix: `admin/accounts/create` をrootしか使えず、後から管理者ロールを付与したアカウントが弾かれていた問題を修正 (管理者なら使えるように)
 - Fix: `admin/queue/stats` が必要とするAPI権限が `read:admin:emoji` になっていた問題を修正 (`read:admin:queue` に訂正)
+- Change: 下書きの API (`notes/drafts/create`、`notes/drafts/update`、`notes/drafts/delete`) に必要な権限を `write:account` から `write:notes` に、`drive/files/attached-chat-messages` に必要な権限を `read:drive` から `read:chat` に変更
+	- 新しい権限を持たないアクセストークンでは `PERMISSION_DENIED` になります。これらの API を使うアプリは、必要な権限を加えて、利用者に許可を取り直してください。下書きの一覧と件数 (`read:account`) は変わりません。
 - Fix: 既にフォロー済みのチャンネルを再度フォローする / 既にミュート済みのスレッドを再度ミュートすると500になる問題を修正 (`ALREADY_FOLLOWING` / `ALREADY_MUTING` を返すように)
 - Fix: ドライブへのアップロードで一時ファイルの書き出しに失敗すると、そのファイルがディスクに残り続ける問題を修正
 - Fix: 連合先の配送停止・再開を即時反映し、未取得のリモートユーザー検索、ローカル移行先へのフォロワー移行・移行先情報の取得、指定公開アンケートの更新配送を修正
