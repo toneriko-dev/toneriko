@@ -36,6 +36,7 @@ export type Authenticated = {
 	token: MiAccessToken | null;
 };
 
+/** 削除の処理中のアカウントのトークンは、行が残っていても無効なトークンとして扱う。 */
 export async function authenticateApiToken(
 	deps: AuthDependencies,
 	token: string | null | undefined,
@@ -46,7 +47,7 @@ export async function authenticateApiToken(
 
 	if (isNativeUserToken(token)) {
 		const found = await fetchLocalUserByNativeTokenWithRolesVersionFromDatabase(deps.db, token);
-		if (found == null) {
+		if (found == null || found.user.isDeleted) {
 			throw authenticationFailedError();
 		}
 
@@ -64,7 +65,7 @@ export async function authenticateApiToken(
 	void updateAccessTokenLastUsedAtInDatabase(deps.db, accessToken.id, new Date());
 
 	const user = await fetchLocalUserByIdFromDatabase(deps.db, accessToken.userId);
-	if (user == null) {
+	if (user == null || user.isDeleted) {
 		throw authenticationFailedError();
 	}
 

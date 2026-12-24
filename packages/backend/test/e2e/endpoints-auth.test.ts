@@ -599,6 +599,31 @@ describe('Endpoints', () => {
 		});
 	});
 
+	describe('削除の処理中のアカウント', () => {
+		test('ログインも、発行済みのトークンの利用も断る', async () => {
+			const password = 'deleting-password';
+			const user = await signup({ username: `deleting${genId().slice(-8)}`, password });
+			const appToken = await createAppToken(user, ['read:account']);
+			const signin = async () => await api('signin-flow', { username: user.username, password });
+			const callWith = async (token: string) => await api('i', {}, { token });
+
+			expect((await signin()).status).toBe(200);
+			expect((await callWith(user.token)).status).toBe(200);
+			expect((await callWith(appToken)).status).toBe(200);
+
+			expect((await api('i/delete-account', { password }, user)).status).toBe(204);
+
+			const rejected = await signin();
+			expect(rejected.status).toBe(404);
+			expect(castAsError(rejected.body as any).error.id).toBe('6cc579cc-885d-43d8-95c2-b8c7fc963280');
+			for (const token of [user.token, appToken]) {
+				const response = await callWith(token);
+				expect(response.status).toBe(401);
+				expect(castAsError(response.body as any).error.code).toBe('AUTHENTICATION_FAILED');
+			}
+		});
+	});
+
 	describe('request-reset-password endpoint', () => {
 		test('request-reset-password silently accepts unknown users and validates params', async () => {
 			const accepted = await api('request-reset-password', {

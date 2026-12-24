@@ -8,7 +8,13 @@ import * as crypto from 'node:crypto';
 import { encode as encodeToCbor } from 'cbor2';
 import * as Redis from 'ioredis';
 import * as OTPAuth from 'otpauth';
-import { fixtureConfig, openTestDatabase, updateUserInDatabase, updateUserProfileInDatabase } from '../fixtures.js';
+import {
+	fixtureConfig,
+	openTestDatabase,
+	unsetUserMfaInDatabase,
+	updateUserInDatabase,
+	updateUserProfileInDatabase,
+} from '../fixtures.js';
 import type { TestDatabase } from '../fixtures.js';
 import { api, castAsError, signup } from '../utils.js';
 import type {
@@ -584,7 +590,12 @@ describe('2要素認証', () => {
 			expect(suspended.status).toBe(403);
 			expect(castAsError(suspended.body as any).error.id).toBe('e03a5f46-d309-4865-9b69-56282d94e1eb');
 
-			await updateUserInDatabase(database, passkeyUser.id, { isSuspended: false });
+			await updateUserInDatabase(database, passkeyUser.id, { isSuspended: false, isDeleted: true });
+			const deleting = await callPasskey(await createCredential());
+			expect(deleting.status).toBe(403);
+			expect(castAsError(deleting.body as any).error.id).toBe('652f899f-66d4-490e-993e-6606c8ec04c3');
+
+			await updateUserInDatabase(database, passkeyUser.id, { isDeleted: false });
 
 			// パスワード後の 2FA で発行された challenge を、context にユーザー ID を入れてパスキー側で使わせない。
 			const twoFactorChallenge = await api('signin-flow', {
@@ -613,7 +624,7 @@ describe('2要素認証', () => {
 			expect(completedBody.signinResponse.finished).toBe(true);
 			expect(completedBody.signinResponse.i).toEqual(expect.anything());
 		} finally {
-			await updateUserInDatabase(database, passkeyUser.id, { isSuspended: false });
+			await updateUserInDatabase(database, passkeyUser.id, { isSuspended: false, isDeleted: false });
 			await updateUserProfileInDatabase(database, passkeyUser.id, { usePasswordLessLogin: false });
 			await api(
 				'i/2fa/unregister',
@@ -906,6 +917,42 @@ describe('2要素認証', () => {
 				user,
 			);
 		}
+	});
+
+	test('の設定用の秘密鍵は、設定の完了・本人による解除・管理者による解除の後には使えない。', async () => {
+		const user = await signupUser('tfonce');
+		const retry = async (secret: string): Promise<void> => {
+			const response = await api('i/2fa/done', { token: await otpToken(secret) }, user);
+			expect(response.status, JSON.stringify(response.body)).toBe(400);
+			expect(castAsError(response.body as any).error.code).toBe('TWO_FACTOR_NOT_STARTED');
+		};
+		const start = async (): Promise<string> => {
+			const response = await api('i/2fa/register', { password }, user);
+			expect(response.status).toBe(200);
+			return response.body.secret;
+		};
+
+		// 完了の後
+		const firstSecret = await enableTotp(user);
+		await retry(firstSecret);
+
+		// 設定をやり直している途中で、本人が解除した後
+		const replacing = await api('i/2fa/register', { password, token: await otpToken(firstSecret) }, user);
+		expect(replacing.status).toBe(200);
+		const unregistered = await api('i/2fa/unregister', { password, token: await otpToken(firstSecret) }, user);
+		expect(unregistered.status).toBe(204);
+		await retry(firstSecret);
+		await retry(replacing.body.secret);
+		expect((await api('i', {}, user)).body.twoFactorEnabled).toBe(false);
+
+		// 設定の途中で、管理者が解除した後
+		const pending = await start();
+		await unsetUserMfaInDatabase(database, user.id);
+		await retry(pending);
+
+		// 設定し直せる
+		await enableTotp(user);
+		expect((await api('i', {}, user)).body.twoFactorEnabled).toBe(true);
 	});
 
 	test('のTOTPトークンは一度使うと同じトークンは再利用できない。', async () => {

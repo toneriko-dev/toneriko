@@ -279,7 +279,8 @@ export async function handleApiSigninFlow(deps: SigninDependencies, request: Sig
 
 	const user = await fetchLocalUserByUsernameFromDatabase(deps.db, username);
 
-	if (user == null) {
+	// 削除の処理中のアカウントは、行が残っていても無いものとして扱う。
+	if (user == null || user.isDeleted) {
 		return honoApiSigninError(404, '6cc579cc-885d-43d8-95c2-b8c7fc963280');
 	}
 

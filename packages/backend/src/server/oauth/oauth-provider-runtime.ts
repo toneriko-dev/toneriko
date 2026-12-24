@@ -686,6 +686,9 @@ export function createOAuthProviderRuntime(deps: OAuthProviderRuntimeDependencie
 		if (!user) {
 			throw new InvalidRequestError('No such user');
 		}
+		if (user.isSuspended || user.isDeleted) {
+			throw createForbiddenAccessDenied('The account is not available');
+		}
 
 		return user;
 	}

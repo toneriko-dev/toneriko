@@ -175,6 +175,38 @@ describe('createOAuthProviderRuntime', () => {
 		runtime.dispose();
 	});
 
+	test.each([{ isSuspended: true }, { isDeleted: true }])('does not issue a code for a user with %o', async (state) => {
+		const runtime = createOAuthProviderRuntime({
+			config,
+			db: {} as MiDrizzleDatabase,
+			publishCredentialEvent: async () => {},
+			httpRequestService: {
+				send: async (url) =>
+					responseWithUrl(
+						'<link rel="redirect_uri" href="/callback"><div class="h-app"><a href="/" class="u-url p-name">Client App</a></div>',
+						url,
+					),
+			},
+			getCommonData: async () => commonData,
+			logger: { info: () => {}, error: () => {} } as any,
+			fetchLocalUserByNativeToken: async () => ({ id: 'user-id', ...state }) as unknown as MiLocalUser,
+		});
+		const authorize = await runtime.authorize({
+			response_type: 'code',
+			client_id: 'http://client.example/',
+			redirect_uri: 'http://client.example/callback',
+			scope: 'write:notes',
+			code_challenge: createS256CodeChallenge(secureRndstr(128)),
+			code_challenge_method: 'S256',
+		});
+		const doc = htmlParser.parse(await authorize.text());
+		const transactionId = doc.querySelector('meta[name="misskey:oauth:transaction-id"]')!.attributes['content'];
+
+		const decision = await runtime.decision({ transaction_id: transactionId, login_token: 'login-token' });
+		expect(decision.status).toBe(403);
+		expect(((await decision.json()) as { error: string }).error).toBe('access_denied');
+	});
+
 	test('revokes a token when an authorization code is exchanged concurrently across runtimes', async () => {
 		const clientId = 'http://client.example/';
 		const redirectUri = 'http://client.example/callback';

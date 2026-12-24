@@ -190,6 +190,14 @@ describe('ユーザー', () => {
 	let userSilenced: misskey.entities.SignupResponse;
 	let roleSilenced: misskey.entities.Role;
 	let userSuspended: misskey.entities.SignupResponse;
+	const hashtagOf = (user: misskey.entities.SignupResponse) => `user_test${user.username}`;
+	const setHashtag = async (user: misskey.entities.SignupResponse) =>
+		await successfulApiCall({
+			endpoint: 'i/update',
+			parameters: { description: `#${hashtagOf(user)}` },
+			user,
+		});
+
 	let userDeletedBySelf: misskey.entities.SignupResponse;
 	let userDeletedByAdmin: misskey.entities.SignupResponse;
 	let userFollowingAlice: misskey.entities.SignupResponse;
@@ -285,9 +293,11 @@ describe('ユーザー', () => {
 			await api('admin/suspend-user', { userId: userSuspended.id }, root);
 			userDeletedBySelf = await signup({ username: 'userDeletedBySelf', password: 'userDeletedBySelf' });
 			await post(userDeletedBySelf, { text: 'test' });
+			await setHashtag(userDeletedBySelf);
 			await api('i/delete-account', { password: 'userDeletedBySelf' }, userDeletedBySelf);
 			userDeletedByAdmin = await signup({ username: 'userDeletedByAdmin' });
 			await post(userDeletedByAdmin, { text: 'test' });
+			await setHashtag(userDeletedByAdmin);
 			await api('admin/delete-account', { userId: userDeletedByAdmin.id }, root);
 			userFollowingAlice = await signup({ username: 'userFollowingAlice' });
 			await post(userFollowingAlice, { text: 'test' });
@@ -813,23 +823,11 @@ describe('ユーザー', () => {
 			selector: (user: misskey.entities.UserDetailed) => user.isSuspended,
 		},
 		{
-			label: '削除済みになっている',
-			user: () => userDeletedBySelf,
-			me: () => userDeletedBySelf,
-			selector: (user: misskey.entities.MeDetailed) => user.isDeleted,
-		},
-		{
 			label: '自分以外から見たときは削除済みか判定できない',
 			user: () => userDeletedBySelf,
 			// @ts-expect-error UserDetailedNotMe doesn't include isDeleted
 			selector: (user: misskey.entities.UserDetailedNotMe) => user.isDeleted,
 			expected: () => undefined,
-		},
-		{
-			label: '削除済み(byAdmin)になっている',
-			user: () => userDeletedByAdmin,
-			me: () => userDeletedByAdmin,
-			selector: (user: misskey.entities.MeDetailed) => user.isDeleted,
 		},
 		{
 			label: '自分以外から見たときは削除済み(byAdmin)か判定できない',
@@ -887,6 +885,15 @@ describe('ユーザー', () => {
 			user: me?.() ?? alice,
 		});
 		expect(selector(response as any)).toBe((expected ?? ((): true => true))());
+	});
+	test.each([
+		{ label: '自分で削除した', user: () => userDeletedBySelf },
+		{ label: '管理者が削除した', user: () => userDeletedByAdmin },
+	] as const)('を、$labelアカウントのトークンでは取得できないこと', async ({ user }) => {
+		await failedApiCall(
+			{ endpoint: 'users/show', parameters: { userId: user().id }, user: user() },
+			{ status: 401, code: 'AUTHENTICATION_FAILED', id: 'b0a7f5f8-dc2f-4171-b91f-de88ad238e14' },
+		);
 	});
 	test('を取得することができ、Publicなロールがセットされていること', async () => {
 		const response = await successfulApiCall({
@@ -1194,11 +1201,11 @@ describe('ユーザー', () => {
 		{ label: '削除済ユーザーが含まれる', user: () => userDeletedBySelf },
 		{ label: '削除済(byAdmin)ユーザーが含まれる', user: () => userDeletedByAdmin },
 	] as const)('をハッシュタグ指定で取得することができ、結果に$label', async ({ user, excluded }) => {
-		const hashtag = `user_test${user().username}`;
-		if (user() !== userSuspended) {
-			await successfulApiCall({ endpoint: 'i/update', parameters: { description: `#${hashtag}` }, user: user() });
+		// 凍結・削除したアカウントのトークンは使えない。削除したものは、削除の前に設定してある。
+		if (user() !== userSuspended && user() !== userDeletedBySelf && user() !== userDeletedByAdmin) {
+			await setHashtag(user());
 		}
-		const parameters = { tag: hashtag, limit: 100, sort: '-follower' } as const;
+		const parameters = { tag: hashtagOf(user()), limit: 100, sort: '-follower' } as const;
 		const response = await successfulApiCall({ endpoint: 'hashtags/users', parameters, user: alice });
 		const expected = (excluded ?? false) ? [] : [await show(user().id, alice)];
 		expect(response).toStrictEqual(expected);

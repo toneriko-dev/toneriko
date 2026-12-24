@@ -197,6 +197,29 @@ export async function listFollowingUsersByBirthdayDateFromDatabase(
 	}));
 }
 
+/**
+ * 設定用の秘密鍵を本番の秘密鍵にして、2 要素認証を有効にする。設定用の秘密鍵は 1 度しか使えない。
+ * 確認コードを調べている間に、別の要求が使ったか設定をやり直していたら、何も変えずに false を返す。
+ */
+export async function enableTwoFactorInDatabase(
+	db: MiDrizzleDatabase,
+	userId: MiUser['id'],
+	tempSecret: NonNullable<MiUserProfile['twoFactorTempSecret']>,
+	backupCodes: string[],
+): Promise<boolean> {
+	const updated = await db
+		.update(userProfile)
+		.set({
+			twoFactorSecret: tempSecret,
+			twoFactorTempSecret: null,
+			twoFactorBackupSecret: backupCodes,
+			twoFactorEnabled: true,
+		})
+		.where(and(eq(userProfile.userId, userId), eq(userProfile.twoFactorTempSecret, tempSecret)))
+		.returning({ userId: userProfile.userId });
+	return updated.length > 0;
+}
+
 export async function unsetUserMfaInDatabase(db: MiDrizzleDatabase, userId: MiUser['id']): Promise<void> {
 	await db.transaction(async (tx) => {
 		await tx.delete(userSecurityKey).where(eq(userSecurityKey.userId, userId));
@@ -205,6 +228,7 @@ export async function unsetUserMfaInDatabase(db: MiDrizzleDatabase, userId: MiUs
 			.update(userProfile)
 			.set({
 				twoFactorSecret: null,
+				twoFactorTempSecret: null,
 				twoFactorBackupSecret: null,
 				twoFactorEnabled: false,
 				usePasswordLessLogin: false,
