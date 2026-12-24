@@ -27,21 +27,18 @@ function swSubscriptionByUserAndEndpointCondition(userId: MiUser['id'], endpoint
 	return and(eq(swSubscription.userId, userId), eq(swSubscription.endpoint, endpoint));
 }
 
+/** 通知を送る対象に入っている登録だけを返す。上限を超えて残っている古い登録は、無いものとして扱う。 */
 export async function fetchSwSubscriptionFromDatabase(
 	db: MiDrizzleDatabase,
 	userId: MiUser['id'],
 	endpoint: string,
 ): Promise<MiSwSubscription | null> {
-	const [row] = await db
-		.select()
-		.from(swSubscription)
-		.where(swSubscriptionByUserAndEndpointCondition(userId, endpoint))
-		.limit(1);
+	const subscriptions = await listSwSubscriptionsByUserIdFromDatabase(db, userId);
 
-	return row ? deserializeSwSubscription(row) : null;
+	return subscriptions.find((subscription) => subscription.endpoint === endpoint) ?? null;
 }
 
-/** 新しい登録から、上限の件数までを返す。 */
+/** 通知を送る対象の登録を、新しい登録から上限の件数まで返す。 */
 export async function listSwSubscriptionsByUserIdFromDatabase(
 	db: MiDrizzleDatabase,
 	userId: MiUser['id'],
@@ -56,19 +53,27 @@ export async function listSwSubscriptionsByUserIdFromDatabase(
 	return rows.map(deserializeSwSubscription);
 }
 
-/** 登録を加え、上限を超えた分は古い登録から消す。同じ購読が既にあれば、その内容を更新する。 */
+/**
+ * 登録を加え、上限を超えた分は古い登録から消す。同じ購読が既にあれば、ID も含めて新しい登録に置き換えるので、
+ * 登録し直した端末は最も新しい登録として残る。同じ内容の登録が既にあったかを返す。
+ */
 export async function registerSwSubscriptionInDatabase(
 	db: MiDrizzleDatabase,
 	data: SwSubscriptionInsert,
-): Promise<void> {
-	await db.transaction(async (tx) => {
+): Promise<boolean> {
+	return await db.transaction(async (tx) => {
 		await acquireAdvisoryTransactionLockInDatabase(tx, 'sw-subscription-limit', data.userId);
+		const [existing] = await tx
+			.select()
+			.from(swSubscription)
+			.where(swSubscriptionByUserAndEndpointCondition(data.userId, data.endpoint))
+			.limit(1);
 		await tx
 			.insert(swSubscription)
 			.values(data)
 			.onConflictDoUpdate({
 				target: [swSubscription.userId, swSubscription.endpoint],
-				set: { auth: data.auth, publickey: data.publickey, sendReadMessage: data.sendReadMessage },
+				set: { id: data.id, auth: data.auth, publickey: data.publickey, sendReadMessage: data.sendReadMessage },
 			});
 		const excess = tx
 			.select({ id: swSubscription.id })
@@ -77,15 +82,30 @@ export async function registerSwSubscriptionInDatabase(
 			.orderBy(desc(swSubscription.id))
 			.offset(MAX_SW_SUBSCRIPTIONS_PER_USER);
 		await tx.delete(swSubscription).where(inArray(swSubscription.id, excess));
+
+		return (
+			existing != null &&
+			existing.auth === data.auth &&
+			existing.publickey === data.publickey &&
+			existing.sendReadMessage === (data.sendReadMessage ?? false)
+		);
 	});
 }
 
+/** 登録が無ければ false。ID は登録し直すと変わるので、利用者と購読の組で指定する。 */
 export async function updateSwSubscriptionInDatabase(
 	db: MiDrizzleDatabase,
-	id: MiSwSubscription['id'],
+	userId: MiUser['id'],
+	endpoint: string,
 	data: Partial<SwSubscriptionUpdate>,
-): Promise<void> {
-	await db.update(swSubscription).set(data).where(eq(swSubscription.id, id));
+): Promise<boolean> {
+	const updated = await db
+		.update(swSubscription)
+		.set(data)
+		.where(swSubscriptionByUserAndEndpointCondition(userId, endpoint))
+		.returning({ id: swSubscription.id });
+
+	return updated.length > 0;
 }
 
 /** userId が null なら、同じブラウザの購読に結び付いた全アカウントの登録を削除する。 */

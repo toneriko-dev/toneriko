@@ -99,32 +99,7 @@ export async function handleApiSwRegister(
 ): Promise<SwRegisterResponse> {
 	assertValidPushEndpoint(params.endpoint);
 
-	const exist = await fetchSwSubscriptionFromDatabase(deps.db, me.id, params.endpoint);
-
-	if (exist != null) {
-		const isSameSubscription =
-			exist.auth === params.auth &&
-			exist.publickey === params.publickey &&
-			exist.sendReadMessage === params.sendReadMessage;
-
-		if (!isSameSubscription) {
-			await updateSwSubscriptionInDatabase(deps.db, exist.id, {
-				auth: params.auth,
-				publickey: params.publickey,
-				sendReadMessage: params.sendReadMessage,
-			});
-		}
-
-		return {
-			state: isSameSubscription ? 'already-subscribed' : 'subscribed',
-			key: deps.meta.swPublicKey,
-			userId: me.id,
-			endpoint: params.endpoint,
-			sendReadMessage: params.sendReadMessage,
-		};
-	}
-
-	await registerSwSubscriptionInDatabase(deps.db, {
+	const alreadySubscribed = await registerSwSubscriptionInDatabase(deps.db, {
 		id: genId(),
 		userId: me.id,
 		endpoint: params.endpoint,
@@ -134,7 +109,7 @@ export async function handleApiSwRegister(
 	});
 
 	return {
-		state: 'subscribed',
+		state: alreadySubscribed ? 'already-subscribed' : 'subscribed',
 		key: deps.meta.swPublicKey,
 		userId: me.id,
 		endpoint: params.endpoint,
@@ -181,9 +156,9 @@ export async function handleApiSwUpdateRegistration(
 
 	const sendReadMessage = params.sendReadMessage ?? swSubscription.sendReadMessage;
 
-	await updateSwSubscriptionInDatabase(deps.db, swSubscription.id, {
-		sendReadMessage,
-	});
+	if (!(await updateSwSubscriptionInDatabase(deps.db, me.id, params.endpoint, { sendReadMessage }))) {
+		throw noSuchRegistrationError();
+	}
 
 	return {
 		userId: swSubscription.userId,
