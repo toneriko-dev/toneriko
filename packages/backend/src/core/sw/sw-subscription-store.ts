@@ -15,7 +15,7 @@ import type { MiUser } from '@/models/User.js';
  * 1 人が持てるプッシュ通知の登録の数。通知のたびに全件へ送信するため制限する。
  * 登録はブラウザのプロファイルごとに 1 件なので、1 人が使う端末の数より十分に多い。
  */
-export const MAX_SW_SUBSCRIPTIONS_PER_USER = 32;
+const MAX_SW_SUBSCRIPTIONS_PER_USER = 32;
 
 type SwSubscriptionUpdate = Pick<MiSwSubscription, 'auth' | 'publickey' | 'sendReadMessage'>;
 
