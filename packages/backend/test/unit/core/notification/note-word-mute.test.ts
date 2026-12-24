@@ -50,6 +50,8 @@ describe('正規表現は、画面のワードミュートと同じ意味にな�
 		[String.raw`/ネタ(?:バレ|ばれ)+?/`, '映画のネタばれ', true],
 		[String.raw`/^[ぁ-ん]{2,3}$/`, 'ねたば', true],
 		[String.raw`/^(a{2,}|b)?$/`, 'aaa', true],
+		[String.raw`/^a{0}b{2,3}$/`, 'bb', true],
+		[String.raw`/^a{0,10}$/`, 'a', true],
 		[String.raw`/a$/`, 'a\nb', false],
 		[String.raw`/https:\/\/a\.example\/\?\[\-\]/i`, 'HTTPS://A.EXAMPLE/?[-]', true],
 	])('照合する: %s と %j', (filter, text, expected) => {
@@ -82,6 +84,11 @@ describe('正規表現は、画面のワードミュートと同じ意味にな�
 		[String.raw`/[]a]/`, 'a]'],
 		[String.raw`/[!-~]/`, 'a'],
 		[String.raw`/b{,2}/`, 'b{,2}'],
+		[String.raw`/a{02}/`, 'a{02}'],
+		[String.raw`/a{02,}/`, 'a{02,}'],
+		[String.raw`/a{2,03}/`, 'a{2,03}'],
+		[String.raw`/a{1,02}/`, 'a'],
+		[String.raw`/a{00}/`, 'a{00}'],
 		[String.raw`/😀/`, '😀'],
 		[String.raw`/[😀]/`, '😁'],
 		[String.raw`/é/i`, 'É'],
@@ -120,7 +127,7 @@ describe('正規表現は、画面のワードミュートと同じ意味にな�
 			...['\\X41', '\\U3042', '\\Ci', '\\x41', '\\u3042', '\\cI', '\\S', '\\D', '\\w', '\\W', '\\b', '\\B', '\\1'],
 			...['\\0', '\\a', '\\あ', '\\p{L}', '[\\X41]', '[\\U3042]', '[\\Ci]', '[\\b]', '[^]', '[]', '[a-\\d]', '[A-z]'],
 			...['[\\d-x]', '[!-~]', '[-a]', '[é]', 'é', 'ſ', '\u212a', '😀', '[😀]', '[あ-😀]', '{', '}', ']', '(?=a)'],
-			...['(?!a)', '(?<=a)', '(?<n>a)', '(?i:a)'],
+			...['(?!a)', '(?<=a)', '(?<n>a)', '(?i:a)', 'a{02}', 'a{1,02}', 'a{02,}'],
 		];
 		const quantifier = fc.constantFrom('', '', '', '*', '+', '?', '{2}', '{1,2}?', '{0,}');
 		const parts = (atom: fc.Arbitrary<string>) =>

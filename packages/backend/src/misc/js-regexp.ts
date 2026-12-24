@@ -22,7 +22,8 @@ const CLASS_ITEM = String.raw`${ESCAPE}|${RANGE}|[^\\\]\-\ud800-\udfff]`;
 const TOKEN = new RegExp(
 	[
 		String.raw`\((?:\?:|(?!\?))|[)|^$.]`,
-		String.raw`(?:[*+?]|\{\d+(?:,\d*)?\})\??`,
+		// 先頭に 0 が付いた回数は、RE2 では繰り返しにならない。
+		String.raw`(?:[*+?]|\{(?:0|[1-9]\d*)(?:,(?:0|[1-9]\d*)?)?\})\??`,
 		String.raw`\[(?!\^\])\^?(?:${CLASS_ITEM})+\]`,
 		ESCAPE,
 		String.raw`[^\\^$.*+?()[\]{}|\ud800-\udfff]`,
