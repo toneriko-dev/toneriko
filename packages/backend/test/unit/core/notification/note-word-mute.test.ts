@@ -6,6 +6,7 @@
 import fc from 'fast-check';
 import { describe, expect, test } from 'vitest';
 import { judgeNotificationWordMute } from '@/core/notification/note-word-mute.js';
+import { compileJsRegexp } from '@/misc/js-regexp.js';
 import type { Packed } from '@/misc/json-schema.js';
 import { checkWordMute } from '../../../../../frontend/src/features/note/check-word-mute.js';
 
@@ -31,105 +32,132 @@ const onServer = (filter: string, text: string) => judge(note(text), { hard: [fi
 const onScreen = (filter: string, text: string) =>
 	checkWordMute(note(text) as Parameters<typeof checkWordMute>[0], null, [filter]) !== false;
 
-describe('正規表現の意味を、画面のワードミュートとそろえる', () => {
+describe('正規表現は、画面のワードミュートと同じ意味になるものだけを照合する', () => {
 	test.each([
 		// 全角の空白は \s に含まれる。
-		[String.raw`/A\SB/`, 'A　B', false],
 		[String.raw`/A\sB/`, 'A　B', true],
 		[String.raw`/^[\s\d]+$/`, '1　2', true],
 		[String.raw`/^[^\s]+$/`, 'A　B', false],
-		[String.raw`/^[\S]+$/i`, 'A　B', false],
-		[String.raw`/[\s\S]{3}/`, 'A　B', true],
-		[String.raw`/\u0041/`, 'A', true],
-		[String.raw`/[\u3041-\u3093]/`, 'あ', true],
-		[String.raw`/\x41\cJ?/`, 'A', true],
 		[String.raw`/a.b/`, 'a\u2028b', false],
-		// u がなければ、絵文字は 2 文字に数える。
+		// 絵文字は 2 文字に数える。
 		[String.raw`/^.$/`, '😀', false],
-		[String.raw`/^.$/u`, '😀', true],
-		[String.raw`/^[😀]+$/`, '😀', true],
+		[String.raw`/^[^a]{2}$/`, '😀', true],
 		[String.raw`/[^a]/i`, 'A', false],
-		// ケルビン記号と k は、u がなければ同じとみなさない。
+		[String.raw`/[b-d]あ/i`, 'Cあ', true],
+		// ケルビン記号と長い s は、k と s と同じとみなさない。
 		[String.raw`/k/i`, '\u212a', false],
-		[String.raw`/é/i`, 'É', true],
-		[String.raw`/\p{L}/`, 'あ', false],
-		[String.raw`/ネタ(?:バレ|ばれ)+?/g`, '映画のネタばれ', true],
-		[String.raw`/(?<word>a{2,3}){2}|b{,2}/`, 'b{,2}', true],
-		[String.raw`/^b$/m`, 'a\nb', true],
+		[String.raw`/[r-t]/i`, '\u017f', false],
+		[String.raw`/ネタ(?:バレ|ばれ)+?/`, '映画のネタばれ', true],
+		[String.raw`/^[ぁ-ん]{2,3}$/`, 'ねたば', true],
+		[String.raw`/^(a{2,}|b)?$/`, 'aaa', true],
 		[String.raw`/a$/`, 'a\nb', false],
-		[String.raw`/\bcat\b/i`, 'a CAT.', true],
-	])('%s と %j', (filter, text, expected) => {
+		[String.raw`/https:\/\/a\.example\/\?\[\-\]/i`, 'HTTPS://A.EXAMPLE/?[-]', true],
+	])('照合する: %s と %j', (filter, text, expected) => {
+		expect(compileJsRegexp(filter), filter).not.toBeNull();
 		expect(onScreen(filter, text)).toBe(expected);
 		expect(onServer(filter, text)).toBe(expected);
 	});
 
-	test('同じ意味で照合できない正規表現は、合わないものとして扱う', () => {
-		for (const [filter, text] of [
-			[String.raw`/spoiler/y`, 'spoiler'],
-			[String.raw`/spoiler/y`, 'no spoiler'],
-			[String.raw`/(a)\1/`, 'aa'],
-			[String.raw`/a(?=b)/`, 'ab'],
-			[String.raw`/^b/m`, 'a\rb'],
-			[String.raw`/\p{L}/u`, 'a'],
-			[String.raw`/a/iu`, 'a'],
-			[String.raw`/(/`, '('],
-		] as const) {
-			expect(onServer(filter, text), filter).toBe(false);
-		}
+	test.each([
+		// 大文字で始まるものは、JavaScript ではただの文字を表す。
+		[String.raw`/\X41/`, 'A'],
+		[String.raw`/[\X41]/`, 'A'],
+		[String.raw`/\X41/i`, 'a'],
+		[String.raw`/[\X41]/i`, 'a'],
+		[String.raw`/\U3042/`, 'あ'],
+		[String.raw`/[\U3042]/`, 'あ'],
+		[String.raw`/\Ci/`, 'x\ty'],
+		[String.raw`/[\Ci]/`, 'x\ty'],
+		[String.raw`/\x41/`, 'A'],
+		[String.raw`/\u3042/`, 'あ'],
+		[String.raw`/\cI/`, 'x\ty'],
+		[String.raw`/A\SB/`, 'A　B'],
+		[String.raw`/\bcat\b/`, 'cat'],
+		[String.raw`/\w/`, 'a'],
+		[String.raw`/\p{L}/u`, 'a'],
+		[String.raw`/(a)\1/`, 'aa'],
+		[String.raw`/a(?=b)/`, 'ab'],
+		[String.raw`/(?<n>a)/`, 'a'],
+		[String.raw`/[^]/`, '^'],
+		[String.raw`/[]a]/`, 'a]'],
+		[String.raw`/[!-~]/`, 'a'],
+		[String.raw`/b{,2}/`, 'b{,2}'],
+		[String.raw`/😀/`, '😀'],
+		[String.raw`/[😀]/`, '😁'],
+		[String.raw`/é/i`, 'É'],
+		[String.raw`/ß/i`, 'ß'],
+		['/\u212a/i', 'k'],
+		[String.raw`/spoiler/y`, 'no spoiler'],
+		[String.raw`/a/g`, 'a'],
+		[String.raw`/a/iu`, 'a'],
+		[String.raw`/^b/m`, 'a\rb'],
+		[String.raw`/(/`, '('],
+		[String.raw`/[/`, '['],
+		[String.raw`/a**/`, 'a'],
+	])('照合しない: %s', (filter, text) => {
+		expect(compileJsRegexp(filter)).toBeNull();
+		expect(onServer(filter, text)).toBe(false);
 	});
 
-	test('どの組み合わせでも、画面で合わないノートを消さない', () => {
-		const atom = fc.constantFrom(
-			...['a', 'K', 'あ', '　', ' ', '.', '\\s', '\\S', '\\w', '\\W', '\\d', '\\D', '\\b', '\\B', '^', '$', '😀'],
-			...[
-				'[a-z]',
-				'[^a　]',
-				'[\\s1]',
-				'[^\\S]',
-				'[\\W_]',
-				'[^\\w😀]',
-				'[\\u0080-\\uffff]',
-				'[a\\-z]',
-				'[-a]',
-				'[\\d-x]',
-				'\\u3042',
-				'\\-',
-				'{',
-				'(?:a|　)',
-				'(k|あ)',
-			],
+	test('i では、別の文字と同じとみなされる文字を、ASCII の英字のほかは受け付けない', () => {
+		const canonicalize = (char: string) => {
+			const upper = char.toUpperCase();
+			return upper.length > 1 || upper < '\x80' ? char : upper;
+		};
+		const accepted = Array.from({ length: 0xff80 }, (_, index) => String.fromCharCode(index + 0x80)).filter(
+			(char) => canonicalize(char) !== char && compileJsRegexp(`/${canonicalize(char)}/i`) != null,
 		);
-		const pattern = fc
-			.array(fc.tuple(atom, fc.constantFrom('', '', '', '*', '+', '?', '{2}', '{1,2}?')), {
-				minLength: 1,
-				maxLength: 5,
-			})
-			.map((parts) => parts.map(([body, quantifier]) => body + quantifier).join(''));
-		const text = fc
-			.array(fc.constantFrom(...'aAkKzſ\u212aéÉあ　 \n\u2028\ufeff1_-{', '😀', '😁', '\ud83d'), {
-				minLength: 1,
-				maxLength: 8,
-			})
-			.map((chars) => chars.join(''));
-		let supported = 0;
+		expect(accepted).toEqual([]);
+	});
+
+	test('どの組み合わせでも、サーバーで合うなら画面でも合い、受け付ける式では逆も成り立つ', () => {
+		const accepted = [
+			...['a', 'K', 's', 'あ', '　', ' ', '-', '/', '.', '^', '$', '\\s', '\\d', '\\.', '\\\\', '\\-', '\\]'],
+			...['[a-z]', '[^a　]', '[\\s1]', '[^\\s]', '[^\\d\\-]', '[J-L]', '[ぁ-ん1]', '[.^$|]', '[a^]'],
+			...['(?:a|　)', '(k|あ)', '(|a)', '(?:^|a)', '(?:a*|b)'],
+		];
+		const rejected = [
+			...['\\X41', '\\U3042', '\\Ci', '\\x41', '\\u3042', '\\cI', '\\S', '\\D', '\\w', '\\W', '\\b', '\\B', '\\1'],
+			...['\\0', '\\a', '\\あ', '\\p{L}', '[\\X41]', '[\\U3042]', '[\\Ci]', '[\\b]', '[^]', '[]', '[a-\\d]', '[A-z]'],
+			...['[\\d-x]', '[!-~]', '[-a]', '[é]', 'é', 'ſ', '\u212a', '😀', '[😀]', '[あ-😀]', '{', '}', ']', '(?=a)'],
+			...['(?!a)', '(?<=a)', '(?<n>a)', '(?i:a)'],
+		];
+		const quantifier = fc.constantFrom('', '', '', '*', '+', '?', '{2}', '{1,2}?', '{0,}');
+		const parts = (atom: fc.Arbitrary<string>) =>
+			fc
+				.array(fc.tuple(atom, quantifier), { minLength: 1, maxLength: 5 })
+				.map((items) => items.map(([body, suffix]) => body + suffix).join(''));
+		const chars = (alphabet: string[], maxLength: number) =>
+			fc.array(fc.constantFrom(...alphabet), { minLength: 1, maxLength }).map((items) => items.join(''));
+		const pattern = fc.oneof(
+			parts(fc.constantFrom(...accepted)),
+			parts(fc.constantFrom(...accepted, ...rejected)),
+			// 構文の区切りを問わず、文字をそのまま並べる。
+			chars([...'()[]{}|^$.*+?\\\\\\-,:=!<>/0129sdSDbxXuUcCaAkKzあ　é\u212a', '😀'], 9),
+		);
+		const text = chars(
+			[...'aAbkKzZsSſ\u212aéÉあア　 \t\n\r\u2028\ufeff01349xXuUcCi_-^.\\[]{}', '😀', '\ud83d', '\u{10ffff}'],
+			8,
+		);
+		let compiled = 0;
 		let matched = 0;
 		fc.assert(
-			fc.property(pattern, fc.constantFrom('', 'i', 's', 'm', 'g', 'u', 'is'), text, (source, flags, value) => {
+			fc.property(pattern, fc.constantFrom('', '', 'i', 'i', 'g', 'm', 's', 'u', 'y'), text, (source, flags, value) => {
 				const filter = `/${source}/${flags}`;
 				const screen = onScreen(filter, value);
 				const server = onServer(filter, value);
-				if (server) expect(screen, `${filter} ${JSON.stringify(value)}`).toBe(true);
-				// m で行を分ける文字が改行以外にあるときだけ、サーバーは照合しない。
-				if (!(flags === 'm' && value.includes('\u2028'))) {
-					expect(server, `${filter} ${JSON.stringify(value)}`).toBe(screen);
-					supported++;
+				const label = `${filter} ${JSON.stringify(value)}`;
+				if (server) expect(screen, label).toBe(true);
+				if (compileJsRegexp(filter) != null) {
+					expect(server, label).toBe(screen);
+					compiled++;
 				}
 				if (server) matched++;
 			}),
-			{ numRuns: 5000 },
+			{ numRuns: 10000 },
 		);
-		expect(supported).toBeGreaterThan(4000);
-		expect(matched).toBeGreaterThan(500);
+		expect(compiled).toBeGreaterThan(1500);
+		expect(matched).toBeGreaterThan(300);
 	});
 });
 

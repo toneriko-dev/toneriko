@@ -6,6 +6,7 @@
 import { fetchNoteByIdFromDatabase } from '@/core/note/note-store.js';
 import { listLocalPollVoterIdsByNoteIdFromDatabase } from '@/core/note/poll-vote-store.js';
 import { listUserProfilesByUserIdsFromDatabase } from '@/core/user/user-profile-store.js';
+import type { MiUserProfile } from '@/models/UserProfile.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { EndedPollNotificationJobData } from '@/core/queue/types.js';
 import { createPackNoteHintsForUsers, packNote } from '@/core/note/note-packing.js';
@@ -32,28 +33,36 @@ export async function handleQueueEndedPollNotification(
 	const voterIds = await listLocalPollVoterIdsByNoteIdFromDatabase(deps.db, note.id);
 	const userIds = [...new Set([note.userId, ...voterIds])];
 
+	const needsJudge = (profile: MiUserProfile) => profile.hardMutedWords.length > 0 && profile.userId !== note.userId;
+	const judged: MiUserProfile[] = [];
 	for (let offset = 0; offset < userIds.length; offset += 100) {
 		const profiles = await listUserProfilesByUserIdsFromDatabase(deps.db, userIds.slice(offset, offset + 100));
 		const targets = profiles.filter(
 			(profile) => profile.userHost === null && profile.notificationRecieveConfig.pollEnded?.type !== 'never',
 		);
-		const needsJudge = (profile: (typeof targets)[number]) =>
-			profile.hardMutedWords.length > 0 && profile.userId !== note.userId;
+		judged.push(...targets.filter(needsJudge));
+		await Promise.all(
+			targets
+				.filter((profile) => !needsJudge(profile))
+				.map((profile) => createPollEndedNotification(deps, profile.userId, note.id, profile)),
+		);
+	}
+
+	// 判定に使うノートの読み出しが失敗しても、判定の要らない人には届くよう、最後に行う。
+	for (let offset = 0; offset < judged.length; offset += 100) {
+		const targets = judged.slice(offset, offset + 100);
 		const packHints = await createPackNoteHintsForUsers(
 			deps,
 			[note],
-			targets.filter(needsJudge).map((profile) => profile.userId),
+			targets.map((profile) => profile.userId),
 		);
 		await Promise.all(
 			targets.map(async (profile) => {
-				if (needsJudge(profile)) {
-					const hint = packHints.get(profile.userId)!;
-					const packed = await packNote(deps, note, { id: profile.userId }, { detail: true, hint });
-					if (judgeNotificationWordMute(packed, profile).muted) {
-						return;
-					}
+				const hint = packHints.get(profile.userId)!;
+				const packed = await packNote(deps, note, { id: profile.userId }, { detail: true, hint });
+				if (!judgeNotificationWordMute(packed, profile).muted) {
+					await createPollEndedNotification(deps, profile.userId, note.id, profile);
 				}
-				await createPollEndedNotification(deps, profile.userId, note.id, profile);
 			}),
 		);
 	}

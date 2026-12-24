@@ -22,8 +22,18 @@ import { handleApiINotifications, notificationsParamDef } from '@/server/rest/no
 import { parseApiParams } from '@/server/rest/validation.js';
 import { observeNotifications } from './notification-observer.js';
 
-// 指定した受信者について、最初の組み立てだけを失敗させる。
-const packing = vi.hoisted(() => ({ failOnceFor: new Set<string>() }));
+// 指定した受信者について最初の組み立てだけを、指定したノートについて判定に使う読み出しを失敗させる。
+const packing = vi.hoisted(() => ({ failOnceFor: new Set<string>(), failHintsFor: new Set<string>() }));
+vi.mock('@/core/note/note-packing.js', async (importOriginal) => {
+	const original = await importOriginal<typeof import('@/core/note/note-packing.js')>();
+	return {
+		...original,
+		createPackNoteHintsForUsers: async (...args: Parameters<typeof original.createPackNoteHintsForUsers>) => {
+			if (args[1].some((note) => packing.failHintsFor.has(note.id))) throw new Error('failed to read');
+			return await original.createPackNoteHintsForUsers(...args);
+		},
+	};
+});
 vi.mock('@/core/notification/notification-packing.js', async (importOriginal) => {
 	const original = await importOriginal<typeof import('@/core/notification/notification-packing.js')>();
 	return {
@@ -199,8 +209,7 @@ describe.concurrent('ワードミュートと通知', () => {
 		expect(performance.now() - startedAt).toBeLessThan(1000);
 	});
 
-	test('ハードワードミュートに合うアンケートの終了を、投票した人に知らせない', async () => {
-		const [muted, plain] = await Promise.all([receiver({ hardMutedWords: [[WORD]] }), receiver({})]);
+	const createEndedPoll = async (voters: MiUser[]) => {
 		const noteId = genId();
 		await createNoteWithPollInDatabase(
 			runtime.db,
@@ -215,10 +224,27 @@ describe.concurrent('ワードミュートと通知', () => {
 				userHost: null,
 			},
 		);
-		for (const { id: userId } of [muted, plain]) {
+		for (const { id: userId } of voters) {
 			await createPollVoteInDatabase(runtime.db, { id: genId(), noteId, userId, choice: 0 });
 		}
+		return noteId;
+	};
+
+	test('ハードワードミュートに合うアンケートの終了を、投票した人に知らせない', async () => {
+		const [muted, plain] = await Promise.all([receiver({ hardMutedWords: [[WORD]] }), receiver({})]);
+		const noteId = await createEndedPoll([muted, plain]);
 		await handleQueueEndedPollNotification(observer.deps, { noteId });
+		await delay(2500);
+
+		expect(await counts(muted)).toEqual(NONE);
+		expect(await counts(plain)).toEqual(ONCE);
+	});
+
+	test('アンケートの終了で、判定に使う読み出しが失敗しても、設定のない人には知らせる', async () => {
+		const [muted, plain] = await Promise.all([receiver({ hardMutedWords: [[WORD]] }), receiver({})]);
+		const noteId = await createEndedPoll([muted, plain]);
+		packing.failHintsFor.add(noteId);
+		await expect(handleQueueEndedPollNotification(observer.deps, { noteId })).rejects.toThrow('failed to read');
 		await delay(2500);
 
 		expect(await counts(muted)).toEqual(NONE);
