@@ -14,8 +14,11 @@ import {
 	createUserWithProfileAndPublickeyInDatabase,
 	fetchUserByIdOrFailFromDatabase,
 	fetchUserByUriFromDatabase,
+	updateUserInDatabase,
 } from '@/core/user/user-store.js';
 import { createFollowingInDatabase } from '@/core/user/following-store.js';
+import { sql } from 'drizzle-orm';
+import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import { genId } from '@/misc/id/gen-id.js';
 import { updatePerson } from '@/server/rest/activitypub/ap-person.js';
 import type { UpdatePersonDependencies } from '@/server/rest/activitypub/ap-person.js';
@@ -317,5 +320,103 @@ describe('updatePerson の引っ越し (processRemoteMove) 処理', () => {
 			(j) => j.name === 'follow' && (j.data as { from: { id: string } }).from.id === follower.id,
 		);
 		expect(followJob).toBeUndefined();
+	});
+
+	describe('途中の失敗と同時実行', () => {
+		async function createMovingUser() {
+			const destination = await createLocalUser('movedst');
+			const dstUri = `${deps.config.instance.url}/users/${destination.id}`;
+			const fixture = await actorFixtureServer(() => ({
+				'@context': 'https://www.w3.org/ns/activitystreams',
+				id: `http://${fixture.host}/users/src`,
+				type: 'Person',
+				preferredUsername: 'src',
+				inbox: `http://${fixture.host}/users/src/inbox`,
+				movedTo: dstUri,
+			}));
+			servers.push(fixture.server);
+			const srcUri = `http://${fixture.host}/users/src`;
+			await updateUserInDatabase(deps.db, destination.id, { alsoKnownAs: srcUri });
+			const id = genId();
+			await createUserWithProfileAndPublickeyInDatabase(deps.db, {
+				user: {
+					id,
+					username: `src${id}`,
+					usernameLower: `src${id}`,
+					host: fixture.host,
+					uri: srcUri,
+					inbox: `${srcUri}/inbox`,
+				},
+				profile: { userId: id },
+			});
+			const follower = await createLocalUser('movefollower');
+			await createFollowingInDatabase(deps.db, {
+				id: genId(),
+				followerId: follower.id,
+				followeeId: id,
+				followerHost: null,
+				followeeHost: fixture.host,
+			});
+			return {
+				srcUri,
+				dstUri,
+				fetchSource: async () => (await fetchUserByIdOrFailFromDatabase(deps.db, id)) as MiRemoteUser,
+				countFollowJobs: async () =>
+					(await deps.relationshipQueue.getJobs(['waiting', 'delayed'])).filter(
+						(job) => job.name === 'follow' && job.data.from.id === follower.id && job.data.to.id === destination.id,
+					).length,
+				listPendingStages: async () =>
+					(
+						await deps.db
+							.select()
+							.from(queueOutbox)
+							.where(sql`${queueOutbox.data} ->> 'srcId' = ${id}`)
+					).map((row) => (row.data as { stage: string }).stage),
+				clear: async () => {
+					await deps.db.delete(queueOutbox).where(sql`${queueOutbox.data} ->> 'srcId' = ${id}`);
+				},
+			};
+		}
+
+		test('フォローの登録をキューが拒否しても、予定が残る', async () => {
+			const { srcUri, dstUri, fetchSource, listPendingStages, clear } = await createMovingUser();
+			const relationshipQueue = {
+				addBulk: async () => {
+					throw new Error('queue unavailable');
+				},
+			} as unknown as UpdatePersonDependencies['relationshipQueue'];
+
+			await updatePerson({ ...deps, relationshipQueue }, srcUri, await fetchSource());
+
+			expect((await fetchSource()).movedToUri).toBe(dstUri);
+			expect(await listPendingStages()).toEqual(['follows']);
+			await clear();
+		});
+
+		test('引っ越しを処理する途中で止まっても、次の Update で後続の処理を始める', async () => {
+			const { srcUri, dstUri, fetchSource, countFollowJobs } = await createMovingUser();
+			const publishInternalEvent = () => {
+				throw new Error('stopped');
+			};
+			await expect(updatePerson({ ...deps, publishInternalEvent }, srcUri, await fetchSource())).rejects.toThrow(
+				'stopped',
+			);
+			expect(await countFollowJobs()).toBe(0);
+
+			await updatePerson(deps, srcUri, await fetchSource());
+
+			expect((await fetchSource()).movedToUri).toBe(dstUri);
+			expect(await countFollowJobs()).toBe(1);
+		});
+
+		test('Update と Move を同時に処理しても、後続の処理は 1 回だけになる', async () => {
+			const { srcUri, dstUri, fetchSource, countFollowJobs } = await createMovingUser();
+			const source = await fetchSource();
+
+			await Promise.all([updatePerson(deps, srcUri, source), updatePerson(deps, srcUri, source)]);
+
+			expect((await fetchSource()).movedToUri).toBe(dstUri);
+			expect(await countFollowJobs()).toBe(1);
+		});
 	});
 });

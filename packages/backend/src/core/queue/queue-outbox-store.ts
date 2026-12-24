@@ -27,7 +27,8 @@ import { acquireAdvisoryTransactionLockInDatabase } from '@/misc/db-advisory-loc
 import { genId } from '@/misc/id/gen-id.js';
 import { noteVisibilities } from '@/types.js';
 import { trackPromise } from '@/misc/promise-tracker.js';
-import { QUEUE } from '@/core/queue/const.js';
+import { ACCOUNT_MOVE_STAGES, QUEUE } from '@/core/queue/const.js';
+import type { AccountMoveStage } from '@/core/queue/const.js';
 import type { DbBroadcastActivityData, DbJobMap, DeliverJobBulkInput, DeliverJobData } from '@/core/queue/types.js';
 
 const CLAIM_LEASE_MS = 30_000;
@@ -44,6 +45,7 @@ type OutboxDbJobName =
 	| 'deleteDriveFile'
 	| 'userSuspensionPostEffects'
 	| 'acceptAllFollowRequests'
+	| 'accountMove'
 	| 'broadcastActivity'
 	| 'deliverAccountUpdate'
 	| 'deliverQuestionUpdate'
@@ -71,7 +73,13 @@ function hasExecutionWaiter(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>
 function awaitsDbExecution(row: Pick<QueueOutboxRow, 'queue' | 'name' | 'data'>): boolean {
 	return (
 		(row.queue === QUEUE.DB &&
-			['broadcastActivity', 'deliverAccountUpdate', 'deliverQuestionUpdate', 'scheduleNoteDraft'].includes(row.name)) ||
+			[
+				'accountMove',
+				'broadcastActivity',
+				'deliverAccountUpdate',
+				'deliverQuestionUpdate',
+				'scheduleNoteDraft',
+			].includes(row.name)) ||
 		hasExecutionWaiter(row)
 	);
 }
@@ -221,6 +229,12 @@ function parseDbJobData(name: OutboxDbJobName, value: SerializedDbJobData): DbJo
 			return isRecord(value['user']) && typeof value['user']['id'] === 'string'
 				? (value as DbJobMap['acceptAllFollowRequests'])
 				: null;
+		case 'accountMove':
+			return typeof value['srcId'] === 'string' &&
+				typeof value['dstId'] === 'string' &&
+				ACCOUNT_MOVE_STAGES.includes(value['stage'] as AccountMoveStage)
+				? (value as DbJobMap['accountMove'])
+				: null;
 		case 'deliverAccountUpdate':
 			return isRecord(value['user']) && typeof value['user']['id'] === 'string'
 				? (value as DbJobMap['deliverAccountUpdate'])
@@ -279,6 +293,7 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			'deleteDriveFile',
 			'userSuspensionPostEffects',
 			'acceptAllFollowRequests',
+			'accountMove',
 			'broadcastActivity',
 			'deliverAccountUpdate',
 			'deliverQuestionUpdate',
@@ -348,6 +363,8 @@ function parseDbOutboxJob(row: QueueOutboxRow): DbJobBulkInput | null {
 			return { name, data: parsedData as DbJobMap['userSuspensionPostEffects'], opts };
 		case 'acceptAllFollowRequests':
 			return { name, data: parsedData as DbJobMap['acceptAllFollowRequests'], opts };
+		case 'accountMove':
+			return { name, data: parsedData as DbJobMap['accountMove'], opts };
 		case 'broadcastActivity':
 			return { name, data: parsedData as DbJobMap['broadcastActivity'], opts };
 		case 'deliverAccountUpdate':

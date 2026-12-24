@@ -236,7 +236,7 @@ export async function appendUserToAntennasInDatabase(
 		.set({
 			users: sql`array_append(${antenna.users}, ${acct})`,
 		})
-		.where(inArray(antenna.id, ids));
+		.where(and(inArray(antenna.id, ids), sql`NOT (${acct} = ANY(${antenna.users}))`));
 }
 
 export async function deactivateAntennasNotUsedSinceFromDatabase(db: MiDrizzleDatabase, cutoff: Date): Promise<void> {

@@ -34,6 +34,7 @@ import {
 	fetchUserByIdFromDatabase,
 	fetchUserByUriFromDatabase,
 	fetchUserByUsernameAndHostFromDatabase,
+	lockUserByIdInDatabase,
 	updateUserIfNotDeletedInDatabase,
 	updateUserInDatabase,
 	updateUserLastFetchedAtInDatabase,
@@ -61,7 +62,8 @@ import { query as urlQuery } from '@/misc/prelude/url.js';
 import type { Config } from '@/config.js';
 import type { MiDriveFile } from '@/models/DriveFile.js';
 import type { MiEmoji } from '@/models/Emoji.js';
-import type { MiLocalUser, MiRemoteUser } from '@/models/User.js';
+import type { MiLocalUser, MiRemoteUser, MiUser } from '@/models/User.js';
+import type { MiDrizzleDatabase } from '@/drizzle.js';
 import {
 	extractDbHost,
 	fetchUserFromApId,
@@ -72,7 +74,7 @@ import {
 } from './ap-resolve.js';
 import type { ApResolveDependencies, AuthUser } from './ap-resolve.js';
 import { ApiError } from '../error.js';
-import { postMoveProcess } from '../account/account-move.js';
+import { enqueueAccountMoveInOutbox, runAccountMoveEagerly } from '../account/account-move.js';
 import type { AccountMoveDependencies } from '../account/account-move.js';
 import { uploadDriveFileFromUrl } from '../drive/drive-file-upload.js';
 import { parseDeclaredMedia } from './declared-media.js';
@@ -437,13 +439,13 @@ export type UpdatePersonDependencies = ApPersonDependencies & AccountMoveDepende
 
 /**
  * updatePerson が movedToUri の新規出現・変更を検知したときに呼ぶ。
- * 移行先が移行元を alsoKnownAs で承認している場合だけ移行カスケードを実行する。
+ * 移行先が移行元を alsoKnownAs で承認している場合だけ、移行先を返す。
  */
-async function processRemoteMove(
+async function resolveRemoteMove(
 	deps: UpdatePersonDependencies,
 	src: MiRemoteUser,
 	movePreventUris: string[] = [],
-): Promise<string> {
+): Promise<{ dst: MiUser } | string> {
 	if (!src.movedToUri) {
 		return 'skip: no movedToUri';
 	}
@@ -488,9 +490,7 @@ async function processRemoteMove(
 		return 'skip: alsoKnownAs does not include from.uri';
 	}
 
-	await postMoveProcess(deps, src, dst);
-
-	return 'ok';
+	return { dst };
 }
 
 /** リモートユーザーの再取得だけではピン留めノート一覧は更新しない。 */
@@ -576,7 +576,11 @@ export async function updatePerson(
 	})();
 
 	const updatesWithMove = moving ? { ...updates, movedAt: new Date() } : updates;
-	const { alsoKnownAs, ...userUpdates } = updatesWithMove;
+	// 移行カスケードの再実行は 14 日間隔に制限する。
+	const cascades = moving && (exist.movedAt == null || exist.movedAt.getTime() + 1000 * 60 * 60 * 24 * 14 < Date.now());
+	// カスケードするときは、移行先を確かめた後に、引っ越しの記録と後続の処理の予定を一緒に保存する。
+	// 先に記録だけを保存すると、途中で止まったときに、次の Update が引っ越しを検知できない。
+	const { alsoKnownAs, ...userUpdates } = cascades ? { ...updates, movedToUri: undefined } : updatesWithMove;
 	const serializedAlsoKnownAs = serializeAlsoKnownAs(alsoKnownAs);
 	const updated = await updateUserIfNotDeletedInDatabase(
 		deps.db,
@@ -630,15 +634,28 @@ export async function updatePerson(
 		followerSharedInbox: person.sharedInbox ?? person.endpoints?.sharedInbox ?? null,
 	});
 
+	if (!cascades) return;
 	const mergedUpdated = { ...exist, ...updatesWithMove } as MiRemoteUser;
-
-	// 移行カスケードの再実行は 14 日間隔に制限する。
-	if (
-		mergedUpdated.movedAt &&
-		(exist.movedAt == null || exist.movedAt.getTime() + 1000 * 60 * 60 * 24 * 14 < mergedUpdated.movedAt.getTime())
-	) {
-		await processRemoteMove(deps, mergedUpdated, movePreventUris).catch(() => 'failed');
-	}
+	const move = await resolveRemoteMove(deps, mergedUpdated, movePreventUris).catch(() => 'failed');
+	const outboxIds = await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		const current = await lockUserByIdInDatabase(tx, exist.id);
+		// 同じ引っ越しを知らせる Update と Move を同時に処理しても、後続の処理は 1 回だけ予定する。
+		if (
+			current.isDeleted ||
+			current.movedToUri !== exist.movedToUri ||
+			current.movedAt?.getTime() !== exist.movedAt?.getTime()
+		) {
+			return [];
+		}
+		await updateUserInDatabase(tx, exist.id, {
+			movedToUri: mergedUpdated.movedToUri,
+			movedAt: mergedUpdated.movedAt,
+		});
+		return typeof move === 'string' ? [] : await enqueueAccountMoveInOutbox(tx, exist, move.dst);
+	});
+	deps.publishInternalEvent?.('remoteUserUpdated', { id: exist.id });
+	await runAccountMoveEagerly(deps, outboxIds);
 }
 
 /**

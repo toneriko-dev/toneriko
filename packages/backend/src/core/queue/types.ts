@@ -4,6 +4,7 @@
  */
 
 import type * as Bull from 'bullmq';
+import type { AccountMoveStage } from '@/core/queue/const.js';
 import type { MiDriveFile } from '@/models/DriveFile.js';
 import type { ParsedSignature } from '@/core/activitypub/http-signature.js';
 import type { MiNote } from '@/models/Note.js';
@@ -95,6 +96,7 @@ export type DbJobMap = {
 	deleteAccount: DbUserDeleteJobData;
 	userSuspensionPostEffects: DbUserSuspensionPostEffectsJobData;
 	acceptAllFollowRequests: DbJobDataWithUser;
+	accountMove: DbAccountMoveJobData;
 	broadcastActivity: Record<never, never>;
 	deliverAccountUpdate: DbJobDataWithUser;
 	deliverQuestionUpdate: DbDeliverQuestionUpdateData;
@@ -108,6 +110,12 @@ export type DbScheduleNoteDraftJobData = {
 	noteDraftId: string;
 	/** この変更の前の予約日時 (ミリ秒)。予約がなかったら null。 */
 	previousScheduledAt: number | null;
+};
+
+export type DbAccountMoveJobData = {
+	srcId: MiUser['id'];
+	dstId: MiUser['id'];
+	stage: AccountMoveStage;
 };
 
 export type DbJobDataWithUser = {

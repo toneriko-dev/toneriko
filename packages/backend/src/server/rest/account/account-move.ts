@@ -14,7 +14,7 @@ import { listRolesFromDatabase } from '@/core/role/role-store.js';
 import { listRoleAssignmentsByUserIdFromDatabase } from '@/core/role/role-assignment-store.js';
 import { listBlockerIdsByBlockeeIdFromDatabase } from '@/core/user/blocking-store.js';
 import {
-	createMutingsInDatabase,
+	createOrExtendMutingsInDatabase,
 	listActiveMutingsByMuteeIdFromDatabase,
 	listPermanentMuterIdsByMuteeIdFromDatabase,
 } from '@/core/user/muting-store.js';
@@ -25,7 +25,9 @@ import {
 import {
 	decrementUsersFollowersCountInDatabase,
 	decrementUsersFollowingCountInDatabase,
+	fetchUserByIdFromDatabase,
 	fetchUserByIdOrFailFromDatabase,
+	lockUserByIdInDatabase,
 	updateUserInDatabase,
 } from '@/core/user/user-store.js';
 import {
@@ -33,13 +35,15 @@ import {
 	listLocalFollowerFollowingsByFolloweeIdFromDatabase,
 } from '@/core/user/following-store.js';
 import type { DbQueue, RelationshipQueue } from '@/core/queue/queues.js';
-import type { RelationshipJobData, ThinUser } from '@/core/queue/types.js';
-import { queueRetentionOptions } from '@/core/queue/const.js';
+import type { DbJobMap, RelationshipJobData, ThinUser } from '@/core/queue/types.js';
+import { ACCOUNT_MOVE_STAGES, queueRetentionOptions } from '@/core/queue/const.js';
+import { enqueueDbJobInOutbox, publishAfterCommit, runDbOutboxJobEagerly } from '@/core/queue/queue-outbox-store.js';
 import { genId } from '@/misc/id/gen-id.js';
 import * as Acct from '@/misc/acct.js';
 import { createLogger } from '@/logger.js';
 import type { Config } from '@/config.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
+import type { MiRole } from '@/models/Role.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
 import { ApiError } from '../error.js';
 import {
@@ -129,8 +133,10 @@ function renderMove(config: Pick<Config, 'instance'>, src: { id: MiUser['id'] },
 	};
 }
 
+/** 途中で止まって再実行しても、相手ごとのジョブ ID が同じなので二重に登録しない。 */
 async function enqueueRelationshipJob(
 	deps: AccountMoveDependencies,
+	jobId: string,
 	name: 'follow' | 'unfollow' | 'block',
 	rels: { from: ThinUser; to: ThinUser }[],
 	opts: { delay?: number } = {},
@@ -146,6 +152,7 @@ async function enqueueRelationshipJob(
 			to: { id: rel.to.id },
 		} satisfies RelationshipJobData,
 		opts: {
+			jobId: `${jobId}-${name}-${rel.from.id}-${rel.to.id}`,
 			...(opts.delay === undefined ? {} : { delay: opts.delay }),
 			...queueRetentionOptions(deps.config),
 		},
@@ -154,7 +161,7 @@ async function enqueueRelationshipJob(
 	return await deps.relationshipQueue.addBulk(jobs);
 }
 
-async function copyBlocking(deps: AccountMoveDependencies, src: ThinUser, dst: ThinUser): Promise<void> {
+async function copyBlocking(deps: AccountMoveDependencies, jobId: string, src: ThinUser, dst: ThinUser): Promise<void> {
 	const [srcBlockerIds, dstBlockerIds] = await Promise.all([
 		listBlockerIdsByBlockeeIdFromDatabase(deps.db, src.id),
 		listBlockerIdsByBlockeeIdFromDatabase(deps.db, dst.id),
@@ -168,7 +175,7 @@ async function copyBlocking(deps: AccountMoveDependencies, src: ThinUser, dst: T
 		}
 		blockJobs.push({ from: { id: blockerId }, to: { id: dst.id } });
 	}
-	await enqueueRelationshipJob(deps, 'block', blockJobs);
+	await enqueueRelationshipJob(deps, jobId, 'block', blockJobs);
 }
 
 async function copyMutings(deps: AccountMoveDependencies, src: ThinUser, dst: ThinUser): Promise<void> {
@@ -199,7 +206,7 @@ async function copyMutings(deps: AccountMoveDependencies, src: ThinUser, dst: Th
 		});
 	}
 
-	await createMutingsInDatabase(
+	await createOrExtendMutingsInDatabase(
 		deps.db,
 		Array.from(newMutings.entries()).map(([id, value]) => ({ id, ...value })),
 	);
@@ -208,7 +215,14 @@ async function copyMutings(deps: AccountMoveDependencies, src: ThinUser, dst: Th
 	}
 }
 
-async function copyRoles(deps: AccountMoveDependencies, src: ThinUser, dst: MiUser): Promise<void> {
+type RoleAssignedNotifier = (userId: MiUser['id'], role: MiRole) => void;
+
+async function copyRoles(
+	deps: AccountMoveDependencies,
+	src: ThinUser,
+	dst: MiUser,
+	notifyRoleAssigned: RoleAssignedNotifier,
+): Promise<void> {
 	const oldRoleAssignments = await listRoleAssignmentsByUserIdFromDatabase(deps.db, src.id);
 	if (oldRoleAssignments.length === 0) {
 		return;
@@ -237,8 +251,7 @@ async function copyRoles(deps: AccountMoveDependencies, src: ThinUser, dst: MiUs
 					db: deps.db,
 					genId,
 					publishInternalEvent: deps.publishInternalEvent,
-					notifyRoleAssigned: (userId, _roleId, assignedRole) =>
-						createRoleAssignedNotification(deps, userId, assignedRole),
+					notifyRoleAssigned: (userId, _roleId, assignedRole) => notifyRoleAssigned(userId, assignedRole),
 				},
 				{
 					userId: dst.id,
@@ -289,18 +302,46 @@ async function updateLists(deps: AccountMoveDependencies, src: ThinUser, dst: Mi
 		deps.db,
 		Array.from(newMemberships.entries()).map(([id, value]) => ({ id, ...value })),
 	);
-
-	if (dst.host != null) {
-		const proxy = await fetchOrCreateSystemAccountInDatabase({ db: deps.db, meta: deps.meta, genId }, 'proxy');
-		await enqueueRelationshipJob(deps, 'follow', [{ from: { id: proxy.id }, to: { id: dst.id } }]);
-	}
 }
 
-async function adjustFollowingCounts(
-	deps: AccountMoveDependencies,
-	localFollowerIds: string[],
-	oldAccount: MiUser,
-): Promise<void> {
+async function listMovingLocalFollowerIds(deps: AccountMoveDependencies, src: ThinUser): Promise<MiUser['id'][]> {
+	const proxy = await fetchOrCreateSystemAccountInDatabase({ db: deps.db, meta: deps.meta, genId }, 'proxy');
+	const followings = await listLocalFollowerFollowingsByFolloweeIdFromDatabase(deps.db, src.id, {
+		excludeFollowerIds: [proxy.id],
+	});
+	return followings.map((f) => f.followerId);
+}
+
+async function moveFollowers(deps: AccountMoveDependencies, jobId: string, src: ThinUser, dst: MiUser): Promise<void> {
+	// 移行先が移行元をフォローしていても、自分自身はフォローさせない。
+	const followerIds = (await listMovingLocalFollowerIds(deps, src)).filter((id) => id !== dst.id);
+	if (dst.host != null && (await listUserListMembershipsByUserIdFromDatabase(deps.db, src.id)).length > 0) {
+		// リストに入ったリモートの利用者の投稿は、プロキシアカウントのフォローで受け取る。
+		const proxy = await fetchOrCreateSystemAccountInDatabase({ db: deps.db, meta: deps.meta, genId }, 'proxy');
+		followerIds.push(proxy.id);
+	}
+	await enqueueRelationshipJob(
+		deps,
+		jobId,
+		'follow',
+		followerIds.map((id) => ({ from: { id }, to: { id: dst.id } })),
+	);
+}
+
+/** 移行先のフォロー申請が、移行元の関係をもとに承認されるよう、移行元のフォローはしばらく残す。 */
+async function unfollowFromMovedAccount(deps: AccountMoveDependencies, jobId: string, src: ThinUser): Promise<void> {
+	const followings = await listAllFollowingsByFollowerIdFromDatabase(deps.db, src.id);
+	await enqueueRelationshipJob(
+		deps,
+		jobId,
+		'unfollow',
+		followings.map((f) => ({ from: { id: src.id }, to: { id: f.followeeId } })),
+		{ delay: process.env['NODE_ENV'] === 'test' ? 10_000 : 1000 * 60 * 60 * 24 },
+	);
+}
+
+async function adjustFollowingCounts(deps: AccountMoveDependencies, oldAccount: MiUser): Promise<void> {
+	const localFollowerIds = await listMovingLocalFollowerIds(deps, oldAccount);
 	if (localFollowerIds.length === 0) {
 		return;
 	}
@@ -325,6 +366,7 @@ async function moveFromLocal(
 	deps: AccountMoveDependencies,
 	src: MiLocalUser,
 	dst: MiUser,
+	errors: ContractErrors<(typeof iContracts)['i/move']>,
 ): Promise<MeDetailedApiResponse> {
 	const dstUri = getUserUri(deps.config, dst);
 	if (dstUri == null) {
@@ -338,12 +380,15 @@ async function moveFromLocal(
 	const updatedSrc: MiLocalUser = { ...src, alsoKnownAs, movedToUri: dstUri, movedAt };
 	const outboxIds = await deps.db.transaction(async (transaction) => {
 		const tx = transaction as MiDrizzleDatabase;
+		// 同時に届いた要求のうち、先に確定した 1 つだけを受け付ける。
+		if ((await lockUserByIdInDatabase(tx, src.id)).movedToUri) throw errors.alreadyMoved();
 		await updateUserInDatabase(tx, src.id, {
 			alsoKnownAs: alsoKnownAs.join(','),
 			movedToUri: dstUri,
 			movedAt,
 		});
 		return {
+			followUps: await enqueueAccountMoveInOutbox(tx, src, dst),
 			update: await enqueueAccountUpdateDeliveryInOutbox(tx, deps.config, src.id),
 			move: await enqueueActivityBroadcastInOutbox(tx, {
 				user: src,
@@ -364,61 +409,111 @@ async function moveFromLocal(
 	);
 	void deliverToRelays(deps, { id: updatedSrc.id, host: null }, updateAct).catch(() => {});
 
+	publishAfterCommit(`account move ${src.id}`, async () => await runAccountMoveEagerly(deps, outboxIds.followUps));
+
 	const iObj = await packMeDetailed(deps, updatedSrc, { includeSecrets: true });
 	deps.publishMainStream?.(updatedSrc.id, 'meUpdated', iObj);
-
-	const followings = await listAllFollowingsByFollowerIdFromDatabase(deps.db, updatedSrc.id);
-	void enqueueRelationshipJob(
-		deps,
-		'unfollow',
-		followings.map((f) => ({
-			from: { id: updatedSrc.id },
-			to: { id: f.followeeId },
-		})),
-		{ delay: process.env['NODE_ENV'] === 'test' ? 10_000 : 1000 * 60 * 60 * 24 },
-	).catch(() => {});
-
-	await postMoveProcess(deps, updatedSrc, dst);
 
 	return iObj;
 }
 
-/** ローカルからの引っ越しとリモートアクターの movedToUri 検知の両方から呼ぶ。 */
-export async function postMoveProcess(deps: AccountMoveDependencies, src: MiUser, dst: MiUser): Promise<void> {
-	// 各処理の終了を待ち、失敗を個別に記録してからフォロー移行へ進む。
-	const cascades = [
-		['copyBlocking', copyBlocking(deps, src, dst)],
-		['copyMutings', copyMutings(deps, src, dst)],
-		['copyRoles', copyRoles(deps, src, dst)],
-		['updateLists', updateLists(deps, src, dst)],
-		['onMoveAccount', onMoveAccount(deps, src, dst)],
-	] as const;
-	const results = await Promise.allSettled(cascades.map(([, promise]) => promise));
-	for (const [index, result] of results.entries()) {
-		if (result.status === 'rejected') {
-			accountMoveLogger.error(`postMoveProcess: ${cascades[index]![0]} failed for ${src.id} -> ${dst.id}`, {
-				error: result.reason,
-			});
+/**
+ * 引っ越しの後続の処理の予定を、引っ越しの記録と同じ transaction で保存する。
+ * 段ごとに 1 行にして、SQL だけで終わる段はキューが止まっていても進め、失敗した段だけを再実行する。
+ */
+export async function enqueueAccountMoveInOutbox(
+	db: MiDrizzleDatabase,
+	src: Pick<MiUser, 'id' | 'host'>,
+	dst: ThinUser,
+): Promise<string[]> {
+	const outboxIds: string[] = [];
+	for (const stage of ACCOUNT_MOVE_STAGES) {
+		// リモートの利用者のフォローは、その利用者のサーバーが解除する。
+		if (stage === 'unfollows' && src.host != null) continue;
+		outboxIds.push(
+			await enqueueDbJobInOutbox(
+				db,
+				'accountMove',
+				{ srcId: src.id, dstId: dst.id, stage },
+				{
+					attempts: 12,
+					backoff: { type: 'exponential', delay: 1000 },
+					removeOnComplete: true,
+					removeOnFail: false,
+				},
+			),
+		);
+	}
+	return outboxIds;
+}
+
+/** 予定を保存した transaction の確定後に呼ぶ。失敗した段は SQL に残り、ポーリングが DB キューで再実行する。 */
+export async function runAccountMoveEagerly(deps: AccountMoveDependencies, outboxIds: string[]): Promise<void> {
+	for (const outboxId of outboxIds) {
+		try {
+			await runAccountMoveStage(
+				deps,
+				`outbox-${outboxId}`,
+				async (task) => await runDbOutboxJobEagerly(deps.db, outboxId, task),
+			);
+		} catch (error) {
+			accountMoveLogger.error(`Failed to eagerly run account move stage ${outboxId}`, { error });
 		}
 	}
+}
 
-	const proxy = await fetchOrCreateSystemAccountInDatabase({ db: deps.db, meta: deps.meta, genId }, 'proxy');
-	const followings = await listLocalFollowerFollowingsByFolloweeIdFromDatabase(deps.db, src.id, {
-		excludeFollowerIds: [proxy.id],
-	});
-	const followJobs = followings.map((f) => ({ from: { id: f.followerId }, to: { id: dst.id } }));
-
-	try {
-		await adjustFollowingCounts(
-			deps,
-			followJobs.map((job) => job.from.id),
-			src,
+/** 1 つの段を、outbox の行の削除と同じ transaction で実行する。`run` は、その transaction で task を呼ぶ。 */
+export async function runAccountMoveStage(
+	deps: AccountMoveDependencies,
+	jobId: string,
+	run: (task: (db: MiDrizzleDatabase, data: unknown) => Promise<void>) => Promise<void>,
+): Promise<void> {
+	// 確定前に知らせると、ほかのプロセスが古い内容をキャッシュに読み直す。
+	const effects: (() => void)[] = [];
+	await run(async (db, data) => {
+		await handleAccountMoveStage(
+			{
+				...deps,
+				db,
+				publishInternalEvent: (type, value) => effects.push(() => deps.publishInternalEvent?.(type, value)),
+			},
+			jobId,
+			data as DbJobMap['accountMove'],
+			(userId, role) => effects.push(() => createRoleAssignedNotification(deps, userId, role)),
 		);
-	} catch (error) {
-		accountMoveLogger.error(`postMoveProcess: adjustFollowingCounts failed for ${src.id} -> ${dst.id}`, { error });
-	}
+	});
+	for (const effect of effects) effect();
+}
 
-	await enqueueRelationshipJob(deps, 'follow', followJobs);
+async function handleAccountMoveStage(
+	deps: AccountMoveDependencies,
+	jobId: string,
+	{ srcId, dstId, stage }: DbJobMap['accountMove'],
+	notifyRoleAssigned: RoleAssignedNotifier,
+): Promise<void> {
+	const [src, dst] = await Promise.all([
+		fetchUserByIdFromDatabase(deps.db, srcId),
+		fetchUserByIdFromDatabase(deps.db, dstId),
+	]);
+	if (src == null || dst == null || dst.isDeleted) return;
+	switch (stage) {
+		case 'mutings':
+			return await copyMutings(deps, src, dst);
+		case 'roles':
+			return await copyRoles(deps, src, dst, notifyRoleAssigned);
+		case 'lists':
+			return await updateLists(deps, src, dst);
+		case 'antennas':
+			return await onMoveAccount(deps, src, dst);
+		case 'followingCounts':
+			return await adjustFollowingCounts(deps, src);
+		case 'blockings':
+			return await copyBlocking(deps, jobId, src, dst);
+		case 'follows':
+			return await moveFollowers(deps, jobId, src, dst);
+		case 'unfollows':
+			return await unfollowFromMovedAccount(deps, jobId, src);
+	}
 }
 
 export async function handleApiIMove(
@@ -456,5 +551,5 @@ export async function handleApiIMove(
 		throw errors.destinationAccountForbids();
 	}
 
-	return await moveFromLocal(deps, me, moveTo);
+	return await moveFromLocal(deps, me, moveTo, errors);
 }

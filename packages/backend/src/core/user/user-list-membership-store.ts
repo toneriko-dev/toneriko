@@ -204,7 +204,7 @@ export async function createUserListMembershipsInDatabase(
 		return;
 	}
 
-	await db.insert(userListMembership).values(data);
+	await db.insert(userListMembership).values(data).onConflictDoNothing();
 }
 
 export async function deleteUserListMembershipFromDatabase(
