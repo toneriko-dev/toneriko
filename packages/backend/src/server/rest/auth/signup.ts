@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { createHash } from 'node:crypto';
 import type { MeDetailedApiResponse } from '../user/user.js';
+import type * as Redis from 'ioredis';
 import {
 	verifyCap,
 	verifyHcaptcha,
@@ -22,22 +24,29 @@ import {
 	RootUserAlreadyAssignedError,
 	UsedUsernameError,
 } from '@/core/account/signup-store.js';
+import { isUsedUsername } from '@/core/account/used-username-store.js';
 import {
-	fetchRegistrationTicketByPendingUserIdFromDatabase,
-	updateRegistrationTicketInDatabase,
+	consumeRegistrationTicketInDatabase,
+	isRegistrationTicketUsableInDatabase,
+	linkRegistrationTicketToPendingUserInDatabase,
 } from '@/core/invite/registration-ticket-store.js';
 import {
+	createUserPendingInDatabase,
 	deleteUserPendingFromDatabase,
 	fetchUserPendingByCodeFromDatabase,
+	isUserPendingExpired,
 } from '@/core/account/user-pending-store.js';
 import {
-	fetchUserProfileByUserIdOrFailFromDatabase,
+	countVerifiedUserProfilesByEmailFromDatabase,
 	updateUserProfileInDatabase,
 } from '@/core/user/user-profile-store.js';
+import { fetchLocalUserByUsernameFromDatabase } from '@/core/user/user-store.js';
+import type { EmailService } from '@/core/email/email-service.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import { genRsaKeyPair } from '@/misc/gen-key-pair.js';
 import { genId } from '@/misc/id/gen-id.js';
-import { parseId } from '@/misc/id/parse-id.js';
+import { acquireAdvisoryTransactionLockInDatabase } from '@/misc/db-advisory-lock.js';
+import { L_CHARS, secureRndstr } from '@/misc/secure-rndstr.js';
 import { generateNativeUserToken } from '@/misc/token.js';
 import type { MiMeta } from '@/models/entities.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
@@ -45,7 +54,8 @@ import type { InternalEventPublisher } from '../../../core/events.js';
 import { enqueueSystemWebhookDeliverJob } from '@/core/queue/system-webhook-queue.js';
 import { listSystemWebhooksFromDatabase } from '@/core/webhook/system-webhook-store.js';
 import type { SystemWebhookDeliverQueue } from '@/core/queue/queues.js';
-import { ApiError, signupValidationError } from '../error.js';
+import { rateLimitExceededError, signupValidationError } from '../error.js';
+import { assertApiRateLimit, isApiRateLimitedForUser } from '../rate-limit.js';
 import { completeApiSignin } from './signin.js';
 import type { SigninDependencies, SigninFlowResult, SigninRequest } from './signin.js';
 import { packUserLite } from '../../../core/user/user-packing.js';
@@ -105,17 +115,22 @@ function normalizeHost(host: unknown): string | null {
 	return normalized;
 }
 
-function assertSignupGateOpen(meta: MiMeta): void {
-	if (process.env['NODE_ENV'] === 'test') {
-		return;
-	}
+/** 確認メールの送信の回数。宛先ごとの制限は、同じ相手に何度も送らないため、接続元ごとの制限は、多くの宛先に送らせないためにある。 */
+const SIGNUP_EMAIL_LIMIT_PER_ADDRESS = { duration: 60 * 60 * 1000, max: 5 };
+const SIGNUP_EMAIL_LIMIT_PER_IP = { duration: 60 * 60 * 1000, max: 20 };
+/** user_pending.email と user_profile.email の長さ。 */
+const MAX_EMAIL_ADDRESS_LENGTH = 128;
 
-	if (meta.emailRequiredForSignup) {
-		throw signupValidationError('EMAIL_REQUIRED_FOR_SIGNUP');
+/** テスト環境では、招待コードなしでアカウントを用意できるようにする。 */
+function isInvitationRequired(meta: MiMeta): boolean {
+	return meta.disableRegistration && process.env['NODE_ENV'] !== 'test';
+}
+
+function requireString(value: unknown, errorCode: string): string {
+	if (typeof value !== 'string' || value === '') {
+		throw signupValidationError(errorCode);
 	}
-	if (meta.disableRegistration) {
-		throw signupValidationError('INVITATION_REQUIRED');
-	}
+	return value;
 }
 
 function assertUsernameAvailableForNonRoot(meta: MiMeta, usernameLower: string): void {
@@ -141,6 +156,8 @@ export async function createLocalSignupAccount(
 		host: string | null;
 		ignorePreservedUsernames?: boolean;
 		rootClaim?: 'auto' | 'required' | 'skip';
+		/** アカウントの作成と同じ transaction で行う処理。 */
+		onCreated?: (tx: MiDrizzleDatabase, accountId: MiUser['id']) => Promise<void>;
 	},
 ): Promise<{
 	account: MiUser;
@@ -174,6 +191,7 @@ export async function createLocalSignupAccount(
 		await createSignupAccountInDatabase(deps.db, {
 			...accountData,
 			claimRoot,
+			...(params.onCreated == null ? {} : { onCreated: params.onCreated }),
 		});
 	const handleCreationError = (error: unknown): never => {
 		if (error instanceof DuplicatedUsernameError) {
@@ -231,11 +249,98 @@ export async function createLocalSignupAccount(
 	return { account, token };
 }
 
+type EmailSignupDependencies = SignupDependencies & {
+	redis: Redis.Redis;
+	emailService: Pick<EmailService, 'sendEmail' | 'validateEmailAddress'>;
+};
+
+/**
+ * 登録を確認待ちとして保存し、確認メールを送る。アカウントは確認が済んだときに作る。
+ *
+ * 登録済みのアドレスかどうかは、そのアドレスに届くメールの文面だけで伝える。
+ * 応答と、保存や回数制限の扱いは変えない。
+ */
+async function requestSignupConfirmation(
+	deps: EmailSignupDependencies,
+	params: { username: string; password: string; emailAddress: string; invitationCode: string | null; ip: string },
+): Promise<void> {
+	const { username, emailAddress, invitationCode } = params;
+
+	if (
+		emailAddress.length > MAX_EMAIL_ADDRESS_LENGTH ||
+		!(await deps.emailService.validateEmailAddress(emailAddress)).available
+	) {
+		throw signupValidationError('INVALID_EMAIL_ADDRESS');
+	}
+
+	if (deps.meta.rootUserId != null) {
+		assertUsernameAvailableForNonRoot(deps.meta, username.toLowerCase());
+	}
+	if ((await fetchLocalUserByUsernameFromDatabase(deps.db, username)) != null) {
+		throw signupValidationError('DUPLICATED_USERNAME');
+	}
+	if (await isUsedUsername(deps.db, username)) {
+		throw signupValidationError('USED_USERNAME');
+	}
+
+	await assertApiRateLimit(deps, 'signup-email', SIGNUP_EMAIL_LIMIT_PER_IP, params.ip);
+	const addressHash = createHash('sha256').update(emailAddress.toLowerCase()).digest('hex');
+	if (
+		await isApiRateLimitedForUser(deps, { key: 'signup-email-address', ...SIGNUP_EMAIL_LIMIT_PER_ADDRESS }, addressHash)
+	) {
+		throw rateLimitExceededError();
+	}
+
+	const id = genId();
+	const code = secureRndstr(32, { chars: L_CHARS });
+	const password = await hashPassword(params.password);
+	await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		await createUserPendingInDatabase(tx, { id, code, username, email: emailAddress, password });
+		if (invitationCode != null && !(await linkRegistrationTicketToPendingUserInDatabase(tx, invitationCode, id))) {
+			throw signupValidationError('INVALID_INVITATION_CODE');
+		}
+	});
+
+	const { url } = deps.config.instance;
+	const isRegistered = (await countVerifiedUserProfilesByEmailFromDatabase(deps.db, emailAddress)) !== 0;
+	const link = `${url}/signup-complete/${code}`;
+	const [subject, html, text] = isRegistered
+		? [
+				'Signup',
+				`A signup with this email address was requested on ${url}, but an account with this address already exists. No new account was created. You can log in with the existing account.<br>If you did not request this, you can ignore this email.`,
+				`A signup with this email address was requested on ${url}, but an account with this address already exists. No new account was created. You can log in with the existing account. If you did not request this, you can ignore this email.`,
+			]
+		: [
+				'Signup',
+				`To complete signup, please click this link within 30 minutes:<br><a href="${link}">${link}</a>`,
+				`To complete signup, please click this link within 30 minutes: ${link}`,
+			];
+
+	try {
+		await deps.emailService.sendEmail(emailAddress, subject!, html!, text!);
+	} catch {
+		// 失敗の内容は送信側が記録する。招待コードは未使用のままなので、同じコードでやり直せる。
+		await deleteUserPendingFromDatabase(deps.db, id);
+		throw signupValidationError('EMAIL_SEND_FAILED');
+	}
+}
+
+/** 確認メールを送ったときは null を返す。 */
 export async function signupWithApi(
-	deps: SignupDependencies & Pick<SigninDependencies, 'httpRequestService'>,
+	deps: EmailSignupDependencies & Pick<SigninDependencies, 'httpRequestService'>,
 	body: SignupBody,
-): Promise<SignupResponse> {
-	assertSignupGateOpen(deps.meta);
+	ip: string,
+): Promise<SignupResponse | null> {
+	const invitationCode = isInvitationRequired(deps.meta)
+		? requireString(body.invitationCode, 'INVITATION_REQUIRED')
+		: null;
+	const emailAddress = deps.meta.emailRequiredForSignup
+		? requireString(body.emailAddress, 'EMAIL_REQUIRED_FOR_SIGNUP')
+		: null;
+	if (emailAddress != null && !deps.meta.enableEmail) {
+		throw signupValidationError('EMAIL_NOT_CONFIGURED');
+	}
 	validateUsername(body.username);
 	validatePassword(body.password);
 	if (deps.meta.enableCap) {
@@ -299,6 +404,17 @@ export async function signupWithApi(
 	}
 
 	const username = body.username;
+
+	// 使えない招待コードで、鍵の生成やメールの送信まで進まないようにする。使用済みにできるかは、保存するときに確かめる。
+	if (invitationCode != null && !(await isRegistrationTicketUsableInDatabase(deps.db, invitationCode))) {
+		throw signupValidationError('INVALID_INVITATION_CODE');
+	}
+
+	if (emailAddress != null) {
+		await requestSignupConfirmation(deps, { username, password: body.password, emailAddress, invitationCode, ip });
+		return null;
+	}
+
 	const normalizedHost = process.env['NODE_ENV'] === 'test' ? normalizeHost(body.host) : null;
 
 	const hash = await hashPassword(body.password);
@@ -306,6 +422,15 @@ export async function signupWithApi(
 		username,
 		host: normalizedHost,
 		passwordHash: hash,
+		...(invitationCode == null
+			? {}
+			: {
+					onCreated: async (tx, accountId) => {
+						if (!(await consumeRegistrationTicketInDatabase(tx, { code: invitationCode }, accountId))) {
+							throw signupValidationError('INVALID_INVITATION_CODE');
+						}
+					},
+				}),
 	});
 
 	return await packSignupUser(deps, account, token);
@@ -315,49 +440,42 @@ export async function signupPendingWithApi(
 	deps: SignupDependencies & SigninDependencies,
 	request: SigninRequest,
 ): Promise<SigninFlowResult> {
-	const code = request.body.code;
-	if (typeof code !== 'string') {
-		throw signupValidationError('INVALID_PARAM');
+	const code = requireString(request.body.code, 'INVALID_CODE');
+	const pendingUser = await fetchUserPendingByCodeFromDatabase(deps.db, code);
+	if (pendingUser == null) {
+		throw signupValidationError('INVALID_CODE');
+	}
+	if (isUserPendingExpired(pendingUser)) {
+		throw signupValidationError('EXPIRED');
 	}
 
-	try {
-		const pendingUser = await fetchUserPendingByCodeFromDatabase(deps.db, code);
+	const { account } = await createLocalSignupAccount(deps, {
+		username: pendingUser.username,
+		passwordHash: pendingUser.password,
+		host: null,
+		onCreated: async (tx, accountId) => {
+			// 確認待ちの削除、アドレスの設定、招待コードの使用を、アカウントの作成と一緒に確定する。
+			if (!(await deleteUserPendingFromDatabase(tx, pendingUser.id))) {
+				throw signupValidationError('INVALID_CODE');
+			}
 
-		if (parseId(pendingUser.id).date.getTime() + 1000 * 60 * 30 < Date.now()) {
-			throw signupValidationError('EXPIRED');
-		}
-
-		validateUsername(pendingUser.username);
-		const { account } = await createLocalSignupAccount(deps, {
-			username: pendingUser.username,
-			passwordHash: pendingUser.password,
-			host: null,
-		});
-
-		await deleteUserPendingFromDatabase(deps.db, pendingUser.id);
-
-		const profile = await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, account.id);
-
-		await updateUserProfileInDatabase(deps.db, profile.userId, {
-			email: pendingUser.email,
-			emailVerified: true,
-			emailVerifyCode: null,
-		});
-
-		const ticket = await fetchRegistrationTicketByPendingUserIdFromDatabase(deps.db, pendingUser.id);
-		if (ticket) {
-			await updateRegistrationTicketInDatabase(deps.db, ticket.id, {
-				usedById: account.id,
-				pendingUserId: null,
+			await acquireAdvisoryTransactionLockInDatabase(tx, 'signup-email', pendingUser.email.toLowerCase());
+			if ((await countVerifiedUserProfilesByEmailFromDatabase(tx, pendingUser.email)) !== 0) {
+				throw signupValidationError('USED_EMAIL_ADDRESS');
+			}
+			await updateUserProfileInDatabase(tx, accountId, {
+				email: pendingUser.email,
+				emailVerified: true,
+				emailVerifyCode: null,
 			});
-		}
 
-		return completeApiSignin(deps, request, account as MiLocalUser);
-	} catch (err) {
-		if (err instanceof ApiError) {
-			throw err;
-		}
+			// 招待コードが別の登録に付け替えられたか、削除されたか、申し込みの後に招待制へ変わったときは、結び付く招待コードが無い。
+			const consumed = await consumeRegistrationTicketInDatabase(tx, { pendingUserId: pendingUser.id }, accountId);
+			if (!consumed && isInvitationRequired(deps.meta)) {
+				throw signupValidationError('INVALID_INVITATION_CODE');
+			}
+		},
+	});
 
-		throw signupValidationError(typeof err === 'string' ? err : (err as Error).message);
-	}
+	return await completeApiSignin(deps, request, account as MiLocalUser);
 }

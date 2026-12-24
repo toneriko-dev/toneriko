@@ -17,6 +17,11 @@ import { countVerifiedUserProfilesByEmailFromDatabase } from '@/core/user/user-p
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import { escapeHtml } from '@/misc/escape-html.js';
 
+type EmailValidationResult = {
+	available: boolean;
+	reason: null | 'used' | 'format' | 'disposable' | 'mx' | 'smtp' | 'banned' | 'network' | 'blacklist';
+};
+
 /** 使い捨てドメインの一覧照合と MX の存在確認。一覧で弾ける宛先へは問い合わせを飛ばさない。 */
 export async function validateEmailDeliverability(emailAddress: string): Promise<{
 	valid: boolean;
@@ -121,6 +126,8 @@ export function createEmailService(
 			...(meta.smtpPort == null ? {} : { port: meta.smtpPort }),
 			secure: meta.smtpSecure,
 			ignoreTLS: !enableAuth,
+			// 登録は送信の結果を待って応答するため、つながらないサーバーを既定の 2 分より早く諦める。
+			connectionTimeout: 10_000,
 			...(config.outboundNetwork.proxy.smtpUrl == null ? {} : { proxy: config.outboundNetwork.proxy.smtpUrl }),
 			...(enableAuth
 				? {
@@ -163,23 +170,26 @@ export function createEmailService(
 		}
 	}
 
-	async function validateEmailForAccount(emailAddress: string): Promise<{
-		available: boolean;
-		reason: null | 'used' | 'format' | 'disposable' | 'mx' | 'smtp' | 'banned' | 'network' | 'blacklist';
-	}> {
+	async function validateEmailForAccount(emailAddress: string): Promise<EmailValidationResult> {
+		if (
+			utilityService.validateEmailFormat(emailAddress) &&
+			(await countVerifiedUserProfilesByEmailFromDatabase(drizzle, emailAddress)) !== 0
+		) {
+			return {
+				available: false,
+				reason: 'used',
+			};
+		}
+
+		return await validateEmailAddress(emailAddress);
+	}
+
+	/** 登録済みかどうかを見ずに、受け付けられるアドレスかを確かめる。 */
+	async function validateEmailAddress(emailAddress: string): Promise<EmailValidationResult> {
 		if (!utilityService.validateEmailFormat(emailAddress)) {
 			return {
 				available: false,
 				reason: 'format',
-			};
-		}
-
-		const exist = await countVerifiedUserProfilesByEmailFromDatabase(drizzle, emailAddress);
-
-		if (exist !== 0) {
-			return {
-				available: false,
-				reason: 'used',
 			};
 		}
 
@@ -376,7 +386,7 @@ export function createEmailService(
 		}
 	}
 
-	return { sendEmail, validateEmailForAccount };
+	return { sendEmail, validateEmailAddress, validateEmailForAccount };
 }
 
 export type EmailService = ReturnType<typeof createEmailService>;

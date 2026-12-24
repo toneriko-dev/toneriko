@@ -11,6 +11,7 @@ import { signupPendingWithApi, signupWithApi } from '../auth/signup.js';
 import { assertApiRateLimit } from '../rate-limit.js';
 import type { EndpointRateLimit } from '../rate-limit.js';
 import {
+	emptyResponse,
 	jsonResponse,
 	signinFlowResponse,
 	signinWithPasskeyResponse,
@@ -32,7 +33,9 @@ export function registerAuthAccountRoutes(app: Hono, deps: ShellDependencies): v
 				await assertApiRateLimit(deps, 'signup', limitation, getRequestIp(c, deps.config));
 			}
 			const body = await jsonBody(c);
-			return jsonResponse(c, await signupWithApi(deps, body ?? {}));
+			const account = await signupWithApi(deps, body ?? {}, getRequestIp(c, deps.config));
+			// 確認メールを送ったときは、まだアカウントが無いので本文を返さない。
+			return account == null ? emptyResponse(c) : jsonResponse(c, account);
 		});
 	});
 
