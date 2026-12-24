@@ -119,6 +119,7 @@ import { fetchRolePolicies, fetchUserRoles, ROLES_VERSION_MEMO_KEY } from '@/cor
 import type { RolePolicyDependencies } from '@/core/role/role-policy.js';
 import { memoizeInRequest } from '@/misc/request-scope.js';
 import type { PushNotificationDependencies } from '@/core/notification/push-notification.js';
+import { isNotificationHardMuted, shouldOmitNotificationNoteBody } from '@/core/notification/note-word-mute.js';
 import { packNotification } from '@/core/notification/notification-packing.js';
 import type { NotificationsListDependencies } from '@/core/notification/notification-packing.js';
 import { deliverNotification, toXListId, xaddNotifications } from '@/core/notification/notification.js';
@@ -438,7 +439,7 @@ async function createNoteNotifications(
 		return;
 	}
 
-	const stored = accepted.map((candidate) => {
+	const items = accepted.map((candidate) => {
 		const notificationId =
 			candidate.request.idempotencyKey == null
 				? genId()
@@ -457,57 +458,109 @@ async function createNoteNotifications(
 			},
 		};
 	});
-	await xaddNotifications(
-		deps,
-		stored.map((item) => ({
-			userId: item.request.notifieeId,
-			notification: item.notification,
-		})),
-	);
 
 	const notifier = await fetchUserByIdFromDatabase(deps.db, notifierId);
-	if (notifier == null || notifier.isSuspended) {
-		return;
-	}
-	const publishable = stored.filter(
-		(item) => notifier.host == null || !item.profile?.mutedInstances.includes(notifier.host),
+	const pack = createNoteNotificationPacker(
+		deps,
+		notifier,
+		items.map((item) => item.request.extra['noteId']),
 	);
-	if (publishable.length === 0) {
-		return;
-	}
-
-	const noteIds = [
-		...new Set(
-			publishable
-				.map((item) => ('noteId' in item.notification ? item.notification.noteId : null))
-				.filter((noteId): noteId is string => typeof noteId === 'string'),
-		),
-	];
-	const fetchedNotes = await listNotesByIdsFromDatabase(deps.db, noteIds);
-	if (fetchedNotes.length === 0) {
-		return;
-	}
-	const notes = await hydrateNotificationNoteRelations(deps, fetchedNotes);
-	const notePackHint = await createPackNoteStaticHint(deps, notes);
-	const packedNotifier =
-		notePackHint.packedUsers.get(notifier.id) ?? (await packUserLite(deps, notifier).catch(() => null));
-	if (packedNotifier == null) {
-		return;
-	}
-	const packedUsers = new Map([[notifier.id, packedNotifier]]);
-	const noteSources = new Map(notes.map((note) => [note.id, note]));
 
 	const batchSize = 1000;
-	for (let offset = 0; offset < publishable.length; offset += batchSize) {
-		const batch = publishable.slice(offset, offset + batchSize);
+	for (let offset = 0; offset < items.length; offset += batchSize) {
+		const batch = items.slice(offset, offset + batchSize);
+		// 一覧・配信・Push・未読のどれにも出さないよう、ハードワードミュートは保存の前に判定する。
+		const packedById = await pack(batch.filter((item) => (item.profile?.hardMutedWords.length ?? 0) > 0));
+		const stored = batch.filter((item) => {
+			const note = packedById.get(item.notification.id)?.['note'] as Packed<'Note'> | undefined;
+			return note == null || item.profile == null || !isNotificationHardMuted(note, item.profile);
+		});
+		await xaddNotifications(
+			deps,
+			stored.map((item) => ({
+				userId: item.request.notifieeId,
+				notification: item.notification,
+			})),
+		);
+
+		if (notifier == null || notifier.isSuspended) {
+			continue;
+		}
+		const publishable = stored.filter(
+			(item) => notifier.host == null || !item.profile?.mutedInstances.includes(notifier.host),
+		);
+		const restPackedById = await pack(publishable.filter((item) => !packedById.has(item.notification.id)));
+		await Promise.all(
+			publishable.map(async (item) => {
+				const packed = packedById.get(item.notification.id) ?? restPackedById.get(item.notification.id);
+				if (packed != null) {
+					// 保存は通知の ID から決まるストリーム ID で行う (xaddNotifications)。
+					await deliverNotification(deps, item.request.notifieeId, toXListId(item.notification.id), packed, {
+						pushDeps,
+						omitNoteBodyInPush:
+							item.profile != null && shouldOmitNotificationNoteBody(packed['note'] as Packed<'Note'>, item.profile),
+					});
+				}
+			}),
+		);
+	}
+}
+
+/**
+ * 同じ利用者によるノートの通知を、受け取る人ごとに pack する関数を返す。結果は通知の ID ごとで、pack できないものは入らない。
+ * ノートと、受け取る人によらない内容は、最初に使うときに 1 度だけ読む。
+ */
+function createNoteNotificationPacker(
+	deps: NotificationDependencies & NotificationsListDependencies,
+	notifier: MiUser | null,
+	rawNoteIds: readonly unknown[],
+) {
+	const prepare = async () => {
+		if (notifier == null) {
+			return null;
+		}
+		const noteIds = [...new Set(rawNoteIds.filter((noteId) => typeof noteId === 'string'))];
+		const fetchedNotes = await listNotesByIdsFromDatabase(deps.db, noteIds);
+		if (fetchedNotes.length === 0) {
+			return null;
+		}
+		const notes = await hydrateNotificationNoteRelations(deps, fetchedNotes);
+		const notePackHint = await createPackNoteStaticHint(deps, notes);
+		const packedNotifier =
+			notePackHint.packedUsers.get(notifier.id) ?? (await packUserLite(deps, notifier).catch(() => null));
+		if (packedNotifier == null) {
+			return null;
+		}
+		return {
+			notes,
+			notePackHint,
+			packedUsers: new Map([[notifier.id, packedNotifier]]),
+			noteSources: new Map(notes.map((note) => [note.id, note])),
+		};
+	};
+	let prepared: ReturnType<typeof prepare> | undefined;
+
+	return async (
+		items: readonly { request: NoteNotificationRequest; notification: { id: string } }[],
+	): Promise<Map<string, Record<string, unknown>>> => {
+		const packedById = new Map<string, Record<string, unknown>>();
+		if (items.length === 0) {
+			return packedById;
+		}
+		prepared ??= prepare();
+		const context = await prepared;
+		if (context == null) {
+			return packedById;
+		}
+		const { notes, notePackHint, packedUsers, noteSources } = context;
 		const notePackHintsByUserId = await createPackNoteHintsForUsers(
 			deps,
 			notes,
-			batch.map((item) => item.request.notifieeId),
+			items.map((item) => item.request.notifieeId),
 			{ staticHint: notePackHint },
 		);
 		await Promise.all(
-			batch.map(async (item) => {
+			items.map(async (item) => {
 				const packed = await packNotification(
 					deps,
 					item.notification as unknown as MiNotification,
@@ -520,14 +573,12 @@ async function createNoteNotifications(
 					},
 				);
 				if (packed != null) {
-					// 保存は通知の ID から決まるストリーム ID で行う (xaddNotifications)。
-					await deliverNotification(deps, item.request.notifieeId, toXListId(item.notification.id), packed, {
-						pushDeps,
-					});
+					packedById.set(item.notification.id, packed);
 				}
 			}),
 		);
-	}
+		return packedById;
+	};
 }
 
 export async function createNoteNotification(

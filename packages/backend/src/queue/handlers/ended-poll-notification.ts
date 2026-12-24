@@ -8,10 +8,12 @@ import { listLocalPollVoterIdsByNoteIdFromDatabase } from '@/core/note/poll-vote
 import { listUserProfilesByUserIdsFromDatabase } from '@/core/user/user-profile-store.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { EndedPollNotificationJobData } from '@/core/queue/types.js';
+import { packNote } from '@/core/note/note-packing.js';
+import { isNotificationHardMuted } from '@/core/notification/note-word-mute.js';
 import { createPollEndedNotification } from '@/core/notification/notification.js';
-import type { NotificationDependencies } from '@/core/notification/notification.js';
+import type { NotificationsListDependencies } from '@/core/notification/notification-packing.js';
 
-export type QueueEndedPollNotificationDependencies = NotificationDependencies & {
+export type QueueEndedPollNotificationDependencies = NotificationsListDependencies & {
 	db: MiDrizzleDatabase;
 };
 
@@ -35,7 +37,15 @@ export async function handleQueueEndedPollNotification(
 		await Promise.all(
 			profiles
 				.filter((profile) => profile.userHost === null)
-				.map((profile) => createPollEndedNotification(deps, profile.userId, note.id, profile)),
+				.map(async (profile) => {
+					if (profile.hardMutedWords.length > 0 && profile.userId !== note.userId) {
+						const packed = await packNote(deps, note, { id: profile.userId }, { detail: true });
+						if (isNotificationHardMuted(packed, profile)) {
+							return;
+						}
+					}
+					await createPollEndedNotification(deps, profile.userId, note.id, profile);
+				}),
 		);
 	}
 }

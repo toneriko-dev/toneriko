@@ -223,7 +223,7 @@ import MkPoll from '@/features/note/components/MkPoll.vue';
 import MkUrlPreview from '@/features/link-preview/components/MkUrlPreview.vue';
 import MkInstanceTicker from '@/features/instance/components/MkInstanceTicker.vue';
 import { pleaseLogin } from '@/features/auth/please-login.js';
-import { checkWordMute } from '@/features/note/check-word-mute.js';
+import { checkWordMuteWithRelated } from '@/features/note/check-word-mute.js';
 import { notePage } from '@/filters/note.js';
 import { userPage } from '@/filters/user.js';
 import number from '@/filters/number.js';
@@ -376,19 +376,9 @@ function checkMute(
 	checkOnly = false,
 ): (string | string[])[] | boolean | 'sensitiveMute' {
 	if (mutedWords != null) {
-		const result = checkWordMute(noteToCheck, $i, mutedWords);
-		if (Array.isArray(result)) {
-			return checkOnly ? result.length > 0 : result;
-		}
-
-		const replyResult = noteToCheck.reply && checkWordMute(noteToCheck.reply, $i, mutedWords);
-		if (Array.isArray(replyResult)) {
-			return checkOnly ? replyResult.length > 0 : replyResult;
-		}
-
-		const renoteResult = noteToCheck.renote && checkWordMute(noteToCheck.renote, $i, mutedWords);
-		if (Array.isArray(renoteResult)) {
-			return checkOnly ? renoteResult.length > 0 : renoteResult;
+		const result = checkWordMuteWithRelated(noteToCheck, $i, mutedWords);
+		if (result) {
+			return checkOnly ? true : result;
 		}
 	}
 

@@ -79,7 +79,12 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<MkTime v-if="withTime" :time="notification.createdAt" :class="$style.headerTime"/>
 		</header>
 		<div>
-			<MkA v-if="notification.type === 'reaction' || notification.type === 'reaction:grouped'" :class="$style.text" :to="notePage(notification.note)" :title="getNoteSummary(notification.note)">
+			<MkA v-if="mutedNote != null" :class="[$style.text, $style.textSub]" :to="notePage(mutedNote)">
+				<I18n :src="i18n.ts.userSaysSomething" tag="span">
+					<template #name><MkUserName :user="mutedNote.user"/></template>
+				</I18n>
+			</MkA>
+			<MkA v-else-if="notification.type === 'reaction' || notification.type === 'reaction:grouped'" :class="$style.text" :to="notePage(notification.note)" :title="getNoteSummary(notification.note)">
 				<i class="ti ti-quote" :class="$style.quote" aria-hidden="true"></i>
 				<Mfm :text="getNoteSummary(notification.note)" :plain="true" :nowrap="true" :author="notification.note.user"/>
 				<i class="ti ti-quote" :class="$style.quote" aria-hidden="true"></i>
@@ -161,10 +166,12 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import * as Misskey from 'misskey-js';
 import MkReactionIcon from '@/features/note/components/MkReactionIcon.vue';
 import MkButton from '@/components/form/MkButton.vue';
+import { checkWordMuteWithRelated } from '@/features/note/check-word-mute.js';
+import { getAppearNote } from '@/features/note/get-appear-note.js';
 import { getNoteSummary } from '@/features/note/get-note-summary.js';
 import { notePage } from '@/filters/note.js';
 import { userPage } from '@/filters/user.js';
@@ -202,6 +209,15 @@ const exportEntityName = {
 	note: i18n.ts.notes,
 	userList: i18n.ts.lists,
 } as const satisfies Record<ExportCompletedNotification['exportedEntity'], string>;
+
+/** ワードミュートに合い、本文を出さないノート。 */
+const mutedNote = computed(() => {
+	if (!('note' in props.notification)) {
+		return null;
+	}
+	const note = getAppearNote(props.notification.note) ?? props.notification.note;
+	return checkWordMuteWithRelated(note, $i, [...$i.mutedWords, ...$i.hardMutedWords]) ? note : null;
+});
 
 const followRequestDone = ref(false);
 

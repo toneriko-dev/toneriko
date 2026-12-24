@@ -41,10 +41,10 @@ describe('hono-queue-ended-poll-notification', () => {
 					throw new Error('push must not be sent while the service worker is disabled');
 				},
 			},
-			publishMainStream: (userId, type) => {
+			publishMainStream: (userId: string, type: string) => {
 				publishedNotifications.push({ userId, type });
 			},
-		};
+		} as unknown as QueueEndedPollNotificationDependencies;
 	});
 
 	afterAll(async () => {

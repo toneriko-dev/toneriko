@@ -266,10 +266,12 @@ export async function deliverNotification(
 	userId: MiUser['id'],
 	redisId: string,
 	packed: PushNotificationsTypes['notification'],
-	options: { delayUnread?: boolean; pushDeps?: PushNotificationDependencies } = {},
+	options: { delayUnread?: boolean; pushDeps?: PushNotificationDependencies; omitNoteBodyInPush?: boolean } = {},
 ): Promise<void> {
 	deps.publishMainStream?.(userId, 'notification', packed);
-	void pushSwNotification(options.pushDeps ?? deps, userId, 'notification', packed);
+	void pushSwNotification(options.pushDeps ?? deps, userId, 'notification', packed, {
+		omitNoteBody: options.omitNoteBodyInPush ?? false,
+	});
 	if (options.delayUnread === false) {
 		const latestReadNotificationId = await deps.redis.get(`latestReadNotification:${userId}`);
 		if (latestReadNotificationId && latestReadNotificationId >= redisId) return;

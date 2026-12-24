@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, test } from 'vitest';
-import { checkWordMute } from '@/features/note/check-word-mute.js';
+import { checkWordMute, checkWordMuteWithRelated } from '@/features/note/check-word-mute.js';
 
 function note(text: string) {
 	return { userId: 'other', text, cw: null } as any;
@@ -27,5 +27,13 @@ describe('checkWordMute', () => {
 	test('does not mute the current user or empty notes', () => {
 		expect(checkWordMute(note('blocked'), { id: 'other' } as any, [['blocked']])).toBe(false);
 		expect(checkWordMute(note(''), null, [['blocked']])).toBe(false);
+	});
+
+	test('checks the replied and quoted notes as well', () => {
+		const related = note('cat');
+		const check = (value: object) => checkWordMuteWithRelated({ ...note('plain'), ...value }, null, [['cat']]);
+		expect(check({ reply: related })).toEqual([['cat']]);
+		expect(check({ renote: related })).toEqual([['cat']]);
+		expect(check({ reply: note('plain'), renote: null })).toBe(false);
 	});
 });
