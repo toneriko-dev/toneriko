@@ -17,7 +17,7 @@ import {
 	userList,
 } from '../utils.js';
 import type * as misskey from 'misskey-js';
-import { DEFAULT_POLICIES, openTestDatabase, updateAntennaInDatabase } from '../fixtures.js';
+import { DEFAULT_POLICIES, openTestDatabase, updateAntennaInDatabase, updateUserInDatabase } from '../fixtures.js';
 import type { TestDatabase } from '../fixtures.js';
 
 const compareBy =
@@ -57,8 +57,6 @@ describe('アンテナ', () => {
 	let userLocking: User;
 	let userSilenced: User;
 	let userSuspended: User;
-	let userDeletedBySelf: User;
-	let userDeletedByAdmin: User;
 	let userFollowingAlice: User;
 	let userFollowedByAlice: User;
 	let userBlockingAlice: User;
@@ -104,12 +102,6 @@ describe('アンテナ', () => {
 				user: userSuspended,
 			});
 			await api('admin/suspend-user', { userId: userSuspended.id }, root);
-			userDeletedBySelf = await signup({ username: 'userDeletedBySelf', password: 'userDeletedBySelf' });
-			await post(userDeletedBySelf, { text: 'test' });
-			await api('i/delete-account', { password: 'userDeletedBySelf' }, userDeletedBySelf);
-			userDeletedByAdmin = await signup({ username: 'userDeletedByAdmin' });
-			await post(userDeletedByAdmin, { text: 'test' });
-			await api('admin/delete-account', { userId: userDeletedByAdmin.id }, root);
 			userFollowedByAlice = await signup({ username: 'userFollowedByAlice' });
 			await post(userFollowedByAlice, { text: 'test' });
 			await api('following/create', { userId: userFollowedByAlice.id }, alice);
@@ -462,6 +454,27 @@ describe('アンテナ', () => {
 			return await successfulApiCall({ endpoint: 'antennas/notes', parameters: { antennaId }, user });
 		};
 
+		test('を取得でき、削除の処理中のユーザーのノートも含まれること。', async () => {
+			const keyword = 'deleting-user-note';
+			const user = await signup();
+			const antenna = await successfulApiCall({
+				endpoint: 'antennas/create',
+				parameters: { ...defaultParam, keywords: [[keyword]] },
+				user: alice,
+			});
+			const note = await post(user, { text: keyword });
+			await waitForAntennaNotes(alice, antenna.id, 1);
+			// 実際の削除ではノートも順に消えるため、処理中の状態だけを作る。
+			await updateUserInDatabase(database, user.id, { isDeleted: true });
+
+			const response = await successfulApiCall({
+				endpoint: 'antennas/notes',
+				parameters: { antennaId: antenna.id },
+				user: alice,
+			});
+			expect(response.map(({ id }) => id)).toStrictEqual([note.id]);
+		});
+
 		test('を取得できること。', async () => {
 			const keyword = 'キーワード';
 			await post(bob, { text: `test ${keyword} beforehand` });
@@ -696,14 +709,6 @@ describe('アンテナ', () => {
 				label: 'サイレンスのノートも含まれる',
 				parameters: () => ({}),
 				posts: [{ note: (): Promise<Note> => post(userSilenced, { text: `${keyword}` }), included: true }],
-			},
-			{
-				label: '削除ユーザーのノートも含まれる',
-				parameters: () => ({}),
-				posts: [
-					{ note: (): Promise<Note> => post(userDeletedBySelf, { text: `${keyword}` }), included: true },
-					{ note: (): Promise<Note> => post(userDeletedByAdmin, { text: `${keyword}` }), included: true },
-				],
 			},
 			{
 				label: 'ユーザー指定で',
