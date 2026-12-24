@@ -10,7 +10,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 	</template>
 
 	<template v-if="column.channelId">
-		<div style="padding: 8px; text-align: center;">
+		<MkInfo v-if="fixedPostForm === 'archived'" warn>{{ i18n.ts.thisChannelArchived }}</MkInfo>
+		<!-- 列が並ぶデッキでは、開いた列のフォームが入力中の場所からフォーカスを奪わないように、自動フォーカスしない。 -->
+		<MkPostForm v-else-if="fixedPostForm === 'show' && channel != null" :key="channel.id" :class="$style.postForm" :channel="channel" fixed :autofocus="false"/>
+		<div v-else-if="fixedPostForm === 'off'" style="padding: 8px; text-align: center;">
 			<MkButton primary gradate rounded inline small @click="post"><i class="ti ti-pencil"></i></MkButton>
 		</div>
 		<MkStreamingNotesTimeline ref="timeline" src="channel" :channel="column.channelId"/>
@@ -20,18 +23,21 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <script lang="ts" setup>
 import type { Column, SoundStore } from '@/preferences/def.js';
-import { onMounted, ref, shallowRef, watch, useTemplateRef } from 'vue';
+import { computed, onMounted, ref, shallowRef, watch, useTemplateRef } from 'vue';
 import * as Misskey from 'misskey-js';
 import XColumn from './column.vue';
 import type { MenuItem } from '@/types/menu.js';
 import { updateColumn } from '@/deck.js';
 import MkStreamingNotesTimeline from '@/features/note/components/MkStreamingNotesTimeline.vue';
 import MkButton from '@/components/form/MkButton.vue';
+import MkInfo from '@/components/display/MkInfo.vue';
+import MkPostForm from '@/features/post-composer/components/MkPostForm.vue';
 import { post as openPostForm } from '@/features/post-composer/post.js';
 import * as os from '@/os.js';
 import { favoritedChannelsCache } from '@/query/account-caches.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { i18n } from '@/i18n.js';
+import { prefer } from '@/preferences.js';
 import { soundSettingsButton } from '@/ui/deck/tl-note-notification.js';
 
 const props = defineProps<{
@@ -42,6 +48,45 @@ const props = defineProps<{
 const timeline = useTemplateRef('timeline');
 const channel = shallowRef<Misskey.entities.Channel>();
 const soundSetting = ref<SoundStore>(props.column.soundSetting ?? { type: null, volume: 1 });
+
+const channelLoadFailed = ref(false);
+
+/** off のときは、押すと投稿画面を開くボタンを出す。チャンネルを読み込めなかったときも、投稿の手段を残す。 */
+const fixedPostForm = computed((): 'off' | 'loading' | 'show' | 'archived' => {
+	if (!prefer.showFixedPostFormInChannel || channelLoadFailed.value) {
+		return 'off';
+	}
+	if (channel.value == null || channel.value.id !== props.column.channelId) {
+		return 'loading';
+	}
+	return channel.value.isArchived ? 'archived' : 'show';
+});
+
+watch(
+	[() => props.column.channelId, () => prefer.showFixedPostFormInChannel],
+	async ([channelId, showForm], _old, onCleanup) => {
+		channelLoadFailed.value = false;
+		if (channelId == null || !showForm || channel.value?.id === channelId) {
+			return;
+		}
+		let stale = false;
+		onCleanup(() => {
+			stale = true;
+		});
+		try {
+			const loaded = await misskeyApi('channels/show', { channelId });
+			if (!stale) {
+				channel.value = loaded;
+			}
+		} catch (err) {
+			if (!stale) {
+				console.error(err);
+				channelLoadFailed.value = true;
+			}
+		}
+	},
+	{ immediate: true },
+);
 
 onMounted(() => {
 	if (props.column.channelId == null) {
@@ -109,3 +154,9 @@ const menu: MenuItem[] = [
 	},
 ];
 </script>
+
+<style lang="scss" module>
+.postForm {
+	border-bottom: solid 0.5px var(--MI_THEME-divider);
+}
+</style>
