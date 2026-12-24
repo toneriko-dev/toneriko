@@ -26,6 +26,9 @@ import { misskeyApi } from '@/utility/misskey-api.js';
 import { definePage } from '@/page.js';
 import { i18n } from '@/i18n.js';
 import { useRouter } from '@/composables/useRouter.js';
+import type { PageHeaderItem } from '@/types/page-header.js';
+import { antennasCache } from '@/query/account-caches.js';
+import { openTimelineSwitchMenu } from '@/utility/timeline-switch-menu.js';
 
 const router = useRouter();
 
@@ -52,11 +55,30 @@ watch(() => props.antennaId, async () => {
 	});
 }, { immediate: true });
 
-const headerActions = computed(() => antenna.value ? [{
-	icon: 'ti ti-settings',
-	text: i18n.ts.settings,
-	handler: settings,
-}] : []);
+function openSwitchMenu(ev: PointerEvent) {
+	void openTimelineSwitchMenu(ev, {
+		fetchEntries: () => antennasCache.fetch(),
+		currentId: props.antennaId,
+		onSelect: (antennaId) => router.push('/timeline/antenna/:antennaId', { params: { antennaId } }),
+		manage: { text: i18n.ts.manageAntennas, action: () => router.push('/my/antennas') },
+	});
+}
+
+const headerActions = computed(() => {
+	const actions: PageHeaderItem[] = [{
+		icon: 'ti ti-switch-horizontal',
+		text: i18n.ts.switch,
+		handler: openSwitchMenu,
+	}];
+	if (antenna.value) {
+		actions.push({
+			icon: 'ti ti-settings',
+			text: i18n.ts.settings,
+			handler: settings,
+		});
+	}
+	return actions;
+});
 
 const headerTabs = computed(() => []);
 
