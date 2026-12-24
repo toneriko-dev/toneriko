@@ -14,9 +14,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<MkLoading v-if="fetching || !iframeLoaded"/>
 		<div v-if="!fetching && player?.url != null" class="player">
 			<iframe
-				:src="transformPlayerUrl(player.url)"
+				:src="transformPlayerUrl(player.url, prefer.autoplayUrlPreviewPlayer)"
 				:title="title ?? player.url"
-				:allow="player.allow.join('; ')"
+				:allow="playerAllowAttribute(player.allow, prefer.autoplayUrlPreviewPlayer)"
+				referrerpolicy="strict-origin-when-cross-origin"
 				allowfullscreen
 				:style="{ border: 0, opacity: iframeLoaded ? 1 : 0, transition: 'opacity 0.3s' }"
 				@load="onFrameLoad"
@@ -31,7 +32,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 import { ref } from 'vue';
 import { versatileLang } from '@/shared/utility/intl-const.js';
 import MkWindow from '@/components/overlay/MkWindow.vue';
-import { transformPlayerUrl } from '@/features/link-preview/url-preview.js';
+import { playerAllowAttribute, transformPlayerUrl } from '@/features/link-preview/url-preview.js';
+import { prefer } from '@/preferences.js';
 import type { UrlPreviewSummary } from 'misskey-js/entities.js';
 
 const props = defineProps<{

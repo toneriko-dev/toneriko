@@ -42,6 +42,7 @@ export type TestPreferenceReactive = Record<string, Ref<unknown>> & {
 export const preferReactive = shallowReactive<TestPreferenceReactive>({
 	dataSaver: ref({ media: false, avatar: false, urlPreview: false, code: false }),
 	mutingEmojis: ref([]),
+	autoplayUrlPreviewPlayer: ref(true),
 });
 
 export const preferState = new Proxy({} as TestPreferenceState, {

@@ -445,6 +445,12 @@ export const PREF_DEF = definePreferences({
 	enablePullToRefresh: {
 		default: true,
 	},
+	autoplayUrlPreviewPlayer: {
+		default: true,
+	},
+	expandUrlPreviewPlayer: {
+		default: false,
+	},
 	useNativeUiForVideoAudioPlayer: {
 		default: false,
 	},

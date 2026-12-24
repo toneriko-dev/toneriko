@@ -366,6 +366,23 @@ SPDX-License-Identifier: AGPL-3.0-only
 									</MkSelect>
 								</MkPreferenceContainer>
 							</SearchMarker>
+
+							<SearchMarker :keywords="['url', 'link', 'preview', 'player', 'video', 'youtube', 'autoplay']">
+								<MkPreferenceContainer k="autoplayUrlPreviewPlayer">
+									<MkSwitch v-model="autoplayUrlPreviewPlayer">
+										<template #label><SearchLabel>{{ i18n.ts.autoplayUrlPreviewPlayer }}</SearchLabel></template>
+									</MkSwitch>
+								</MkPreferenceContainer>
+							</SearchMarker>
+
+							<SearchMarker :keywords="['url', 'link', 'preview', 'player', 'video', 'youtube', 'expand', 'open']">
+								<MkPreferenceContainer k="expandUrlPreviewPlayer">
+									<MkSwitch v-model="expandUrlPreviewPlayer">
+										<template #label><SearchLabel>{{ i18n.ts.expandUrlPreviewPlayer }}</SearchLabel></template>
+										<template #caption><SearchText>{{ i18n.ts.expandUrlPreviewPlayerDescription }}</SearchText></template>
+									</MkSwitch>
+								</MkPreferenceContainer>
+							</SearchMarker>
 						</div>
 					</div>
 				</MkFolder>
@@ -1002,6 +1019,8 @@ const keepScreenOn = prefer.model('keepScreenOn');
 const enableHorizontalSwipe = prefer.model('enableHorizontalSwipe');
 const showPageTabBarBottom = prefer.model('showPageTabBarBottom');
 const enablePullToRefresh = prefer.model('enablePullToRefresh');
+const autoplayUrlPreviewPlayer = prefer.model('autoplayUrlPreviewPlayer');
+const expandUrlPreviewPlayer = prefer.model('expandUrlPreviewPlayer');
 const useNativeUiForVideoAudioPlayer = prefer.model('useNativeUiForVideoAudioPlayer');
 const contextMenu = prefer.model('contextMenu');
 const menuStyle = prefer.model('menuStyle');
