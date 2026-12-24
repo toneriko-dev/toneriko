@@ -112,7 +112,7 @@ export type DbScheduleNoteDraftJobData = {
 	previousScheduledAt: number | null;
 };
 
-export type DbAccountMoveJobData = {
+type DbAccountMoveJobData = {
 	srcId: MiUser['id'];
 	dstId: MiUser['id'];
 	stage: AccountMoveStage;
