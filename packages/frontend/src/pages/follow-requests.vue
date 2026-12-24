@@ -45,7 +45,9 @@ import { definePage } from '@/page.js';
 import { $i } from '@/i.js';
 import { Paginator } from '@/utility/paginator.js';
 
-const tab = ref($i?.isLocked ? 'list' : 'sent');
+const tab = ref(
+	$i?.isLocked || $i?.followApprovalLocalSeconds || $i?.followApprovalRemoteSeconds ? 'list' : 'sent',
+);
 
 let paginator: Paginator<'following/requests/list' | 'following/requests/sent'>;
 

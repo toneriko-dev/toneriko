@@ -17,7 +17,21 @@ SPDX-License-Identifier: AGPL-3.0-only
 			</MkSwitch>
 		</SearchMarker>
 
-		<MkDisableSection :disabled="!isLocked">
+		<SearchMarker :keywords="['follow', 'lock', 'new', 'account']">
+			<MkSelect v-model="followApprovalLocalSeconds" :items="followApprovalLocalSecondsDef" @update:modelValue="save()">
+				<template #label><SearchLabel>{{ i18n.ts.followApprovalLocal }}</SearchLabel></template>
+				<template #caption><SearchText>{{ i18n.ts.followApprovalLocalDescription }}</SearchText></template>
+			</MkSelect>
+		</SearchMarker>
+
+		<SearchMarker :keywords="['follow', 'lock', 'new', 'account', 'remote']">
+			<MkSelect v-model="followApprovalRemoteSeconds" :items="followApprovalRemoteSecondsDef" @update:modelValue="save()">
+				<template #label><SearchLabel>{{ i18n.ts.followApprovalRemote }}</SearchLabel></template>
+				<template #caption><SearchText>{{ i18n.ts.followApprovalRemoteDescription }}</SearchText></template>
+			</MkSelect>
+		</SearchMarker>
+
+		<MkDisableSection :disabled="!isLocked && followApprovalLocalSeconds == null && followApprovalRemoteSeconds == null">
 			<SearchMarker :keywords="['follow', 'auto', 'accept']">
 				<MkSwitch v-model="autoAcceptFollowed" @update:modelValue="save()">
 					<template #label><SearchLabel>{{ i18n.ts.autoAcceptFollowed }}</SearchLabel></template>
@@ -235,6 +249,12 @@ const $i = ensureSignin();
 
 const isLocked = ref($i.isLocked);
 const autoAcceptFollowed = ref($i.autoAcceptFollowed);
+const { model: followApprovalLocalSeconds, def: followApprovalLocalSecondsDef } = useFollowApprovalSelect(
+	$i.followApprovalLocalSeconds,
+);
+const { model: followApprovalRemoteSeconds, def: followApprovalRemoteSecondsDef } = useFollowApprovalSelect(
+	$i.followApprovalRemoteSeconds,
+);
 const noCrawle = ref($i.noCrawle);
 const preventAiLearning = ref($i.preventAiLearning);
 const isExplorable = ref($i.isExplorable);
@@ -385,6 +405,24 @@ watch([makeNotesFollowersOnlyBefore, makeNotesHiddenBefore], () => {
 	save();
 });
 
+function useFollowApprovalSelect(seconds: number | null) {
+	const items: MkSelectItem<number | null>[] = [
+		{ label: i18n.ts.off, value: null },
+		{ label: i18n.ts.oneHour, value: 3600 },
+		{ label: i18n.ts.oneDay, value: 86_400 },
+		{ label: i18n.ts.threeDays, value: 259_200 },
+		{ label: i18n.ts.oneWeek, value: 604_800 },
+		{ label: i18n.ts.oneMonth, value: 2_592_000 },
+	];
+	// 0 もオフを表す。
+	const initialValue = seconds || null;
+	// ほかのクライアントは、選択肢に無い期間も設定できる。
+	if (!items.some((item) => 'value' in item && item.value === initialValue)) {
+		items.push({ label: i18n.ts.custom, value: initialValue });
+	}
+	return useMkSelect({ items, initialValue });
+}
+
 async function update_requireSigninToViewContents(value: boolean) {
 	if (value === true && instance.federation !== 'none') {
 		const { canceled } = await os.confirm({
@@ -404,6 +442,8 @@ function save() {
 	misskeyApi('i/update', {
 		isLocked: !!isLocked.value,
 		autoAcceptFollowed: !!autoAcceptFollowed.value,
+		followApprovalLocalSeconds: followApprovalLocalSeconds.value,
+		followApprovalRemoteSeconds: followApprovalRemoteSeconds.value,
 		noCrawle: !!noCrawle.value,
 		preventAiLearning: !!preventAiLearning.value,
 		isExplorable: !!isExplorable.value,

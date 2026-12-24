@@ -678,6 +678,22 @@ export interface Locale extends ILocale {
      */
     "autoAcceptFollowed": string;
     /**
+     * このサーバーの新しいアカウントからのフォローを承認制にする
+     */
+    "followApprovalLocal": string;
+    /**
+     * アカウントが作られてから、選んだ期間が過ぎるまでは承認が必要です。
+     */
+    "followApprovalLocalDescription": string;
+    /**
+     * ほかのサーバーの新しいアカウントからのフォローを承認制にする
+     */
+    "followApprovalRemote": string;
+    /**
+     * このサーバーが初めて見つけた日から数えます。昔からあるアカウントでも、承認が必要になることがあります。
+     */
+    "followApprovalRemoteDescription": string;
+    /**
      * アカウントを追加
      */
     "addAccount": string;

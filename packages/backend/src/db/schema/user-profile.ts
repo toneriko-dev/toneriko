@@ -4,7 +4,7 @@
  */
 
 import { sql } from 'drizzle-orm';
-import { boolean, char, index, jsonb, pgEnum, pgTable, uniqueIndex, varchar } from 'drizzle-orm/pg-core';
+import { boolean, char, index, integer, jsonb, pgEnum, pgTable, uniqueIndex, varchar } from 'drizzle-orm/pg-core';
 import type { MiUserProfile } from '@/models/UserProfile.js';
 import { user } from './user.js';
 import { page } from './page.js';
@@ -56,6 +56,8 @@ export const userProfile = pgTable(
 		password: varchar({ length: 128 }),
 		moderationNote: varchar({ length: 8192 }).default('').notNull(),
 		autoAcceptFollowed: boolean().default(false).notNull(),
+		followApprovalLocalSeconds: integer(),
+		followApprovalRemoteSeconds: integer(),
 		noCrawle: boolean().default(false).notNull(),
 		preventAiLearning: boolean().default(true).notNull(),
 		alwaysMarkNsfw: boolean().default(false).notNull(),

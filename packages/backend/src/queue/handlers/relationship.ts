@@ -11,6 +11,7 @@ import {
 	fetchBlockingByBlockerIdAndBlockeeIdFromDatabase,
 } from '@/core/user/blocking-store.js';
 import { followingExistsInDatabase, lockFollowingUserPairInDatabase } from '@/core/user/following-store.js';
+import { isNewAccountFollowApprovalRequired } from '@/core/user/follow-approval.js';
 import { hasAcceptedFollowInDatabase } from '@/core/user/follow-acceptance-store.js';
 import { IdentifiableError } from '@/misc/identifiable-error.js';
 import { omitUndefined } from '@/misc/clone.js';
@@ -118,11 +119,13 @@ async function evaluateFollow(
 	}
 
 	const followeeProfile = await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, followee.id);
+	const isNewAccount = isLocalUser(followee) && isNewAccountFollowApprovalRequired(follower, followeeProfile);
 	let approvedByFollowBack = false;
 
 	// 承認条件を確認する必要がある組み合わせでは、フォロー要求として保留する。
 	if (
 		followee.isLocked ||
+		isNewAccount ||
 		(followeeProfile.carefulBot && follower.isBot) ||
 		(isLocalUser(follower) &&
 			isRemoteUser(followee) &&
@@ -142,8 +145,8 @@ async function evaluateFollow(
 			autoAccept = approvedByFollowBack;
 		}
 
-		// 移行元からこの鍵アカウントへのフォロー関係があり、移行元・移行先の参照が一致する場合は自動承認する。
-		if (!autoAccept && followee.isLocked) {
+		// 移行元からこのアカウントへのフォロー関係があり、移行元・移行先の参照が一致する場合は自動承認する。
+		if (!autoAccept && (followee.isLocked || isNewAccount)) {
 			autoAccept = !!(await validateAlsoKnownAs(
 				deps,
 				follower,

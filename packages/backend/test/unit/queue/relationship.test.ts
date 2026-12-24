@@ -10,6 +10,7 @@ import type { RuntimeDependencies } from '@/runtime-dependencies.js';
 import {
 	createUserWithProfileAndPublickeyInDatabase,
 	fetchUserByIdOrFailFromDatabase,
+	updateUserInDatabase,
 } from '@/core/user/user-store.js';
 import {
 	createFollowingInDatabase,
@@ -20,6 +21,7 @@ import {
 	createBlockingInDatabase,
 	fetchBlockingByBlockerIdAndBlockeeIdFromDatabase,
 } from '@/core/user/blocking-store.js';
+import { handleApiFollowingCreate } from '@/server/rest/user/following.js';
 import { updateUserProfileInDatabase } from '@/core/user/user-profile-store.js';
 import { genId } from '@/misc/id/gen-id.js';
 import {
@@ -29,16 +31,16 @@ import {
 	handleQueueRelationshipUnfollow,
 } from '@/queue/handlers/relationship.js';
 import type { QueueRelationshipDependencies } from '@/queue/handlers/relationship.js';
-import type { MiUser } from '@/models/User.js';
+import type { MiLocalUser, MiUser } from '@/models/User.js';
 import type { DeliverQueue } from '@/core/queue/queues.js';
 import type { DeliverJobData } from '@/core/queue/types.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
 
 async function createTestUser(
 	deps: QueueRelationshipDependencies,
-	options: { isLocked?: boolean } = {},
+	options: { isLocked?: boolean; createdAt?: number } = {},
 ): Promise<MiUser> {
-	const id = genId();
+	const id = genId(options.createdAt);
 	return await createUserWithProfileAndPublickeyInDatabase(deps.db, {
 		user: {
 			id,
@@ -50,8 +52,12 @@ async function createTestUser(
 	});
 }
 
-async function createTestRemoteUser(deps: QueueRelationshipDependencies, host: string): Promise<MiUser> {
-	const id = genId();
+async function createTestRemoteUser(
+	deps: QueueRelationshipDependencies,
+	host: string,
+	createdAt?: number,
+): Promise<MiUser> {
+	const id = genId(createdAt);
 	return await createUserWithProfileAndPublickeyInDatabase(deps.db, {
 		user: {
 			id,
@@ -60,6 +66,8 @@ async function createTestRemoteUser(deps: QueueRelationshipDependencies, host: s
 			host,
 			uri: `https://${host}/users/${id}`,
 			inbox: `https://${host}/users/${id}/inbox`,
+			// 取得したばかりの相手は、引っ越しの確認で取り直さない。
+			lastFetchedAt: new Date(),
 		},
 		profile: { userId: id },
 	});
@@ -327,5 +335,108 @@ describe('hono-queue-relationship', () => {
 
 		const following = await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(deps.db, follower.id, followee.id);
 		expect(following).not.toBeNull();
+	});
+
+	describe('作られたばかりのアカウントからのフォローの承認制', () => {
+		const HOUR = 60 * 60 * 1000;
+		const followBy = {
+			ジョブ: async (follower: MiUser, followee: MiUser) => {
+				await handleQueueRelationshipFollow(deps, { from: follower, to: followee, silent: true });
+			},
+			API: async (follower: MiUser, followee: MiUser) => {
+				await handleApiFollowingCreate(deps, follower as MiLocalUser, { userId: followee.id });
+			},
+		};
+
+		/** フォローの結果。申請なら request、成立なら following。 */
+		async function resultOf(follower: MiUser, followee: MiUser): Promise<string[]> {
+			const [following, request] = await Promise.all([
+				fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(deps.db, follower.id, followee.id),
+				fetchFollowRequestFromDatabase(deps.db, follower.id, followee.id),
+			]);
+			return [...(following == null ? [] : ['following']), ...(request == null ? [] : ['request'])];
+		}
+
+		async function createFollowee(local: number | null, remote: number | null, autoAcceptFollowed = false) {
+			const followee = await createTestUser(deps, { createdAt: Date.now() - 100 * HOUR });
+			await updateUserProfileInDatabase(deps.db, followee.id, {
+				followApprovalLocalSeconds: local,
+				followApprovalRemoteSeconds: remote,
+				autoAcceptFollowed,
+			});
+			return followee;
+		}
+
+		test.each([
+			{ via: 'ジョブ', from: 'local', age: 1, local: 7200, remote: null, result: 'request' },
+			{ via: 'ジョブ', from: 'local', age: 3, local: 7200, remote: null, result: 'following' },
+			{ via: 'ジョブ', from: 'local', age: 1, local: null, remote: 7200, result: 'following' },
+			{ via: 'ジョブ', from: 'local', age: 0, local: 0, remote: 7200, result: 'following' },
+			{ via: 'API', from: 'local', age: 1, local: 7200, remote: null, result: 'request' },
+			{ via: 'API', from: 'local', age: 3, local: 7200, remote: null, result: 'following' },
+			{ via: 'API', from: 'local', age: 1, local: null, remote: 7200, result: 'following' },
+			{ via: 'ジョブ', from: 'remote', age: 1, local: null, remote: 7200, result: 'request' },
+			{ via: 'ジョブ', from: 'remote', age: 3, local: null, remote: 7200, result: 'following' },
+			{ via: 'ジョブ', from: 'remote', age: 1, local: 7200, remote: null, result: 'following' },
+		] as const)(
+			'$from の $age 時間前のアカウントは、期間がローカル $local 秒、リモート $remote 秒なら $result になる ($via)',
+			async ({ via, from, age, local, remote, result }) => {
+				const followee = await createFollowee(local, remote);
+				const createdAt = Date.now() - age * HOUR;
+				const follower =
+					from === 'local'
+						? await createTestUser(deps, { createdAt })
+						: await createTestRemoteUser(deps, 'new-account.example.com', createdAt);
+				await followBy[via](follower, followee);
+				expect(await resultOf(follower, followee)).toEqual([result]);
+			},
+		);
+
+		test.each(['ジョブ', 'API'] as const)(
+			'自分がフォローしている相手は、自動で承認する設定のときだけ承認する (%s)',
+			async (via) => {
+				for (const autoAcceptFollowed of [true, false]) {
+					const followee = await createFollowee(7200, null, autoAcceptFollowed);
+					const follower = await createTestUser(deps);
+					await createFollowingInDatabase(deps.db, {
+						id: genId(),
+						followerId: followee.id,
+						followeeId: follower.id,
+					});
+					await followBy[via](follower, followee);
+					expect(await resultOf(follower, followee)).toEqual([autoAcceptFollowed ? 'following' : 'request']);
+				}
+			},
+		);
+
+		test.each(['ジョブ', 'API'] as const)(
+			'引っ越す前からのフォロワーは、引っ越し先が新しくても承認する (%s)',
+			async (via) => {
+				const followee = await createFollowee(7200, null);
+				const [old, stranger] = [await createTestUser(deps), await createTestUser(deps)];
+				await createFollowingInDatabase(deps.db, { id: genId(), followerId: old.id, followeeId: followee.id });
+				for (const [source, result] of [
+					[old, 'following'],
+					[stranger, 'request'],
+				] as const) {
+					const { id } = await createTestUser(deps);
+					const uriOf = (userId: string) => `${runtime.config.instance.url}/users/${userId}`;
+					await updateUserInDatabase(deps.db, source.id, { movedToUri: uriOf(id) });
+					await updateUserInDatabase(deps.db, id, { alsoKnownAs: uriOf(source.id) });
+					const follower = await fetchUserByIdOrFailFromDatabase(deps.db, id);
+					await followBy[via](follower, followee);
+					expect(await resultOf(follower, followee)).toEqual([result]);
+				}
+			},
+		);
+
+		test('設定を変えても、成立しているフォローは残る', async () => {
+			const followee = await createFollowee(null, null);
+			const follower = await createTestRemoteUser(deps, 'new-account.example.com');
+			await followBy['ジョブ'](follower, followee);
+			await updateUserProfileInDatabase(deps.db, followee.id, { followApprovalRemoteSeconds: 7200 });
+			await followBy['ジョブ'](follower, followee);
+			expect(await resultOf(follower, followee)).toEqual(['following']);
+		});
 	});
 });

@@ -19,7 +19,11 @@ import {
 	deleteFollowRequestByIdFromDatabase,
 	fetchFollowRequestFromDatabase,
 } from '@/core/user/follow-request-store.js';
-import { fetchFollowingByFollowerIdAndFolloweeIdFromDatabase } from '@/core/user/following-store.js';
+import {
+	createFollowingInDatabase,
+	fetchFollowingByFollowerIdAndFolloweeIdFromDatabase,
+} from '@/core/user/following-store.js';
+import { updateUserProfileInDatabase } from '@/core/user/user-profile-store.js';
 import { blocking } from '@/db/schema/blocking.js';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
 import { userKeypair } from '@/db/schema/user-keypair.js';
@@ -59,8 +63,8 @@ afterAll(async () => {
 	await runtime.dispose();
 });
 
-async function createUser(remote = false) {
-	const id = genId();
+async function createUser(remote = false, createdAt?: number) {
+	const id = genId(createdAt);
 	return await createUserWithProfileAndPublickeyInDatabase(runtime.db, {
 		user: {
 			id,
@@ -292,6 +296,49 @@ test.each([
 		expect(await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(runtime.db, follower.id, followee.id)).toBeNull();
 	}
 	expect(await countScheduledAccountUpdates(runtime.db, followee.id)).toBe(0);
+});
+
+test('一括承認は、作られたばかりのアカウントの申請を残し、自動で承認する相手とほかの申請を承認する', async () => {
+	const followee = (await createUser()) as MiLocalUser;
+	await updateUserProfileInDatabase(runtime.db, followee.id, {
+		followApprovalLocalSeconds: 3600,
+		followApprovalRemoteSeconds: 7200,
+		autoAcceptFollowed: true,
+	});
+	const createdAt = Date.now() - 90 * 60 * 1000;
+	const followers = {
+		newLocal: await createUser(),
+		oldLocal: await createUser(false, createdAt),
+		newRemote: await createUser(true, createdAt),
+		followedNewRemote: await createUser(true),
+	};
+	await createFollowingInDatabase(runtime.db, {
+		id: genId(),
+		followerId: followee.id,
+		followeeId: followers.followedNewRemote.id,
+	});
+	for (const follower of Object.values(followers)) await request(follower, followee);
+
+	await expect(handleQueueAcceptAllFollowRequests(runtime, { user: { id: followee.id } })).resolves.toBe('ok');
+	const results = await Promise.all(
+		Object.entries(followers).map(async ([name, { id }]) => [
+			name,
+			(await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(runtime.db, id, followee.id)) != null,
+			(await fetchFollowRequestFromDatabase(runtime.db, id, followee.id)) != null,
+		]),
+	);
+	expect(results).toEqual([
+		['newLocal', false, true],
+		['oldLocal', true, false],
+		['newRemote', false, true],
+		['followedNewRemote', true, false],
+	]);
+
+	// 残った申請は、利用者が承認できる。
+	await acceptFollowRequest(runtime, followee, followers.newLocal);
+	expect(
+		await fetchFollowingByFollowerIdAndFolloweeIdFromDatabase(runtime.db, followers.newLocal.id, followee.id),
+	).not.toBeNull();
 });
 
 test('一括承認ジョブは削除処理中のユーザーの申請を承認しない', async () => {
