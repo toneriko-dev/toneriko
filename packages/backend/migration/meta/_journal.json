@@ -43,6 +43,13 @@
       "when": 1797994864780,
       "tag": "0005_complete_pandemic",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798108795707,
+      "tag": "0006_confused_sage",
+      "breakpoints": true
     }
   ]
 }

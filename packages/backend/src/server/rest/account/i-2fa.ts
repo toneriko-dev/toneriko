@@ -18,6 +18,7 @@ import {
 	updateUserSecurityKeyNameByIdInDatabase,
 } from '@/core/account/user-security-key-store.js';
 import {
+	enableTwoFactorInDatabase,
 	fetchUserProfileByUserIdFromDatabase,
 	fetchUserProfileByUserIdOrFailFromDatabase,
 	updateUserProfileInDatabase,
@@ -66,6 +67,15 @@ async function assertTwoFactorAuthenticated(
 	} catch {
 		throw twoFactorAuthenticationFailedError(errorId);
 	}
+}
+
+function twoFactorNotStartedError(): ApiError {
+	return new ApiError({
+		status: 400,
+		message: 'Two-factor authentication setup has not been started.',
+		code: 'TWO_FACTOR_NOT_STARTED',
+		id: '43f195f1-ac52-4429-821b-781d3323cc28',
+	});
 }
 
 function incorrectPasswordError(id: string): ApiError {
@@ -132,12 +142,7 @@ export async function handleApiI2faDone(
 	const profile = await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, me.id);
 
 	if (profile.twoFactorTempSecret == null) {
-		throw new ApiError({
-			status: 400,
-			message: 'Two-factor authentication setup has not been started.',
-			code: 'TWO_FACTOR_NOT_STARTED',
-			id: '43f195f1-ac52-4429-821b-781d3323cc28',
-		});
+		throw twoFactorNotStartedError();
 	}
 
 	if (!(await deps.userAuthService.validateOtp(profile.userId, profile.twoFactorTempSecret, token))) {
@@ -146,11 +151,9 @@ export async function handleApiI2faDone(
 
 	const backupCodes = Array.from({ length: 5 }, () => new OTPAuth.Secret().base32);
 
-	await updateUserProfileInDatabase(deps.db, me.id, {
-		twoFactorSecret: profile.twoFactorTempSecret,
-		twoFactorBackupSecret: backupCodes,
-		twoFactorEnabled: true,
-	});
+	if (!(await enableTwoFactorInDatabase(deps.db, me.id, profile.twoFactorTempSecret, backupCodes))) {
+		throw twoFactorNotStartedError();
+	}
 
 	await publishMeUpdated(deps, me);
 
@@ -312,6 +315,7 @@ export async function handleApiI2faUnregister(
 
 	await updateUserProfileInDatabase(deps.db, me.id, {
 		twoFactorSecret: null,
+		twoFactorTempSecret: null,
 		twoFactorBackupSecret: null,
 		twoFactorEnabled: false,
 		usePasswordLessLogin: false,

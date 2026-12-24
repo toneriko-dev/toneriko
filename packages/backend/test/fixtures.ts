@@ -286,6 +286,7 @@ export const fetchUserProfileByUserIdOrFailFromDatabase = bindDatabaseOperation(
 	UserProfileStore.fetchUserProfileByUserIdOrFailFromDatabase,
 );
 export const updateUserProfileInDatabase = bindDatabaseOperation(UserProfileStore.updateUserProfileInDatabase);
+export const unsetUserMfaInDatabase = bindDatabaseOperation(UserProfileStore.unsetUserMfaInDatabase);
 export const createUserSecurityKeyInDatabase = bindDatabaseOperation(
 	UserSecurityKeyStore.createUserSecurityKeyInDatabase,
 );

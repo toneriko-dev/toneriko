@@ -93,7 +93,7 @@ export async function handleApiSigninWithPasskey(
 
 	const user = await fetchLocalUserByIdFromDatabase(deps.db, authorizedUserId);
 
-	if (user == null) {
+	if (user == null || user.isDeleted) {
 		return passkeySigninError(403, '652f899f-66d4-490e-993e-6606c8ec04c3');
 	}
 
