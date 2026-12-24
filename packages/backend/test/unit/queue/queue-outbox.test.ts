@@ -478,6 +478,131 @@ describe('queue outbox', () => {
 		}
 	});
 
+	describe('発行済みの DB ジョブの照合', () => {
+		async function publishFanout(count = 1) {
+			const ids: string[] = [];
+			for (let index = 0; index < count; index++) {
+				ids.push(
+					await enqueueDbJobInOutbox(
+						runtime.db,
+						'notePostCreate',
+						{ noteId: genId(), stage: 'fanout', silent: false, mentionedUserIds: [], reply: null, renote: null },
+						{ removeOnComplete: true },
+					),
+				);
+			}
+			await dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+			await runtime.db
+				.update(queueOutbox)
+				.set({ availableAt: new Date(0) })
+				.where(inArray(queueOutbox.id, ids));
+			return ids;
+		}
+
+		async function cleanUp(ids: string[]) {
+			for (const id of ids) await runtime.dbQueue.remove(`outbox-${id}`);
+			await runtime.db.delete(queueOutbox).where(inArray(queueOutbox.id, ids));
+		}
+
+		/** 照合による queue の読み取りを止め、再開するまで待たせる。 */
+		function pauseQueueRead() {
+			const entered = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const getJob = runtime.dbQueue.getJob.bind(runtime.dbQueue);
+			const spy = vi.spyOn(runtime.dbQueue, 'getJob').mockImplementation(async (id) => {
+				const job = await getJob(id);
+				entered.resolve();
+				await resume.promise;
+				return job;
+			});
+			return { entered: entered.promise, resume: resume.resolve, restore: () => spy.mockRestore() };
+		}
+
+		test('queue の応答を待つ間もジョブは実行でき、照合は確定した結果を戻さない', async () => {
+			const ids = await publishFanout();
+			const read = pauseQueueRead();
+			let dispatching: Promise<number> | undefined;
+			let executing: Promise<void> | undefined;
+			try {
+				dispatching = dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+				await read.entered;
+				executing = runQueuedDbOutboxJob(runtime.db, `outbox-${ids[0]!}`, async () => {}, true);
+				expect(await Promise.race([executing.then(() => 'executed'), delay(3000, 'blocked')])).toBe('executed');
+				read.resume();
+				await dispatching;
+				expect(await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, ids[0]!))).toMatchObject([
+					{ state: 'completed' },
+				]);
+			} finally {
+				read.resume();
+				await Promise.allSettled([dispatching, executing]);
+				read.restore();
+				await cleanUp(ids);
+			}
+		});
+
+		test('queue の応答を待つ間に別の実行者へ移った行とジョブは変えない', async () => {
+			const ids = await publishFanout();
+			const [id] = ids as [string];
+			// 完了したまま残るジョブは、照合が消して発行し直す対象になる。
+			const worker = new Bull.Worker(QUEUE.DB, async () => {}, baseWorkerOptions(runtime.config, QUEUE.DB));
+			await runtime.dbQueue.remove(`outbox-${id}`);
+			await (runtime.dbQueue as unknown as Bull.Queue).add(
+				'notePostCreate',
+				{},
+				{ jobId: `outbox-${id}`, removeOnComplete: false },
+			);
+			await vi.waitFor(async () =>
+				expect(await (await runtime.dbQueue.getJob(`outbox-${id}`))?.getState()).toBe('completed'),
+			);
+			await worker.close();
+			const read = pauseQueueRead();
+			const successor = { leaseToken: genId(), leaseExpiresAt: new Date(Date.now() + 60_000) };
+			let dispatching: Promise<number> | undefined;
+			try {
+				dispatching = dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+				await read.entered;
+				const takeover = runtime.db.update(queueOutbox).set(successor).where(eq(queueOutbox.id, id)).returning();
+				expect(await Promise.race([takeover, delay(3000, 'blocked')])).toHaveLength(1);
+				read.resume();
+				await dispatching;
+				expect(await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, id))).toMatchObject([
+					{ state: 'reconciling', leaseToken: successor.leaseToken },
+				]);
+				read.restore();
+				expect(await runtime.dbQueue.getJob(`outbox-${id}`)).toBeDefined();
+			} finally {
+				read.resume();
+				await Promise.allSettled([dispatching]);
+				read.restore();
+				await cleanUp(ids);
+			}
+		});
+
+		test('多数の行を照合しても、queue の往復を 1 件ずつ待たない', async () => {
+			const ids = await publishFanout(20);
+			const getJob = runtime.dbQueue.getJob.bind(runtime.dbQueue);
+			let active = 0;
+			let peakActive = 0;
+			const spy = vi.spyOn(runtime.dbQueue, 'getJob').mockImplementation(async (id) => {
+				active++;
+				peakActive = Math.max(peakActive, active);
+				await delay(10);
+				active--;
+				return await getJob(id);
+			});
+			try {
+				await dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+				expect(peakActive).toBe(ids.length);
+				const rows = await runtime.db.select().from(queueOutbox).where(inArray(queueOutbox.id, ids));
+				expect(rows.map((row) => row.state)).toEqual(ids.map(() => 'published'));
+			} finally {
+				spy.mockRestore();
+				await cleanUp(ids);
+			}
+		});
+	});
+
 	test('a missing or expired execution outcome is never acknowledged as success', async () => {
 		await expect(waitForDbOutboxJob(runtime.db, runtime.dbQueue, genId())).rejects.toThrow(
 			'execution outcome is unavailable',
