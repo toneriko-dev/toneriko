@@ -1188,6 +1188,7 @@ refreshing: "リロード中"
 pullDownToRefresh: "引っ張ってリロード"
 useGroupedNotifications: "通知をグルーピング"
 emailVerificationFailedError: "メールアドレスの確認中に問題が発生しました。リンクの有効期限が切れている可能性があります。"
+emailUsedByAnotherAccount: "このメールアドレスは、すでに別のアカウントで使われています。設定で、別のメールアドレスに変えてください。"
 doReaction: "リアクションする"
 code: "コード"
 reloadRequiredToApplySettings: "設定の反映にはリロードが必要です。"
@@ -1853,6 +1854,7 @@ _signup:
   invalidEmailAddress: "このメールアドレスは使えません。"
   emailNotConfigured: "このサーバーはメールを送信できないため、登録を受け付けられません。サーバーの管理者に連絡してください。"
   emailSendFailed: "確認のメールを送れませんでした。メールアドレスを確認して、時間をおいてもう一度登録してください。"
+  emailTaken: "このメールアドレスは、すでに別のアカウントで使われています。そのアカウントでログインするか、別のメールアドレスでもう一度登録してください。"
 
 _accountDelete:
   accountDelete: "アカウントの削除"

@@ -4756,6 +4756,10 @@ export interface Locale extends ILocale {
      */
     "emailVerificationFailedError": string;
     /**
+     * このメールアドレスは、すでに別のアカウントで使われています。設定で、別のメールアドレスに変えてください。
+     */
+    "emailUsedByAnotherAccount": string;
+    /**
      * リアクションする
      */
     "doReaction": string;
@@ -7237,6 +7241,10 @@ export interface Locale extends ILocale {
          * 確認のメールを送れませんでした。メールアドレスを確認して、時間をおいてもう一度登録してください。
          */
         "emailSendFailed": string;
+        /**
+         * このメールアドレスは、すでに別のアカウントで使われています。そのアカウントでログインするか、別のメールアドレスでもう一度登録してください。
+         */
+        "emailTaken": string;
     };
     "_accountDelete": {
         /**

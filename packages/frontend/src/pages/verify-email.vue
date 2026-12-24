@@ -67,13 +67,15 @@ function submit() {
 			succeeded.value = true;
 			submitting.value = false;
 		})
-		.catch(() => {
+		.catch((err) => {
 			submitting.value = false;
 
 			os.alert({
 				type: 'error',
 				title: i18n.ts.somethingHappened,
-				text: i18n.ts.emailVerificationFailedError,
+				text: err?.code === 'USED_EMAIL_ADDRESS'
+					? i18n.ts.emailUsedByAnotherAccount
+					: i18n.ts.emailVerificationFailedError,
 			});
 		});
 }
