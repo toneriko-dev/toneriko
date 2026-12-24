@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/** 2 回目のタップをダブルタップと見なす、1 回目からの間隔 (ms) */
+export const DOUBLE_TAP_INTERVAL = 300;
+
 export function makeDoubleTapDetector(onDoubletap: (event: TouchEvent) => void) {
 	const positionThreshold = 10;
-	const durationThreshold = 300;
 
 	let lastTapTime = 0;
 	let lastTapPosition = { x: 0, y: 0 };
@@ -26,7 +28,7 @@ export function makeDoubleTapDetector(onDoubletap: (event: TouchEvent) => void) 
 			Math.abs(touch.clientY - lastTapPosition.y),
 		);
 
-		if (tapLength < durationThreshold && tapLength > 0 && positionDelta < positionThreshold) {
+		if (tapLength < DOUBLE_TAP_INTERVAL && tapLength > 0 && positionDelta < positionThreshold) {
 			onDoubletap(ev);
 			lastTapTime = 0;
 			return;
