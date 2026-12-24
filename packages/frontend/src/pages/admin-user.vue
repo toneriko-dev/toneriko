@@ -477,6 +477,7 @@ async function createAnnouncement() {
 			user: user.value,
 		},
 		{
+			done: () => announcementsPaginator.reload(),
 			closed: () => dispose(),
 		},
 	);
@@ -490,6 +491,7 @@ async function editAnnouncement(announcement: Misskey.entities.AdminAnnouncement
 			announcement,
 		},
 		{
+			done: () => announcementsPaginator.reload(),
 			closed: () => dispose(),
 		},
 	);

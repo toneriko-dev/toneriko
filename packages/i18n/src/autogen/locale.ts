@@ -6132,6 +6132,18 @@ export interface Locale extends ILocale {
          */
         "end": string;
         /**
+         * 終了日時
+         */
+        "autoArchiveAt": string;
+        /**
+         * この日時を過ぎると、お知らせは自動で終わります。空欄なら、終了するまで続きます。
+         */
+        "autoArchiveAtDescription": string;
+        /**
+         * 終了日時には、今より後の日時を指定してください。
+         */
+        "autoArchiveAtMustBeFuture": string;
+        /**
          * アクティブなお知らせが多いため、UXが低下する可能性があります。終了したお知らせはアーカイブすることを検討してください。
          */
         "tooManyActiveAnnouncementDescription": string;

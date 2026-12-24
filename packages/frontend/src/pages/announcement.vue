@@ -36,7 +36,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 					</div>
 				</div>
 				<div :class="$style.reactions">
-					<MkAnnouncementReactions :announcement="announcement" :readonly="!announcement.isActive" @updated="(updated) => { announcement = updated; }"/>
+					<MkAnnouncementReactions :announcement="announcement" :readonly="!isAnnouncementActive(announcement, now)" @updated="(updated) => { announcement = updated; }"/>
 				</div>
 				<div v-if="$i && !announcement.silence && !announcement.isRead" :class="$style.footer">
 					<MkButton primary @click="read(announcement)"><i class="ti ti-check"></i> {{ i18n.ts.gotIt }}</MkButton>
@@ -54,6 +54,8 @@ import { ref, computed, watch } from 'vue';
 import * as Misskey from 'misskey-js';
 import MkButton from '@/components/form/MkButton.vue';
 import MkAnnouncementReactions from '@/features/announcement/components/MkAnnouncementReactions.vue';
+import { isAnnouncementActive } from '@/features/announcement/auto-archive.js';
+import { useLowresTime } from '@/composables/useLowresTime.js';
 import * as os from '@/os.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { i18n } from '@/i18n.js';
@@ -68,6 +70,7 @@ const props = defineProps<{
 
 const announcement = ref<Misskey.entities.Announcement | null>(null);
 const error = ref<unknown>(null);
+const now = useLowresTime();
 const path = computed(() => props.announcementId);
 
 function _fetch_() {

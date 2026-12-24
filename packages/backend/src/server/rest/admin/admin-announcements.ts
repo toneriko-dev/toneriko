@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import type { endpointMetas as adminContracts } from '@/server/rest/contracts/admin.js';
+import type { ContractErrors } from '../endpoint-contract.js';
 import type { Params } from '../validation.js';
 import { z } from 'zod';
 import type { Config } from '@/config.js';
@@ -16,6 +18,7 @@ import { countAnnouncementReadsByAnnouncementIdsFromDatabase } from '@/core/anno
 import { omitUndefined } from '@/misc/clone.js';
 import {
 	fetchAnnouncementByIdFromDatabase,
+	isAnnouncementActive,
 	listAnnouncementsForAdminFromDatabase,
 } from '@/core/announcement/announcement-store.js';
 import { logModerationEventInDatabase } from '@/core/moderation/moderation-log-logic.js';
@@ -38,6 +41,14 @@ export type AdminAnnouncementDependencies = {
 	publishBroadcastStream?: BroadcastStreamPublisher;
 };
 
+// 上限は Date が表せる最大の時刻。
+const autoArchiveAtSchema = z
+	.int()
+	.min(0)
+	.max(8_640_000_000_000_000)
+	.nullable()
+	.describe('Time (in epoch milliseconds) at which the announcement ends automatically.');
+
 export const adminAnnouncementsCreateParamDef = z.object({
 	title: z.string().min(1),
 	text: z.string().min(1),
@@ -48,6 +59,7 @@ export const adminAnnouncementsCreateParamDef = z.object({
 	silence: z.boolean().default(false),
 	needConfirmationToRead: z.boolean().default(false),
 	userId: misskeyId().nullable().default(null),
+	autoArchiveAt: autoArchiveAtSchema.default(null),
 });
 
 export const adminAnnouncementsDeleteParamDef = z.object({
@@ -72,6 +84,7 @@ export const adminAnnouncementsUpdateParamDef = z.object({
 	silence: z.boolean().optional(),
 	needConfirmationToRead: z.boolean().optional(),
 	isActive: z.boolean().optional(),
+	autoArchiveAt: autoArchiveAtSchema.optional(),
 });
 
 function noSuchAnnouncementError(id: string): ApiError {
@@ -81,6 +94,14 @@ function noSuchAnnouncementError(id: string): ApiError {
 		code: 'NO_SUCH_ANNOUNCEMENT',
 		id,
 	});
+}
+
+function toAutoArchiveAt(time: number | null, invalidAutoArchiveAt: () => ApiError): Date | null {
+	// お知らせは作成と同時に始まるので、終了日時は今より後でなければならない。
+	if (time != null && time <= Date.now()) {
+		throw invalidAutoArchiveAt();
+	}
+	return time == null ? null : new Date(time);
 }
 
 export function packAnnouncement(
@@ -100,7 +121,8 @@ export function packAnnouncement(
 		forYou: announcement.userId === me?.id,
 		needConfirmationToRead: announcement.needConfirmationToRead,
 		silence: announcement.silence,
-		isActive: announcement.isActive,
+		isActive: isAnnouncementActive(announcement),
+		autoArchiveAt: announcement.autoArchiveAt?.toISOString() ?? null,
 		isRead: announcement.isRead !== null ? announcement.isRead : undefined,
 		// SSR とお知らせ作成直後の配信はリアクションを読まないので、渡されなければ空。
 		reactions: announcement.reactions ?? {},
@@ -117,7 +139,8 @@ function packAdminAnnouncement(config: Config, announcement: MiAnnouncement, rea
 		imageUrl: announcement.imageUrl,
 		icon: announcement.icon,
 		display: announcement.display,
-		isActive: announcement.isActive,
+		isActive: isAnnouncementActive(announcement),
+		autoArchiveAt: announcement.autoArchiveAt?.toISOString() ?? null,
 		forExistingUsers: announcement.forExistingUsers,
 		silence: announcement.silence,
 		needConfirmationToRead: announcement.needConfirmationToRead,
@@ -130,6 +153,7 @@ export async function handleApiAdminAnnouncementsCreate(
 	deps: AdminAnnouncementDependencies,
 	me: MiLocalUser,
 	params: Params<typeof adminAnnouncementsCreateParamDef>,
+	errors: ContractErrors<(typeof adminContracts)['admin/announcements/create']>,
 ): Promise<Packed<'Announcement'>> {
 	const { packed } = await createAnnouncementWithSideEffects(
 		{
@@ -151,6 +175,7 @@ export async function handleApiAdminAnnouncementsCreate(
 			silence: params.silence,
 			needConfirmationToRead: params.needConfirmationToRead,
 			userId: params.userId,
+			autoArchiveAt: toAutoArchiveAt(params.autoArchiveAt, errors.invalidAutoArchiveAt),
 		} as AnnouncementCreateValues,
 		me,
 	);
@@ -206,12 +231,19 @@ export async function handleApiAdminAnnouncementsUpdate(
 	deps: AdminAnnouncementDependencies,
 	me: MiLocalUser,
 	params: Params<typeof adminAnnouncementsUpdateParamDef>,
+	errors: ContractErrors<(typeof adminContracts)['admin/announcements/update']>,
 ): Promise<void> {
 	const announcement = await fetchAnnouncementByIdFromDatabase(deps.db, params.id);
 
 	if (announcement == null) {
 		throw noSuchAnnouncementError('d3aae5a7-6372-4cb4-b61c-f511ffc2d7cc');
 	}
+
+	// 終わったお知らせの内容を直せるように、保存済みの終了日時はそのまま受け付ける。
+	const autoArchiveAt =
+		params.autoArchiveAt === undefined || params.autoArchiveAt === (announcement.autoArchiveAt?.getTime() ?? null)
+			? undefined
+			: toAutoArchiveAt(params.autoArchiveAt, errors.invalidAutoArchiveAt);
 
 	await updateAnnouncementWithModerationLog(
 		{
@@ -229,6 +261,7 @@ export async function handleApiAdminAnnouncementsUpdate(
 			silence: params.silence,
 			needConfirmationToRead: params.needConfirmationToRead,
 			isActive: params.isActive,
+			autoArchiveAt,
 		} as AnnouncementUpdateValues,
 		me,
 	);

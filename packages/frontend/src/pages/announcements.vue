@@ -36,9 +36,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 						</MkA>
 					</div>
 					<div :class="$style.reactions">
-						<MkAnnouncementReactions :announcement="announcement" :readonly="tab === 'past'" @updated="(updated) => paginator.updateItem(updated.id, () => updated)"/>
+						<MkAnnouncementReactions :announcement="announcement" :readonly="!isAnnouncementActive(announcement, now)" @updated="(updated) => paginator.updateItem(updated.id, () => updated)"/>
 					</div>
-					<div v-if="tab !== 'past' && $i != null && !announcement.silence && !announcement.isRead" :class="$style.footer">
+					<div v-if="isAnnouncementActive(announcement, now) && $i != null && !announcement.silence && !announcement.isRead" :class="$style.footer">
 						<MkButton primary @click="read(announcement)"><i class="ti ti-check" aria-hidden="true"></i> {{ i18n.ts.gotIt }}</MkButton>
 					</div>
 				</section>
@@ -55,6 +55,8 @@ import MkPagination from '@/components/layout/MkPagination.vue';
 import MkButton from '@/components/form/MkButton.vue';
 import MkInfo from '@/components/display/MkInfo.vue';
 import MkAnnouncementReactions from '@/features/announcement/components/MkAnnouncementReactions.vue';
+import { isAnnouncementActive } from '@/features/announcement/auto-archive.js';
+import { useLowresTime } from '@/composables/useLowresTime.js';
 import * as os from '@/os.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { i18n } from '@/i18n.js';
@@ -73,6 +75,7 @@ const paginator = markRaw(
 );
 
 const tab = ref('current');
+const now = useLowresTime();
 
 async function read(target: Misskey.entities.Announcement) {
 	if ($i == null) {

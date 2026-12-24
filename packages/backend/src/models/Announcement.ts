@@ -23,7 +23,11 @@ export class MiAnnouncement {
 
 	public needConfirmationToRead: boolean;
 
+	/** 管理者が終了していなければ true。終了日時を過ぎたかは含まないので、判定には isAnnouncementActive を使う。 */
 	public isActive: boolean;
+
+	/** お知らせを自動で終える日時。null なら自動では終えない。 */
+	public autoArchiveAt: Date | null;
 
 	public forExistingUsers: boolean;
 
