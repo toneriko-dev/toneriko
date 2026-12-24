@@ -3290,6 +3290,18 @@ describe('durable delivery', () => {
 				delivered: [],
 			},
 			{
+				name: '新しいアカウントのフォローを承認制にした利用者には申請になる',
+				change: (local: MiUser) => async (db: RuntimeDependencies['db']) => {
+					await db
+						.update(userProfile)
+						.set({ followApprovalRemoteSeconds: 3600 })
+						.where(eq(userProfile.userId, local.id));
+				},
+				value: 'ok: follow request created',
+				expected: { ...none, request: true },
+				delivered: [],
+			},
+			{
 				name: 'bot のフォローを承認制にしている利用者には、bot なら申請になる',
 				change: (_local: MiUser, remote: MiUser) => becomeBot(remote),
 				value: 'ok: follow request created',

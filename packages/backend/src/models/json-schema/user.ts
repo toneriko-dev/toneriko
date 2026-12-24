@@ -632,6 +632,16 @@ export const packedMeDetailedOnlySchema = {
 			nullable: false,
 			optional: false,
 		},
+		followApprovalLocalSeconds: {
+			type: 'integer',
+			nullable: true,
+			optional: false,
+		},
+		followApprovalRemoteSeconds: {
+			type: 'integer',
+			nullable: true,
+			optional: false,
+		},
 		noCrawle: {
 			type: 'boolean',
 			nullable: false,

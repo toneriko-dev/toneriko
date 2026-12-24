@@ -130,6 +130,8 @@ describe('ユーザー', () => {
 			autoSensitive: user.autoSensitive,
 			carefulBot: user.carefulBot,
 			autoAcceptFollowed: user.autoAcceptFollowed,
+			followApprovalLocalSeconds: user.followApprovalLocalSeconds,
+			followApprovalRemoteSeconds: user.followApprovalRemoteSeconds,
 			noCrawle: user.noCrawle,
 			preventAiLearning: user.preventAiLearning,
 			isExplorable: user.isExplorable,
@@ -405,6 +407,8 @@ describe('ユーザー', () => {
 		expect(response.autoSensitive).toBe(false);
 		expect(response.carefulBot).toBe(false);
 		expect(response.autoAcceptFollowed).toBe(true);
+		expect(response.followApprovalLocalSeconds).toBeNull();
+		expect(response.followApprovalRemoteSeconds).toBeNull();
 		expect(response.noCrawle).toBe(false);
 		expect(response.preventAiLearning).toBe(true);
 		expect(response.isExplorable).toBe(true);
@@ -478,6 +482,8 @@ describe('ユーザー', () => {
 		{ parameters: () => ({ publicReactions: true }) },
 		{ parameters: () => ({ autoAcceptFollowed: true }) },
 		{ parameters: () => ({ autoAcceptFollowed: false }) },
+		{ parameters: () => ({ followApprovalLocalSeconds: 604800, followApprovalRemoteSeconds: 2592000 }) },
+		{ parameters: () => ({ followApprovalLocalSeconds: null, followApprovalRemoteSeconds: 0 }) },
 		{ parameters: () => ({ noCrawle: true }) },
 		{ parameters: () => ({ noCrawle: false }) },
 		{ parameters: () => ({ preventAiLearning: false }) },

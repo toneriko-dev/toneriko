@@ -216,6 +216,8 @@ const parameterCases: Record<
 	publicReactions: { value: false, reaches: 'none' },
 	carefulBot: { value: true, reaches: 'none' },
 	autoAcceptFollowed: { value: false, reaches: 'none' },
+	followApprovalLocalSeconds: { value: 3600, reaches: 'none' },
+	followApprovalRemoteSeconds: { value: 3600, reaches: 'none' },
 	noCrawle: { value: true, reaches: 'none' },
 	preventAiLearning: { value: false, reaches: 'none' },
 	requireSigninToViewContents: { value: true, reaches: 'actor' },
