@@ -93,3 +93,18 @@ export function checkWordMuteWithRelated(
 	}
 	return false;
 }
+
+/** 通知の文面 (getNoteSummary) に出るノートを、返信先と引用先の奥まで見て、合うものがあるか。 */
+export function isNoteSummaryWordMuted(
+	note: Misskey.entities.Note,
+	me: Misskey.entities.UserLite | null | undefined,
+	mutedWords: (string | string[])[],
+): boolean {
+	if (note.isHidden || note.deletedAt) {
+		return false;
+	}
+	return (
+		checkWordMute(note, me, mutedWords) !== false ||
+		[note.reply, note.renote].some((related) => related != null && isNoteSummaryWordMuted(related, me, mutedWords))
+	);
+}

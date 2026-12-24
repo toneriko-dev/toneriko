@@ -170,7 +170,7 @@ import { computed, ref } from 'vue';
 import * as Misskey from 'misskey-js';
 import MkReactionIcon from '@/features/note/components/MkReactionIcon.vue';
 import MkButton from '@/components/form/MkButton.vue';
-import { checkWordMuteWithRelated } from '@/features/note/check-word-mute.js';
+import { isNoteSummaryWordMuted } from '@/features/note/check-word-mute.js';
 import { getAppearNote } from '@/features/note/get-appear-note.js';
 import { getNoteSummary } from '@/features/note/get-note-summary.js';
 import { notePage } from '@/filters/note.js';
@@ -216,7 +216,7 @@ const mutedNote = computed(() => {
 		return null;
 	}
 	const note = getAppearNote(props.notification.note) ?? props.notification.note;
-	return checkWordMuteWithRelated(note, $i, [...$i.mutedWords, ...$i.hardMutedWords]) ? note : null;
+	return isNoteSummaryWordMuted(note, $i, [...$i.mutedWords, ...$i.hardMutedWords]) ? note : null;
 });
 
 const followRequestDone = ref(false);

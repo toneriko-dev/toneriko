@@ -49,3 +49,9 @@ test('自分のノートへの通知は本文を出し、引用先が合うと�
 	const quoted = { ...note(), userId: 'other', cw: null, text: 'their dog' };
 	expect(renote({ ...mine, renoteId: 'theirs', renote: quoted })).not.toContain('their dog');
 });
+
+test('引用先の引用先が合うときも、要約を本文にも title にも出さない', () => {
+	const inner = { ...note(), userId: 'other', cw: null, text: 'deep cat' };
+	const middle = { ...note(), userId: 'other', cw: null, text: 'middle', renoteId: 'inner', renote: inner };
+	expect(renderText('note', { text: 'outer', renoteId: 'middle', renote: middle })).not.toContain('deep cat');
+});

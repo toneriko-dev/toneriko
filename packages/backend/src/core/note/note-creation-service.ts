@@ -119,7 +119,7 @@ import { fetchRolePolicies, fetchUserRoles, ROLES_VERSION_MEMO_KEY } from '@/cor
 import type { RolePolicyDependencies } from '@/core/role/role-policy.js';
 import { memoizeInRequest } from '@/misc/request-scope.js';
 import type { PushNotificationDependencies } from '@/core/notification/push-notification.js';
-import { isNotificationHardMuted, shouldOmitNotificationNoteBody } from '@/core/notification/note-word-mute.js';
+import { judgeNotificationWordMute } from '@/core/notification/note-word-mute.js';
 import { packNotification } from '@/core/notification/notification-packing.js';
 import type { NotificationsListDependencies } from '@/core/notification/notification-packing.js';
 import { deliverNotification, toXListId, xaddNotifications } from '@/core/notification/notification.js';
@@ -470,11 +470,16 @@ async function createNoteNotifications(
 	for (let offset = 0; offset < items.length; offset += batchSize) {
 		const batch = items.slice(offset, offset + batchSize);
 		// 一覧・配信・Push・未読のどれにも出さないよう、ハードワードミュートは保存の前に判定する。
-		const packedById = await pack(batch.filter((item) => (item.profile?.hardMutedWords.length ?? 0) > 0));
-		const stored = batch.filter((item) => {
-			const note = packedById.get(item.notification.id)?.['note'] as Packed<'Note'> | undefined;
-			return note == null || item.profile == null || !isNotificationHardMuted(note, item.profile);
-		});
+		const hardMuters = batch.filter((item) => (item.profile?.hardMutedWords.length ?? 0) > 0);
+		const packedById = await pack(hardMuters);
+		const judge = (item: (typeof batch)[number], packed: Record<string, unknown> | undefined) =>
+			packed == null || item.profile == null
+				? { muted: false, omitBody: false }
+				: judgeNotificationWordMute(packed['note'] as Packed<'Note'>, item.profile);
+		const verdictById = new Map(
+			hardMuters.map((item) => [item.notification.id, judge(item, packedById.get(item.notification.id))]),
+		);
+		const stored = batch.filter((item) => !verdictById.get(item.notification.id)?.muted);
 		await xaddNotifications(
 			deps,
 			stored.map((item) => ({
@@ -492,13 +497,17 @@ async function createNoteNotifications(
 		const restPackedById = await pack(publishable.filter((item) => !packedById.has(item.notification.id)));
 		await Promise.all(
 			publishable.map(async (item) => {
-				const packed = packedById.get(item.notification.id) ?? restPackedById.get(item.notification.id);
-				if (packed != null) {
+				const restPacked = restPackedById.get(item.notification.id);
+				const packed = packedById.get(item.notification.id) ?? restPacked;
+				// 保存の前の pack が失敗していれば、判定できるのはここが最初になる。
+				if (packed == null) return;
+				const { muted, omitBody } =
+					(restPacked == null ? verdictById.get(item.notification.id) : null) ?? judge(item, packed);
+				if (!muted) {
 					// 保存は通知の ID から決まるストリーム ID で行う (xaddNotifications)。
 					await deliverNotification(deps, item.request.notifieeId, toXListId(item.notification.id), packed, {
 						pushDeps,
-						omitNoteBodyInPush:
-							item.profile != null && shouldOmitNotificationNoteBody(packed['note'] as Packed<'Note'>, item.profile),
+						omitNoteBodyInPush: omitBody,
 					});
 				}
 			}),

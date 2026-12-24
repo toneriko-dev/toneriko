@@ -9,7 +9,7 @@ const regexpPattern = /^\/(.+)\/(.*)$/;
 
 /**
  * `/pattern/flags` 形式の設定ごとに、コンパイル済みの正規表現を使い回す (扱えないものは null)。
- * 管理者の設定のほか、利用者のワードミュートも入る。上限を超えたら作り直す。
+ * 設定は管理者が変える少数の文字列なので、上限を超えたら作り直す程度で足りる。
  */
 const compiled = new Map<string, RE2JS | null>();
 const MAX_COMPILED = 1000;
@@ -44,12 +44,6 @@ function compileFilter(filter: string, pattern: string, flags: string): RE2JS | 
 	return regexp;
 }
 
-/** `/pattern/flags` 形式の設定をコンパイルする。形式が違うものと、RE2 で扱えないものは null。 */
-export function compileKeywordRegexp(filter: string): RE2JS | null {
-	const [, pattern, flags] = filter.match(regexpPattern) ?? [];
-	return pattern == null || flags == null ? null : compileFilter(filter, pattern, flags);
-}
-
 /** 設定として受け付けられるか。`/pattern/flags` 形式は RE2 で扱えるものに限る。 */
 export function isSupportedKeywordFilter(filter: string): boolean {
 	const regexp = filter.match(regexpPattern);
@@ -70,10 +64,16 @@ export function isKeywordIncluded(text: string, keywords: string[]): boolean {
 	}
 
 	return keywords.some((filter) => {
-		if (!regexpPattern.test(filter)) {
+		const regexp = filter.match(regexpPattern);
+		if (regexp == null) {
 			return filter.split(' ').every((keyword) => text.includes(keyword));
 		}
 
-		return compileKeywordRegexp(filter)?.test(text) ?? false;
+		const [, pattern, flags] = regexp;
+		if (pattern == null || flags == null) {
+			return false;
+		}
+		const compiledRegexp = compileFilter(filter, pattern, flags);
+		return compiledRegexp != null && compiledRegexp.test(text);
 	});
 }

@@ -4,7 +4,7 @@
  */
 
 import { setTimeout as delay } from 'node:timers/promises';
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { loadConfig } from '@/config.js';
 import { createNoteNotification } from '@/core/note/note-creation-service.js';
 import { createNoteInDatabase, createNoteWithPollInDatabase } from '@/core/note/note-store.js';
@@ -21,6 +21,17 @@ import type { RuntimeDependencies } from '@/runtime-dependencies.js';
 import { handleApiINotifications, notificationsParamDef } from '@/server/rest/notification/notifications-list.js';
 import { parseApiParams } from '@/server/rest/validation.js';
 import { observeNotifications } from './notification-observer.js';
+
+// 指定した受信者について、最初の組み立てだけを失敗させる。
+const packing = vi.hoisted(() => ({ failOnceFor: new Set<string>() }));
+vi.mock('@/core/notification/notification-packing.js', async (importOriginal) => {
+	const original = await importOriginal<typeof import('@/core/notification/notification-packing.js')>();
+	return {
+		...original,
+		packNotification: async (...args: Parameters<typeof original.packNotification>) =>
+			packing.failOnceFor.delete(args[2]) ? null : await original.packNotification(...args),
+	};
+});
 
 const WORD = '辛い食べ物';
 
@@ -121,6 +132,16 @@ describe.concurrent('ワードミュートと通知', () => {
 
 		for (const user of muted) expect(await counts(user)).toEqual(NONE);
 		for (const user of kept) expect(await counts(user)).toEqual(ONCE);
+	});
+
+	test('判定に使う組み立てが一度失敗しても、配信・未読・Push には出さない', async () => {
+		const user = await receiver({ hardMutedWords: [[WORD]] });
+		packing.failOnceFor.add(user.id);
+		await notify(user, 'mention', await createNote(author, { text: WORD }));
+		await delay(2500);
+
+		expect(packing.failOnceFor.has(user.id)).toBe(false);
+		expect((await counts(user)).slice(1)).toEqual([0, 0, 0]);
 	});
 
 	test('自分のノートへの反応は、ノートがミュートした語を含んでいても知らせる', async () => {

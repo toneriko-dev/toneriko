@@ -8,8 +8,8 @@ import { listLocalPollVoterIdsByNoteIdFromDatabase } from '@/core/note/poll-vote
 import { listUserProfilesByUserIdsFromDatabase } from '@/core/user/user-profile-store.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
 import type { EndedPollNotificationJobData } from '@/core/queue/types.js';
-import { packNote } from '@/core/note/note-packing.js';
-import { isNotificationHardMuted } from '@/core/notification/note-word-mute.js';
+import { createPackNoteHintsForUsers, packNote } from '@/core/note/note-packing.js';
+import { judgeNotificationWordMute } from '@/core/notification/note-word-mute.js';
 import { createPollEndedNotification } from '@/core/notification/notification.js';
 import type { NotificationsListDependencies } from '@/core/notification/notification-packing.js';
 
@@ -34,18 +34,27 @@ export async function handleQueueEndedPollNotification(
 
 	for (let offset = 0; offset < userIds.length; offset += 100) {
 		const profiles = await listUserProfilesByUserIdsFromDatabase(deps.db, userIds.slice(offset, offset + 100));
+		const targets = profiles.filter(
+			(profile) => profile.userHost === null && profile.notificationRecieveConfig.pollEnded?.type !== 'never',
+		);
+		const needsJudge = (profile: (typeof targets)[number]) =>
+			profile.hardMutedWords.length > 0 && profile.userId !== note.userId;
+		const packHints = await createPackNoteHintsForUsers(
+			deps,
+			[note],
+			targets.filter(needsJudge).map((profile) => profile.userId),
+		);
 		await Promise.all(
-			profiles
-				.filter((profile) => profile.userHost === null)
-				.map(async (profile) => {
-					if (profile.hardMutedWords.length > 0 && profile.userId !== note.userId) {
-						const packed = await packNote(deps, note, { id: profile.userId }, { detail: true });
-						if (isNotificationHardMuted(packed, profile)) {
-							return;
-						}
+			targets.map(async (profile) => {
+				if (needsJudge(profile)) {
+					const hint = packHints.get(profile.userId)!;
+					const packed = await packNote(deps, note, { id: profile.userId }, { detail: true, hint });
+					if (judgeNotificationWordMute(packed, profile).muted) {
+						return;
 					}
-					await createPollEndedNotification(deps, profile.userId, note.id, profile);
-				}),
+				}
+				await createPollEndedNotification(deps, profile.userId, note.id, profile);
+			}),
 		);
 	}
 }
