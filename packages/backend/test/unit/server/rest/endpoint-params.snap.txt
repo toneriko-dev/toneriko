@@ -893,6 +893,8 @@ i/update.fields: minItems=0 maxItems=16
 i/update.fields[]: required=["name","value"]
 i/update.fields[].name: maxLength=50
 i/update.fields[].value: maxLength=512
+i/update.followApprovalLocalSeconds<anyOf0>: minimum=0 maximum=2592000
+i/update.followApprovalRemoteSeconds<anyOf0>: minimum=0 maximum=2592000
 i/update.makeNotesFollowersOnlyBefore<anyOf0>: minimum=-9007199254740991 maximum=9007199254740991
 i/update.makeNotesHiddenBefore<anyOf0>: minimum=-9007199254740991 maximum=9007199254740991
 i/update.followingVisibility: enum=["public","followers","private"]

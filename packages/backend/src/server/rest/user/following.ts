@@ -13,6 +13,7 @@ import { enqueueAccountUpdateDeliveryInOutbox } from '@/core/account/account-upd
 import { createDeliverJob } from '@/core/queue/deliver-queue.js';
 import { commitWithDeliveries, enqueueDbJobInOutbox } from '@/core/queue/queue-outbox-store.js';
 import type { DeliveryEnqueuer } from '@/core/queue/queue-outbox-store.js';
+import { isNewAccountFollowApprovalRequired, isPendingFollowRedelivery } from '@/core/user/follow-approval.js';
 import {
 	followAcceptanceKey,
 	hasAcceptedFollowInDatabase,
@@ -418,6 +419,8 @@ async function assertFollowConditionsUnchanged(
 		current.isLocked !== followee.isLocked ||
 		profile.carefulBot !== approval.followeeProfile.carefulBot ||
 		profile.autoAcceptFollowed !== approval.followeeProfile.autoAcceptFollowed ||
+		profile.followApprovalLocalSeconds !== approval.followeeProfile.followApprovalLocalSeconds ||
+		profile.followApprovalRemoteSeconds !== approval.followeeProfile.followApprovalRemoteSeconds ||
 		(approval.byFollowBack && !(await followingExistsInDatabase(db, followee.id, follower.id)))
 	) {
 		throw new FollowConditionChangedError();
@@ -434,6 +437,14 @@ async function assertStillUnlocked(db: MiDrizzleDatabase, follower: MiUser, foll
 		current.isDeleted ||
 		(await blockingExistsInDatabase(db, follower.id, followee.id)) ||
 		(await blockingExistsInDatabase(db, followee.id, follower.id))
+	) {
+		throw new FollowConditionChangedError();
+	}
+	// 作られたばかりのアカウントの申請は、鍵を外しても利用者の承認を待つ。
+	const profile = await fetchUserProfileByUserIdOrFailFromDatabase(db, followee.id);
+	if (
+		isNewAccountFollowApprovalRequired(follower, profile) &&
+		!(profile.autoAcceptFollowed && (await followingExistsInDatabase(db, followee.id, follower.id)))
 	) {
 		throw new FollowConditionChangedError();
 	}
@@ -622,6 +633,8 @@ export async function insertFollowingWithSideEffects(
 		byUnlocking?: boolean;
 		/** 申請を経ない承認の根拠が、対象の利用者もフォローしていることか。 */
 		approvedByFollowBack?: boolean;
+		/** 申請を経ない承認の根拠が、引っ越す前からのフォローを確かめたことか。 */
+		approvedByMove?: boolean;
 	},
 ): Promise<boolean> {
 	const requestExists = await deps.db.transaction(async (transaction) => {
@@ -648,6 +661,14 @@ export async function insertFollowingWithSideEffects(
 				followeeProfile: options.followeeProfile,
 				byFollowBack: options.approvedByFollowBack ?? false,
 			});
+			if (
+				isRemoteUser(follower) &&
+				!options.approvedByFollowBack &&
+				!options.approvedByMove &&
+				isPendingFollowRedelivery(request, options.requestId, options.followeeProfile)
+			) {
+				throw new FollowConditionChangedError();
+			}
 		}
 		await createFollowingInDatabase(db, {
 			id: genId(),
@@ -748,7 +769,7 @@ async function deliverAcceptForFollow(
 	}
 }
 
-// 移行前に承認済みのフォローは、移行後の鍵アカウントでも自動承認する。
+// 移行前に承認済みのフォローは、承認が要るアカウントでも自動承認する。
 // この経路へ到達する follower はローカルユーザーに限られるため、AP 再取得は不要。
 async function checkAutoAcceptIfMoved(
 	deps: FollowingDependencies,
@@ -821,8 +842,10 @@ async function createApiFollowing(
 	}
 
 	const followeeProfile = await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, followee.id);
+	const isNewAccount = isLocalUser(followee) && isNewAccountFollowApprovalRequired(follower, followeeProfile);
 	const shouldCreateRequest =
 		followee.isLocked ||
+		isNewAccount ||
 		(followeeProfile.carefulBot && follower.isBot) ||
 		(isLocalUser(follower) && isRemoteUser(followee) && process.env['FORCE_FOLLOW_REMOTE_USER_FOR_TESTING'] !== 'true');
 
@@ -833,7 +856,7 @@ async function createApiFollowing(
 		}
 		let autoAccept = approvedByFollowBack;
 
-		if (!autoAccept && followee.isLocked) {
+		if (!autoAccept && (followee.isLocked || isNewAccount)) {
 			autoAccept = await checkAutoAcceptIfMoved(deps, follower, followee);
 		}
 

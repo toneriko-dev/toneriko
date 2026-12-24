@@ -112,6 +112,8 @@ function createProfile(): MiUserProfile {
 		autoSensitive: false,
 		carefulBot: false,
 		autoAcceptFollowed: false,
+		followApprovalLocalSeconds: null,
+		followApprovalRemoteSeconds: null,
 		noCrawle: false,
 		preventAiLearning: false,
 		twoFactorBackupSecret: [],

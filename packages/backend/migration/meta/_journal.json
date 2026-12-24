@@ -57,6 +57,13 @@
       "when": 1798131823931,
       "tag": "0007_productive_thunderbolt_ross",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798153697226,
+      "tag": "0008_nosy_bucky",
+      "breakpoints": true
     }
   ]
 }

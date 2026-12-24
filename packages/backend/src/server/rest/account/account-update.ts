@@ -136,6 +136,13 @@ function iUpdateNoSuchUserError(): ApiError {
 }
 const muteWordsZodSchema = z.array(z.union([z.array(z.string()), z.string()]));
 
+const followApprovalSecondsSchema = z
+	.int()
+	.min(0)
+	.max(30 * 24 * 60 * 60)
+	.nullable()
+	.optional();
+
 export const iUpdateParamDef = z.object({
 	name: nameSchema.nullable().optional(),
 	description: descriptionSchema.nullable().optional(),
@@ -173,6 +180,8 @@ export const iUpdateParamDef = z.object({
 	publicReactions: z.boolean().optional(),
 	carefulBot: z.boolean().optional(),
 	autoAcceptFollowed: z.boolean().optional(),
+	followApprovalLocalSeconds: followApprovalSecondsSchema,
+	followApprovalRemoteSeconds: followApprovalSecondsSchema,
 	noCrawle: z.boolean().optional(),
 	preventAiLearning: z.boolean().optional(),
 	requireSigninToViewContents: z.boolean().optional(),
@@ -712,6 +721,12 @@ export async function handleApiIUpdate(
 	}
 	if (typeof ps.autoAcceptFollowed === 'boolean') {
 		profileUpdates.autoAcceptFollowed = ps.autoAcceptFollowed;
+	}
+	if (ps.followApprovalLocalSeconds !== undefined) {
+		profileUpdates.followApprovalLocalSeconds = ps.followApprovalLocalSeconds;
+	}
+	if (ps.followApprovalRemoteSeconds !== undefined) {
+		profileUpdates.followApprovalRemoteSeconds = ps.followApprovalRemoteSeconds;
 	}
 	if (typeof ps.noCrawle === 'boolean') {
 		profileUpdates.noCrawle = ps.noCrawle;

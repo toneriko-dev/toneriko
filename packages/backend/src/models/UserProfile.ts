@@ -65,6 +65,12 @@ export class MiUserProfile {
 
 	public autoAcceptFollowed: boolean;
 
+	/** このサーバーの利用者からのフォローを、アカウントの作成からこの秒数の間は承認制にする。null と 0 はオフ。 */
+	public followApprovalLocalSeconds: number | null;
+
+	/** ほかのサーバーの利用者からのフォローを、このサーバーが見つけてからこの秒数の間は承認制にする。null と 0 はオフ。 */
+	public followApprovalRemoteSeconds: number | null;
+
 	public noCrawle: boolean;
 
 	public preventAiLearning: boolean;

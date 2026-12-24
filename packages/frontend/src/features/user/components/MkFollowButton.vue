@@ -11,10 +11,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 	@click="onClick"
 >
 	<template v-if="!wait">
-		<template v-if="hasPendingFollowRequestFromYou && user.isLocked">
+		<template v-if="hasPendingFollowRequestFromYou && (user.isLocked || user.host == null)">
 			<span v-if="full" :class="$style.text">{{ i18n.ts.followRequestPending }}</span><i class="ti ti-hourglass-empty"></i>
 		</template>
-		<template v-else-if="hasPendingFollowRequestFromYou && !user.isLocked">
+		<template v-else-if="hasPendingFollowRequestFromYou">
 			<span v-if="full" :class="$style.text">{{ i18n.ts.processing }}</span><MkLoading :em="true" :colored="false"/>
 		</template>
 		<template v-else-if="isFollowing">
@@ -143,7 +143,8 @@ async function onClick() {
 				...props.user,
 				withReplies: prefer.defaultFollowWithReplies,
 			});
-			hasPendingFollowRequestFromYou.value = true;
+			// 応答より先に、成立の知らせが届くことがある。
+			hasPendingFollowRequestFromYou.value = !isFollowing.value;
 
 			if ($i == null) {
 				wait.value = false;
