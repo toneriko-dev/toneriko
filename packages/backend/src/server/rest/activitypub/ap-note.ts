@@ -347,8 +347,18 @@ export async function voteFromAp(deps: ApNoteDependencies, actor: MiUser, note: 
 	if (questionUpdateOutboxId != null) publishQuestionUpdateAfterCommit(deps, questionUpdateOutboxId);
 }
 
-/** ノートの本文を MFM で取り出す。Misskey 系の元の MFM があればそれを、無ければ HTML から変換する。 */
-function extractNoteText(deps: ApNoteDependencies, note: IPost): string | null {
+/**
+ * ノートの本文を MFM で取り出す。Misskey 系の元の MFM があればそれを、無ければ HTML から変換する。
+ *
+ * 引用先を取り込めている (hasQuote) なら、HTML にある引用先の URL を除く。取り込めていなければ、引用先をたどる
+ * 手がかりはその URL だけなので残す。本文が URL だけで、ほかに中身 (hasOtherContent) もないときも残す。
+ * 除くと引用先だけのノートになり、単なるリノートに変わる。
+ */
+function extractNoteText(
+	deps: ApNoteDependencies,
+	note: IPost,
+	{ hasQuote, hasOtherContent }: { hasQuote: boolean; hasOtherContent: boolean },
+): string | null {
 	if (note.source?.mediaType === 'text/x.misskeymarkdown' && typeof note.source.content === 'string') {
 		return note.source.content;
 	}
@@ -356,7 +366,14 @@ function extractNoteText(deps: ApNoteDependencies, note: IPost): string | null {
 		return note._misskey_content;
 	}
 	if (typeof note.content === 'string') {
-		return createApMfmService(createMfmService(deps.config as Config)).htmlToMfm(note.content, note.tag);
+		const { htmlToMfm } = createApMfmService(createMfmService(deps.config as Config));
+		if (hasQuote) {
+			const text = htmlToMfm(note.content, note.tag, { removeQuoteUrl: true });
+			if (text !== '' || hasOtherContent) {
+				return text;
+			}
+		}
+		return htmlToMfm(note.content, note.tag);
 	}
 	return null;
 }
@@ -426,7 +443,6 @@ export async function createNoteFromAp(
 	const apHashtags = extractApHashtags(note.tag);
 
 	const cw = note.summary === '' ? null : (note.summary ?? null);
-	const text = extractNoteText(deps, note);
 
 	const poll = await extractPollFromQuestion(deps, note, history).catch(() => undefined);
 
@@ -520,6 +536,11 @@ export async function createNoteFromAp(
 		}
 	}
 
+	const text = extractNoteText(deps, note, {
+		hasQuote: quote != null,
+		hasOtherContent: cw != null || files.length > 0 || poll != null || reply != null,
+	});
+
 	const emojis = await extractEmojis(deps, note.tag ?? [], actor.host ?? '').catch(() => []);
 	const apEmojis = emojis.map((emoji) => emoji.name);
 
@@ -612,12 +633,15 @@ export async function updateNoteFromAp(
 		return 'skip: older or same edit';
 	}
 
-	const text = extractNoteText(deps, note);
 	const cw = note.summary === '' ? null : (note.summary ?? null);
 	// 代替テキストの書き換えは、編集を受け入れると決まってから行う (禁止ワード等で捨てる編集では変えない)。
 	// 今の値との差分ではなく申告どおりに書く。並行した別の編集が先にコミットして値が変わっても、後の編集の値に揃う。
 	const declaredComments = new Map<MiDriveFile['id'], string | null>();
 	const files = await resolveNoteAttachments(deps, actor, note, { declaredComments });
+	const text = extractNoteText(deps, note, {
+		hasQuote: existing.renoteId != null,
+		hasOtherContent: cw != null || files.length > 0 || existing.hasPoll || existing.replyId != null,
+	});
 
 	let values;
 	try {

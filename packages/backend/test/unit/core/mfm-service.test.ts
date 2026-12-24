@@ -44,6 +44,20 @@ describe('MfmService', () => {
 	});
 
 	describe('fromHtml', () => {
+		test('removeQuoteUrl なら、引用先の URL を足した要素を、最も外側の 1 つだけ除く', () => {
+			const re = 'RE: <a href="https://example.com/1">https://example.com/1</a>';
+			const remove = (html: string) => mfmService.fromHtml(html, undefined, { removeQuoteUrl: true });
+			// Misskey 系は本文の後ろの span、Mastodon は本文の前の p に入れる。
+			expect(remove(`<p>a</p><br><br><span class="quote-inline">${re}</span>`)).toBe('a');
+			expect(remove(`<p class="quote-inline">${re}</p><p>a</p>`)).toBe('a');
+			expect(remove(`a<span class="x quote-inline">${re}<span class="quote-inline">${re}</span></span>`)).toBe('a');
+			expect(remove(`<p>a</p><span class="quote-inline">${re}</span><p><span class="quote-inline">b</span></p>`)).toBe(
+				'a\n\nb',
+			);
+			expect(remove(`<p>a</p><p>${re}</p>`)).toBe('a\n\nRE: https://example.com/1');
+			expect(mfmService.fromHtml(`a <span class="quote-inline">${re}</span>`)).toBe('a RE: https://example.com/1');
+		});
+
 		test('p', () => {
 			expect(mfmService.fromHtml('<p>a</p><p>b</p>')).toBe('a\n\nb');
 		});

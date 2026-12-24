@@ -8,9 +8,9 @@ import { extractApHashtagObjects } from './models/tag.js';
 import type { IObject } from './type.js';
 
 export function createApMfmService(mfmService: MfmService) {
-	function htmlToMfm(html: string, tag?: IObject | IObject[]): string {
+	function htmlToMfm(html: string, tag?: IObject | IObject[], options: { removeQuoteUrl?: boolean } = {}): string {
 		const hashtagNames = extractApHashtagObjects(tag).map((x) => x.name);
-		return mfmService.fromHtml(html, hashtagNames);
+		return mfmService.fromHtml(html, hashtagNames, options);
 	}
 
 	return { htmlToMfm };

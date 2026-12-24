@@ -119,7 +119,11 @@ function parseRubyPairs(node: htmlParser.HTMLElement): [string, string][] | null
 }
 
 export function createMfmService(config: Config) {
-	function fromHtml(html: string, hashtagNames?: string[]): string {
+	/**
+	 * removeQuoteUrl なら、引用に対応しない相手のために送り手が本文へ足した引用先の URL (class が quote-inline の要素) を、
+	 * 最も外側のものを 1 つだけ除く。
+	 */
+	function fromHtml(html: string, hashtagNames?: string[], options: { removeQuoteUrl?: boolean } = {}): string {
 		// Pixelfed など一部の AP サーバーは改行だけでなく br タグも使う。
 		html = html.replaceAll(/<br\s?\/?>\r?\n/gi, '\n');
 
@@ -129,6 +133,7 @@ export function createMfmService(config: Config) {
 		const doc = parseUntrustedHtml(`<div>${html}</div>`);
 
 		let text = '';
+		let removesQuoteUrl = options.removeQuoteUrl ?? false;
 
 		for (const n of doc.childNodes) {
 			analyze(n);
@@ -151,6 +156,11 @@ export function createMfmService(config: Config) {
 			}
 
 			if (!(node instanceof htmlParser.HTMLElement)) {
+				return;
+			}
+
+			if (removesQuoteUrl && node.classList.contains('quote-inline')) {
+				removesQuoteUrl = false;
 				return;
 			}
 
