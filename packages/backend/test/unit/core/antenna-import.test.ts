@@ -54,6 +54,18 @@ describe('AntennaImport', () => {
 		);
 	});
 
+	test('limits the number and length of target users', () => {
+		const accts = Array.from({ length: 1000 }, (_, i) => `@user${i}@remote.example`);
+		const accepts = (override: object) =>
+			exportedAntennasSchema.safeParse([{ ...exportedAntenna, ...override }]).success;
+
+		expect(accepts({ users: accts })).toBe(true);
+		expect(accepts({ src: 'list', userListAccts: accts })).toBe(true);
+		expect(accepts({ users: [...accts, '@one@more.example'] })).toBe(false);
+		expect(accepts({ src: 'list', userListAccts: [...accts, '@one@more.example'] })).toBe(false);
+		expect(accepts({ users: ['a'.repeat(643)] })).toBe(false);
+	});
+
 	test('accepts exclude-only antennas and rejects empty conditions', () => {
 		expect(
 			exportedAntennasSchema.safeParse([

@@ -6,7 +6,7 @@
 import { createDecipheriv, createECDH, hkdfSync, randomBytes } from 'node:crypto';
 import type { ECDH } from 'node:crypto';
 import push from 'web-push';
-import { createSwSubscriptionInDatabase } from '@/core/sw/sw-subscription-store.js';
+import { registerSwSubscriptionInDatabase } from '@/core/sw/sw-subscription-store.js';
 import { createUserWithProfileAndPublickeyInDatabase } from '@/core/user/user-store.js';
 import { genId } from '@/misc/id/gen-id.js';
 import type { MiLocalUser } from '@/models/User.js';
@@ -76,7 +76,7 @@ export function observeNotifications(runtime: RuntimeDependencies) {
 			const ecdh = createECDH('prime256v1');
 			const auth = randomBytes(16);
 			subscriptionKeys.set(id, { ecdh, auth });
-			await createSwSubscriptionInDatabase(runtime.db, {
+			await registerSwSubscriptionInDatabase(runtime.db, {
 				id: genId(),
 				userId: id,
 				endpoint: `https://push.invalid/${id}`,

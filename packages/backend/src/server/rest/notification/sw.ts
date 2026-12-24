@@ -7,11 +7,9 @@ import type { Params } from '../validation.js';
 import { z } from 'zod';
 import type { Config } from '@/config.js';
 import {
-	createSwSubscriptionInDatabase,
 	deleteSwSubscriptionsByPushSubscriptionFromDatabase,
 	fetchSwSubscriptionFromDatabase,
-	isDuplicateKeyValueDatabaseError,
-	updateSwSubscriptionByUserAndEndpointInDatabase,
+	registerSwSubscriptionInDatabase,
 	updateSwSubscriptionInDatabase,
 } from '@/core/sw/sw-subscription-store.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
@@ -101,54 +99,17 @@ export async function handleApiSwRegister(
 ): Promise<SwRegisterResponse> {
 	assertValidPushEndpoint(params.endpoint);
 
-	const exist = await fetchSwSubscriptionFromDatabase(deps.db, me.id, params.endpoint);
-
-	if (exist != null) {
-		const isSameSubscription =
-			exist.auth === params.auth &&
-			exist.publickey === params.publickey &&
-			exist.sendReadMessage === params.sendReadMessage;
-
-		if (!isSameSubscription) {
-			await updateSwSubscriptionInDatabase(deps.db, exist.id, {
-				auth: params.auth,
-				publickey: params.publickey,
-				sendReadMessage: params.sendReadMessage,
-			});
-		}
-
-		return {
-			state: isSameSubscription ? 'already-subscribed' : 'subscribed',
-			key: deps.meta.swPublicKey,
-			userId: me.id,
-			endpoint: params.endpoint,
-			sendReadMessage: params.sendReadMessage,
-		};
-	}
-
-	try {
-		await createSwSubscriptionInDatabase(deps.db, {
-			id: genId(),
-			userId: me.id,
-			endpoint: params.endpoint,
-			auth: params.auth,
-			publickey: params.publickey,
-			sendReadMessage: params.sendReadMessage,
-		});
-	} catch (err) {
-		if (!isDuplicateKeyValueDatabaseError(err)) {
-			throw err;
-		}
-
-		await updateSwSubscriptionByUserAndEndpointInDatabase(deps.db, me.id, params.endpoint, {
-			auth: params.auth,
-			publickey: params.publickey,
-			sendReadMessage: params.sendReadMessage,
-		});
-	}
+	const alreadySubscribed = await registerSwSubscriptionInDatabase(deps.db, {
+		id: genId(),
+		userId: me.id,
+		endpoint: params.endpoint,
+		auth: params.auth,
+		publickey: params.publickey,
+		sendReadMessage: params.sendReadMessage,
+	});
 
 	return {
-		state: 'subscribed',
+		state: alreadySubscribed ? 'already-subscribed' : 'subscribed',
 		key: deps.meta.swPublicKey,
 		userId: me.id,
 		endpoint: params.endpoint,
@@ -195,9 +156,9 @@ export async function handleApiSwUpdateRegistration(
 
 	const sendReadMessage = params.sendReadMessage ?? swSubscription.sendReadMessage;
 
-	await updateSwSubscriptionInDatabase(deps.db, swSubscription.id, {
-		sendReadMessage,
-	});
+	if (!(await updateSwSubscriptionInDatabase(deps.db, me.id, params.endpoint, { sendReadMessage }))) {
+		throw noSuchRegistrationError();
+	}
 
 	return {
 		userId: swSubscription.userId,

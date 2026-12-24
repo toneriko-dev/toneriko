@@ -10,7 +10,7 @@ import { loadConfig } from '@/config.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
 import { createUserWithProfileAndPublickeyInDatabase } from '@/core/user/user-store.js';
-import { createSwSubscriptionInDatabase, fetchSwSubscriptionFromDatabase } from '@/core/sw/sw-subscription-store.js';
+import { registerSwSubscriptionInDatabase, fetchSwSubscriptionFromDatabase } from '@/core/sw/sw-subscription-store.js';
 import { createNote } from '@/core/note/note-creation-service.js';
 import type { NoteCreationDependencies } from '@/core/note/note-creation-service.js';
 import type { MiLocalUser } from '@/models/User.js';
@@ -59,7 +59,7 @@ test('a delayed push 410 removes its subscription after the note stage commits',
 	const endpoint = `https://push.example.test/${genId()}`;
 	// 送信前に購読の鍵で暗号化するので、ブラウザと同じ形の有効な鍵が要る (不正だと送信が飛ばされる)。
 	const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
-	await createSwSubscriptionInDatabase(runtime.db, {
+	await registerSwSubscriptionInDatabase(runtime.db, {
 		id: genId(),
 		userId: recipient.id,
 		endpoint,

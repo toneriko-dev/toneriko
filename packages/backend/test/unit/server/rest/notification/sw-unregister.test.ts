@@ -6,7 +6,7 @@
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { loadConfig } from '@/config.js';
-import { createSwSubscriptionInDatabase } from '@/core/sw/sw-subscription-store.js';
+import { registerSwSubscriptionInDatabase } from '@/core/sw/sw-subscription-store.js';
 import { createUserWithProfileAndPublickeyInDatabase } from '@/core/user/user-store.js';
 import { swSubscription } from '@/db/schema/sw-subscription.js';
 import { genId } from '@/misc/id/gen-id.js';
@@ -37,7 +37,7 @@ describe('sw/unregister', () => {
 					profile: { userId: id },
 				})) as MiLocalUser,
 			);
-			await createSwSubscriptionInDatabase(runtime.db, {
+			await registerSwSubscriptionInDatabase(runtime.db, {
 				id: genId(),
 				userId: id,
 				endpoint,

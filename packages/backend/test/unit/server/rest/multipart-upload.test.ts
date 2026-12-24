@@ -13,6 +13,8 @@ import { readMultipartUpload } from '@/server/rest/drive/multipart-upload.js';
 const BOUNDARY = 'test-boundary';
 const MAX_FILE_SIZE = 4 * 1024 * 1024;
 
+const allow = async () => {};
+
 type Part = { name: string; value: string; filename?: string };
 
 const file: Part = { name: 'file', value: 'file body', filename: 'a.bin' };
@@ -77,7 +79,7 @@ describe('readMultipartUpload', () => {
 			{ name: 'name', value: '名前' },
 			{ name: 'comment', value: '' },
 		]);
-		const result = await readMultipartUpload(toRequest(streamOf(body, size)), MAX_FILE_SIZE);
+		const result = await readMultipartUpload(toRequest(streamOf(body, size)), MAX_FILE_SIZE, allow);
 
 		expect(result).toMatchObject({
 			status: 'ok',
@@ -100,6 +102,7 @@ describe('readMultipartUpload', () => {
 		const result = await readMultipartUpload(
 			new Request('http://localhost/', { method: 'POST', body: form }),
 			MAX_FILE_SIZE,
+			allow,
 		);
 
 		expect(result.status).toBe('ok');
@@ -121,9 +124,46 @@ describe('readMultipartUpload', () => {
 		['上限より大きいファイル', [{ ...file, value: 'x'.repeat(MAX_FILE_SIZE + 1) }]],
 		['上限より大きい、使わない部分', [{ ...file, name: 'other', value: 'x'.repeat(MAX_FILE_SIZE + 2 * 1024 * 1024) }]],
 	])('%s を拒否し、一時ファイルを残さない', async (_, parts) => {
-		const result = await readMultipartUpload(toRequest(streamOf(encode(parts), 64 * 1024)), MAX_FILE_SIZE);
+		const result = await readMultipartUpload(toRequest(streamOf(encode(parts), 64 * 1024)), MAX_FILE_SIZE, allow);
 		expect(result).toStrictEqual({ status: 'too-large' });
 		expectNoTempLeft();
+	});
+
+	test.each([1, 64 * 1024])(
+		'ファイルより前の項目だけを渡して許可を求め、断られたら何も書き出さない (%i バイトずつ)',
+		async (size) => {
+			const body = encode([{ name: 'name', value: 'a' }, file, { name: 'i', value: 'token' }]);
+			const seen: Record<string, unknown>[] = [];
+			const denied = readMultipartUpload(toRequest(streamOf(body, size)), MAX_FILE_SIZE, async (fields) => {
+				seen.push({ ...fields });
+				// 残りの本文が先に届いても、渡した項目は変わらない。
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				seen.push({ ...fields });
+				throw new Error('denied');
+			});
+			await expect(denied).rejects.toThrow('denied');
+			expect(seen).toStrictEqual([{ name: 'a' }, { name: 'a' }]);
+			expect(tempDirs).toStrictEqual([]);
+		},
+	);
+
+	test('断られたら、ファイルの残りを読まない', async () => {
+		let sent = 0;
+		const chunk = new Uint8Array(64 * 1024);
+		const endless = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(encode([file], false).subarray(0, -2));
+			},
+			pull(controller) {
+				sent += chunk.length;
+				controller.enqueue(chunk);
+			},
+		});
+		const denied = readMultipartUpload(toRequest(endless), MAX_FILE_SIZE, async () => {
+			throw new Error('denied');
+		});
+		await expect(denied).rejects.toThrow('denied');
+		expect(sent).toBeLessThan(MAX_FILE_SIZE / 2);
 	});
 
 	test('大きすぎる本文は、残りを読まずに打ち切る', async () => {
@@ -142,7 +182,7 @@ describe('readMultipartUpload', () => {
 				controller.enqueue(chunk);
 			},
 		});
-		expect(await readMultipartUpload(toRequest(endless), MAX_FILE_SIZE)).toStrictEqual({ status: 'too-large' });
+		expect(await readMultipartUpload(toRequest(endless), MAX_FILE_SIZE, allow)).toStrictEqual({ status: 'too-large' });
 		expect(sent).toBeLessThan(MAX_FILE_SIZE * 2);
 		expectNoTempLeft();
 	});
@@ -156,7 +196,7 @@ describe('readMultipartUpload', () => {
 		['境界文字列が無い', encode([file]), { 'content-type': 'multipart/form-data' }],
 		['multipart ではない', Buffer.from('{}'), { 'content-type': 'application/json' }],
 	])('%s 本文を拒否し、一時ファイルを残さない', async (_, body, headers) => {
-		const result = await readMultipartUpload(toRequest(body, headers), MAX_FILE_SIZE);
+		const result = await readMultipartUpload(toRequest(body, headers), MAX_FILE_SIZE, allow);
 		expect(result).toStrictEqual({ status: 'missing-file' });
 		expectNoTempLeft();
 	});
@@ -172,7 +212,7 @@ describe('readMultipartUpload', () => {
 				}
 			},
 		});
-		await expect(readMultipartUpload(toRequest(broken), MAX_FILE_SIZE)).rejects.toThrow('connection lost');
+		await expect(readMultipartUpload(toRequest(broken), MAX_FILE_SIZE, allow)).rejects.toThrow('connection lost');
 		expectNoTempLeft();
 	});
 
@@ -182,7 +222,9 @@ describe('readMultipartUpload', () => {
 		vi.mocked(createTempModule.createTemp).mockResolvedValue([`${dir}/file`, () => {}]);
 		await fs.mkdir(`${dir}/file`);
 		const body = encode([{ ...file, value: 'x'.repeat(MAX_FILE_SIZE - 1) }]);
-		await expect(readMultipartUpload(toRequest(streamOf(body, 64 * 1024)), MAX_FILE_SIZE)).rejects.toThrow('EISDIR');
+		await expect(readMultipartUpload(toRequest(streamOf(body, 64 * 1024)), MAX_FILE_SIZE, allow)).rejects.toThrow(
+			'EISDIR',
+		);
 		expect(existsSync(dir)).toBe(false);
 	});
 });

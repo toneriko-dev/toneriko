@@ -315,6 +315,8 @@ antennas/create.keywords[][]: maxLength=200
 antennas/create.excludeKeywords: maxItems=100
 antennas/create.excludeKeywords[]: maxItems=10
 antennas/create.excludeKeywords[][]: maxLength=200
+antennas/create.users: maxItems=1000
+antennas/create.users[]: maxLength=642
 antennas/delete: required=["antennaId"]
 antennas/delete.antennaId: pattern="^[a-zA-Z0-9]+$" format="misskey:id"
 antennas/notes: required=["antennaId"]
@@ -340,6 +342,8 @@ antennas/update.keywords[][]: maxLength=200
 antennas/update.excludeKeywords: maxItems=100
 antennas/update.excludeKeywords[]: maxItems=10
 antennas/update.excludeKeywords[][]: maxLength=200
+antennas/update.users: maxItems=1000
+antennas/update.users[]: maxLength=642
 ap/get: required=["uri"]
 ap/show: required=["uri"]
 blocking/create: required=["userId"]

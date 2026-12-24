@@ -249,7 +249,9 @@ export const createPasswordResetRequestInDatabase = bindDatabaseOperation(
 export const isPromoNoteExists = bindDatabaseOperation(PromoNoteStore.isPromoNoteExists);
 export const isPromoReadExists = bindDatabaseOperation(PromoReadStore.isPromoReadExists);
 export const createSigninInDatabase = bindDatabaseOperation(SigninStore.createSigninInDatabase);
-export const createSwSubscriptionInDatabase = bindDatabaseOperation(SwSubscriptionStore.createSwSubscriptionInDatabase);
+export const registerSwSubscriptionInDatabase = bindDatabaseOperation(
+	SwSubscriptionStore.registerSwSubscriptionInDatabase,
+);
 export const fetchSystemWebhookByIdFromDatabase = bindDatabaseOperation(
 	SystemWebhookStore.fetchSystemWebhookByIdFromDatabase,
 );

@@ -5836,6 +5836,7 @@ export type Endpoints = {
             | 'INVALID_PARAM'
             | 'INVALID_PUSH_ENDPOINT'
             | 'PAYLOAD_TOO_LARGE'
+            | 'RATE_LIMIT_EXCEEDED'
             | 'YOUR_ACCOUNT_SUSPENDED';
     };
     'sw/show-registration': {

@@ -43,7 +43,7 @@ import {
 	createRoleAssignmentInDatabase,
 	createRoleInDatabase,
 	createSigninInDatabase,
-	createSwSubscriptionInDatabase,
+	registerSwSubscriptionInDatabase,
 	createUserInDatabase,
 	createUserListInDatabase,
 	createUserListMembershipInDatabase,
@@ -905,6 +905,38 @@ describe('Endpoints', () => {
 			const writable = await uploadFile({ token: await createAppToken(alice, ['write:drive']) } as typeof alice);
 			expect(writable.status).toBe(200);
 			expect(writable.body!.userId).toBe(alice.id);
+		});
+
+		test('認証情報は、ヘッダーかファイルより前の i で受け取る', async () => {
+			const attempt = async (order: ('i' | 'file' | 'name')[], headers: Record<string, string> = {}) => {
+				const form = new FormData();
+				for (const name of order) {
+					if (name === 'i') {
+						form.append('i', alice.token);
+					} else if (name === 'name') {
+						form.append('name', 'order.txt');
+					} else {
+						form.append('file', new Blob([`upload order ${order.join()}`]), 'order.txt');
+					}
+				}
+				return await relativeFetch('api/drive/files/create', { method: 'POST', body: form, headers });
+			};
+
+			expect((await attempt(['i', 'file', 'name'])).status).toBe(200);
+			expect((await attempt(['name', 'i', 'file'])).status).toBe(200);
+			const bearer = { Authorization: `Bearer ${alice.token}` };
+			expect((await attempt(['file', 'name'], bearer)).status).toBe(200);
+
+			const late = await attempt(['file', 'i']);
+			expect(late.status).toBe(401);
+			expect(castAsError((await late.json()) as Record<string, unknown>).error.code).toBe('CREDENTIAL_REQUIRED');
+		});
+
+		test('認証できない大きなファイルにも、理由の分かる応答を返す', async () => {
+			const form = new FormData();
+			form.append('file', new Blob([new Uint8Array(20 * 1024 * 1024)]), 'large.bin');
+			const res = await relativeFetch('api/drive/files/create', { method: 'POST', body: form });
+			expect(res.status).toBe(401);
 		});
 
 		test('ファイル無しで怒られる', async () => {

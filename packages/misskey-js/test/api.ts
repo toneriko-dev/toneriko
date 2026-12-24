@@ -123,6 +123,22 @@ describe('API', () => {
 		fetchMock.mockRestore();
 	});
 
+	test('multipart/form-data では、本文の i をほかの項目より先に送る', async () => {
+		let keys: string[] = [];
+		await requestAPI({
+			apiUrl: 'https://misskey.test/api',
+			endpoint: 'drive/files/create',
+			method: 'POST',
+			mediaType: 'multipart/form-data',
+			data: { file: new File(['a'], 'foo.txt'), name: 'foo', i: 'TOKEN' },
+			fetch: async (_url, init) => {
+				keys = [...(init?.body as FormData).keys()];
+				return new Response('{}');
+			},
+		});
+		expect(keys).toEqual(['i', 'file', 'name']);
+	});
+
 	test('204 No Content で null が返る', async () => {
 		const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
 			if (url === 'https://misskey.test/api/reset-password' && options?.method === 'POST') {

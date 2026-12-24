@@ -170,6 +170,26 @@ describe('アンテナ', () => {
 		);
 	});
 
+	test('の対象ユーザーは 1000 件まで受け付け、作成と更新のどちらでも超えたら断る', async () => {
+		const users = Array.from({ length: 1000 }, (_, i) => `@user${i}@${'h'.repeat(50)}.example`);
+		const antenna = await successfulApiCall({
+			endpoint: 'antennas/create',
+			parameters: { ...defaultParam, src: 'users', users },
+			user: alice,
+		});
+		expect(antenna.users).toStrictEqual(users);
+
+		const invalidParam = { status: 400, code: 'INVALID_PARAM', id: '3d81ceae-475f-4600-b2a8-2bc116157532' };
+		for (const rejected of [[...users, '@one@more.example'], ['a'.repeat(643)]]) {
+			const parameters = { ...defaultParam, src: 'users' as const, users: rejected };
+			await failedApiCall({ endpoint: 'antennas/create', parameters, user: alice }, invalidParam);
+			await failedApiCall(
+				{ endpoint: 'antennas/update', parameters: { ...parameters, antennaId: antenna.id }, user: alice },
+				invalidParam,
+			);
+		}
+	});
+
 	test('を作成するとき他人のリストを指定したらエラーになる', async () => {
 		await failedApiCall(
 			{
