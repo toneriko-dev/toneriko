@@ -852,6 +852,12 @@ describe('durable delivery', () => {
 			const local = await createLocalUser();
 			const [remote, destination] = [await createRemoteUser(), await createRemoteUser()];
 			await addFollower(local, remote);
+			// リレーには送らない。
+			await createRelayInDatabase(runtime.db, {
+				id: genId(),
+				inbox: `http://127.0.0.1:${receiverPort}/relay-${genId()}`,
+				status: 'accepted',
+			});
 			await runtime.db
 				.update(user)
 				.set({ alsoKnownAs: `${config.instance.url}/users/${local.id}` })
@@ -867,6 +873,7 @@ describe('durable delivery', () => {
 			await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(2), { timeout: 15_000 });
 			await delay(3200);
 			expect(received.map(({ activity }) => activity.type).sort()).toEqual(['Move', 'Update']);
+			expect(received.every(({ path }) => path === new URL(remote.inbox).pathname)).toBe(true);
 			expect(received.find(({ activity }) => activity.type === 'Update')!.activity.object).toMatchObject({
 				movedTo: destination.uri,
 				'vcard:Address': 'Osaka',
