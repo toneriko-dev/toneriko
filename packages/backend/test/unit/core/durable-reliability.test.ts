@@ -338,18 +338,17 @@ describe('durable reliability boundaries', () => {
 		const notePostProcessing = createNotePostProcessing(() => {}, 2);
 		const jobData = z.object({ noteId: z.string() });
 		try {
-			await expect(
-				handleApiNotesCreate(
-					{ ...runtime, notePostProcessing },
-					user,
-					parseApiParams(notesCreateParamDef, {
-						text: 'committed creation',
-						visibility: 'home',
-						localOnly: true,
-					}),
-					contractErrors(notesContracts['notes/create']),
-				),
-			).rejects.toBe(failure);
+			const { createdNote } = await handleApiNotesCreate(
+				{ ...runtime, notePostProcessing },
+				user,
+				parseApiParams(notesCreateParamDef, {
+					text: 'committed creation',
+					visibility: 'home',
+					localOnly: true,
+				}),
+				contractErrors(notesContracts['notes/create']),
+			);
+			expect(createdNote.userId).toBe(user.id);
 			await notePostProcessing.close();
 			expect((await fetchUserByIdOrFailFromDatabase(runtime.db, user.id)).notesCount).toBe(1);
 			expect(analytics).toHaveBeenCalledTimes(1);

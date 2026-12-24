@@ -4,6 +4,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { aliasedTable, and, desc, eq, getTableName, gt, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
 import { defineQueryPlan } from '@/db/prepared.js';
 import { UnrecoverableError } from 'bullmq';
@@ -829,6 +830,7 @@ export async function waitForDbOutboxJob(
 		let interval = EXECUTION_POLL_INITIAL_MS;
 		while (!expiry.signal.aborted) {
 			const row = await fetchQueueOutboxByIdFromDatabase(db, outboxId);
+			if (expiry.signal.aborted) break;
 			if (row == null) throw new Error(`Queue outbox execution outcome is unavailable: ${outboxId}`);
 			if (row.state === 'deadLetter') {
 				throw new Error(row.lastError?.message ?? 'Queue outbox job is dead-lettered');
@@ -838,18 +840,32 @@ export async function waitForDbOutboxJob(
 				return 'completed';
 			}
 			const job = await dbQueue.getJob(row.externalJobId ?? `outbox-${outboxId}`);
+			if (expiry.signal.aborted) break;
 			if ((await job?.getState()) === 'failed') throw new Error(job?.failedReason ?? 'Queue outbox job failed');
-			await new Promise<void>((resolve) => setTimeout(resolve, interval));
+			await sleep(interval, undefined, { signal: expiry.signal }).catch(() => {});
 			interval = Math.min(interval * 2, EXECUTION_POLL_MAX_MS);
 		}
 		return 'unconfirmed';
 	};
 	try {
 		// queue や DB が応答しない間は poll が進まないので、期限は poll の外で数える。
+		// 期限後に応答が届いても、poll は次の問い合わせやタイマーを始めない。
 		return await Promise.race([poll(), expired]);
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/** 予定ごとの今の状態。行が無い予定は含めない。 */
+export async function fetchQueueOutboxStatesFromDatabase(
+	db: MiDrizzleDatabase,
+	outboxIds: string[],
+): Promise<Map<string, QueueOutboxRow['state']>> {
+	const rows = await db
+		.select({ id: queueOutbox.id, state: queueOutbox.state })
+		.from(queueOutbox)
+		.where(inArray(queueOutbox.id, outboxIds));
+	return new Map(rows.map(({ id, state }) => [id, state]));
 }
 
 /** SQL の実行結果は Bull の retention・管理操作とは独立に確定する。 */

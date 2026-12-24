@@ -470,7 +470,7 @@ describe('queue outbox', () => {
 				baseWorkerOptions(runtime.config, QUEUE.DB),
 			);
 			await dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
-			await waitForDbOutboxJob(runtime.db, runtime.dbQueue, outboxId);
+			expect(await waitForDbOutboxJob(runtime.db, runtime.dbQueue, outboxId)).toBe('completed');
 			expect(executedNote).toBe(data.noteId);
 		} finally {
 			await worker.close();
@@ -777,12 +777,21 @@ describe('queue outbox', () => {
 			{ noteId: genId(), stage: 'fanout', silent: false, mentionedUserIds: [], reply: null, renote: null },
 			{ removeOnComplete: true },
 		);
-		const stalled = Promise.withResolvers<undefined>();
+		const stalled = Promise.withResolvers<Awaited<ReturnType<typeof runtime.dbQueue.getJob>>>();
+		const getState = vi.fn(async () => 'waiting');
 		const getJob = vi.spyOn(runtime.dbQueue, 'getJob');
 		if (stallQueue) getJob.mockReturnValue(stalled.promise);
 		try {
+			const startedAt = performance.now();
 			const waiting = waitForDbOutboxJob(runtime.db, runtime.dbQueue, outboxId, 1000);
 			expect(await Promise.race([waiting, delay(5000, 'still waiting')])).toBe('unconfirmed');
+			// タイマーは、期限より 1 ms ほど早く動くことがある。
+			expect(performance.now() - startedAt).toBeGreaterThan(990);
+			const reads = getJob.mock.calls.length;
+			stalled.resolve({ getState } as unknown as Awaited<typeof stalled.promise>);
+			await delay(600);
+			expect(getState).not.toHaveBeenCalled();
+			expect(getJob).toHaveBeenCalledTimes(reads);
 			// 25 ms 間隔で確かめ続けると 1 秒で 30 回を超える。
 			expect(getJob.mock.calls.length).toBeLessThanOrEqual(10);
 			expect(await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, outboxId))).toMatchObject([

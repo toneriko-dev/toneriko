@@ -27,6 +27,7 @@ import type { Config } from '@/config.js';
 import { queueRetentionOptions } from '@/core/queue/const.js';
 import {
 	EXECUTION_WAIT_TIMEOUT_MS,
+	fetchQueueOutboxStatesFromDatabase,
 	runInlineDbOutboxJobs,
 	waitForDbOutboxJob,
 } from '@/core/queue/queue-outbox-store.js';
@@ -1332,16 +1333,45 @@ export async function handleQueueNotePostCreate(
 }
 
 /**
+ * 終了を確認できない段が、worker に任せられる状態かをログに残す。
+ * デッドレターの段は管理者が再試行するまで、行が無い段はそのままでは、実行されない。
+ */
+async function logUnsettledNotePostCreateJobs(
+	deps: Pick<NoteCreationDependencies, 'db'>,
+	jobs: PersistedNote['outboxJobs'],
+): Promise<void> {
+	try {
+		const states = await fetchQueueOutboxStatesFromDatabase(
+			deps.db,
+			jobs.map((job) => job.outboxId),
+		);
+		for (const { outboxId, data } of jobs) {
+			const state = states.get(outboxId) ?? 'missing';
+			if (state === 'completed') continue;
+			const message = `Post-create ${data.stage} for note ${data.noteId} is unsettled: outbox ${outboxId} is ${state}`;
+			if (state === 'deadLetter' || state === 'missing') console.error(message);
+			else console.warn(message);
+		}
+	} catch (error) {
+		console.error(`Failed to check unsettled post-create stages for note ${jobs[0]!.data.noteId}`, error);
+	}
+}
+
+/**
  * required の段は、別の実行者に移っていれば期限まで終了を待つ。終了を確認できなければ false を返す。
  * 投稿は確定済みで、段の予定も outbox に残るので、失敗とは区別する (エラーを返すと、同じ投稿の再送を誘う)。
+ * required の段が失敗したときは、deferFailure なら false を返し、それ以外は例外を投げる。
+ * 予定がデッドレターになっていても、行が消えていても同じ。投稿は確定済みで、送り直しても段は進まず、投稿だけが増える。
  */
 async function runNotePostCreateBatch(
 	deps: NoteCreationDependencies,
 	jobs: PersistedNote['outboxJobs'],
 	required: boolean,
 	input?: NotePostCreateContext,
+	deferFailure = false,
 ): Promise<boolean> {
 	if (jobs.length === 0) return true;
+	const unsettled = new Map(jobs.map((job) => [job.outboxId, job]));
 	try {
 		// transaction 内の書き込みは outbox 行の削除だけなので、COMMIT で WAL の書き出しを待たない。
 		// クラッシュで削除が失われても、Redis・queue・通知の冪等キーで同じステージを再実行できる。
@@ -1361,25 +1391,28 @@ async function runNotePostCreateBatch(
 			},
 			{ asyncCommit: true },
 		);
+		// ここで終えた段は行が消えている。残りの段を待てなくても、消えた予定として記録しない。
+		for (const outboxId of ownedIds) unsettled.delete(outboxId);
 		if (required) {
 			// 期限は段ごとではなく、投稿 1 件の待機全体に適用する。
 			const deadline = Date.now() + EXECUTION_WAIT_TIMEOUT_MS;
-			for (const job of jobs) {
-				if (ownedIds.has(job.outboxId)) continue;
+			for (const job of unsettled.values()) {
 				const remaining = Math.max(0, deadline - Date.now());
 				if ((await waitForDbOutboxJob(deps.db, deps.dbQueue, job.outboxId, remaining)) === 'unconfirmed') {
-					console.warn(
-						`Post-create ${job.data.stage} for note ${job.data.noteId} is still pending in outbox ${job.outboxId}`,
-					);
+					// 応答は確認の結果によらないので、待たせない。
+					void logUnsettledNotePostCreateJobs(deps, [...unsettled.values()]);
 					return false;
 				}
+				unsettled.delete(job.outboxId);
 			}
 		}
 		return true;
 	} catch (error) {
 		console.error(`Failed to complete post-create batch for note ${jobs[0]!.data.noteId}`, error);
-		if (required) throw error;
-		return false;
+		if (!required) return false;
+		void logUnsettledNotePostCreateJobs(deps, [...unsettled.values()]);
+		if (deferFailure) return false;
+		throw error;
 	}
 }
 
@@ -1513,7 +1546,12 @@ export async function createNote(
 	silent = false,
 	persist: (insert: (db: MiDrizzleDatabase) => Promise<PersistedNote>) => Promise<PersistedNote> = (insert) =>
 		insert(deps.db),
-	options: { reservation?: NotePostProcessingReservation; signal?: AbortSignal } = {},
+	options: {
+		reservation?: NotePostProcessingReservation;
+		signal?: AbortSignal;
+		/** 保存後の反映に失敗しても、例外を投げずに保存した投稿を返す。失敗はログに残す。 */
+		deferFailedEffects?: boolean;
+	} = {},
 ): Promise<MiNote> {
 	if (data.reply && data.channel && data.reply.channelId !== data.channel.id) {
 		data.channel = data.reply.channelId ? await fetchChannelByIdFromDatabase(deps.db, data.reply.channelId) : null;
@@ -1722,7 +1760,7 @@ export async function createNote(
 	if (options.reservation) {
 		let requiredComplete = false;
 		try {
-			requiredComplete = await runNotePostCreateBatch(deps, awaited, true, context);
+			requiredComplete = await runNotePostCreateBatch(deps, awaited, true, context, options.deferFailedEffects);
 		} finally {
 			// 保存済み作成イベントは一度だけ試行し、未完了の必須効果は outbox の回復へ残す。
 			options.reservation.submit(deferredNotePostCreateTask(deps, requiredComplete ? deferred : [], analytics));
@@ -1730,7 +1768,7 @@ export async function createNote(
 	} else {
 		await runNoteAnalytics(deps, analytics);
 		// 必須の段を確認できなければ、残りの段も outbox の回復へ残す。
-		if (await runNotePostCreateBatch(deps, awaited, true, context)) {
+		if (await runNotePostCreateBatch(deps, awaited, true, context, options.deferFailedEffects)) {
 			await runNotePostCreateBatch(deps, deferred, false, context);
 		}
 	}
@@ -1837,6 +1875,10 @@ export async function prepareRemoteNoteEdit(
 	};
 }
 
+/**
+ * ローカルの利用者の投稿 (API と予約投稿) を作る。エラーは同じ投稿の再送や失敗の通知につながるので、保存後の反映の
+ * 失敗は outbox の回復に任せる。連合の受信は createNote を直接呼び、反映の失敗を受信ジョブの再試行に任せる。
+ */
 export async function fetchAndCreateNote(
 	deps: NoteCreationDependencies,
 	user: MiUser,
@@ -1858,7 +1900,7 @@ export async function fetchAndCreateNote(
 		apEmojis?: string[] | null;
 	},
 	persist?: Parameters<typeof createNote>[4],
-	options: Parameters<typeof createNote>[5] = {},
+	options: Omit<NonNullable<Parameters<typeof createNote>[5]>, 'deferFailedEffects'> = {},
 ): Promise<MiNote> {
 	const visibleUsers =
 		data.visibleUserIds.length > 0
@@ -1971,6 +2013,6 @@ export async function fetchAndCreateNote(
 		}),
 		false,
 		persist,
-		options,
+		{ ...options, deferFailedEffects: true },
 	);
 }

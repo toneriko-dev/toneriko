@@ -62,7 +62,9 @@ import {
 	createUserWithProfileAndPublickeyInDatabase,
 	fetchUserByIdOrFailFromDatabase,
 } from '@/core/user/user-store.js';
-import { createNote } from '@/core/note/note-creation-service.js';
+import { createNote, fetchAndCreateNote } from '@/core/note/note-creation-service.js';
+import { createNotePostProcessing } from '@/core/note/note-post-processing.js';
+import { FanoutTimelinePush } from '@/core/note/fanout-timeline-push.js';
 import { createNoteInDatabase, fetchNoteByIdFromDatabase } from '@/core/note/note-store.js';
 import { following } from '@/db/schema/following.js';
 import { createPollInDatabase, fetchPollByNoteIdOrFailFromDatabase } from '@/core/note/poll-store.js';
@@ -77,7 +79,11 @@ import {
 } from '@/core/relay/relay-store.js';
 import { fetchOrCreateSystemAccountInDatabase } from '@/core/system-account/system-account-logic.js';
 import { createFollowRequestInDatabase, followRequestExistsInDatabase } from '@/core/user/follow-request-store.js';
-import { countNoteDraftsByUserIdFromDatabase, fetchNoteDraftByIdFromDatabase } from '@/core/note/note-draft-store.js';
+import {
+	countNoteDraftsByUserIdFromDatabase,
+	createNoteDraftInDatabase,
+	fetchNoteDraftByIdFromDatabase,
+} from '@/core/note/note-draft-store.js';
 import {
 	createAbuseUserReportInDatabase,
 	fetchAbuseUserReportByIdFromDatabase,
@@ -106,6 +112,7 @@ import {
 	handleQueueRelationshipBlock,
 	handleQueueRelationshipFollow,
 } from '@/queue/handlers/relationship.js';
+import { handleQueuePostScheduledNote } from '@/queue/handlers/post-scheduled-note.js';
 import { performOneActivity } from '@/server/activitypub/inbox-dispatch.js';
 import { createQueueWorkers } from '@/queue/worker.js';
 import type { QueueShellDependencies, QueueWorkers } from '@/queue/worker.js';
@@ -126,6 +133,7 @@ import {
 	notesDraftsUpdateParamDef,
 } from '@/server/rest/note/note-drafts.js';
 import { parseApiParams } from '@/server/rest/validation.js';
+import { handleApiNotesCreate, notesCreateParamDef } from '@/server/rest/note/notes-create.js';
 import { handleApiNotesDelete } from '@/server/rest/note/notes-delete.js';
 import { handleApiNotesPollsVote } from '@/server/rest/note/notes-polls-vote.js';
 import {
@@ -2179,6 +2187,347 @@ describe('durable delivery', () => {
 			await handleApiNotesDelete(stopped, local, { noteId }, contractErrors(notesContracts['notes/delete']));
 			await startWorkers();
 			await expectDeliveredOnce({ path: new URL(remote.inbox).pathname, type: 'Delete' });
+		});
+	});
+
+	describe('投稿の保存後の反映', () => {
+		const requiredStages = ['antennas', 'fanout'];
+		const readRows = async () => {
+			const rows = await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.name, 'notePostCreate'));
+			return rows.map((row) => ({ ...row, stage: (row.data as { stage: string }).stage }));
+		};
+		const readRequiredRows = async () =>
+			(await readRows())
+				.filter((row) => requiredStages.includes(row.stage))
+				.toSorted((a, b) => a.stage.localeCompare(b.stage));
+		const notesOf = async (userId: string) =>
+			(await runtime.db.select({ id: note.id }).from(note).where(eq(note.userId, userId))).map(({ id }) => id);
+		const notificationTypesOf = async (userId: string) =>
+			(await runtime.redis.xrange(`notificationTimeline:${userId}`, '-', '+')).map(
+				([, fields]) => (JSON.parse(fields[1]!) as { type: string }).type,
+			);
+
+		async function disconnectTimelines(): Promise<void> {
+			const ended = new Promise<void>((resolve) => runtime.redisForTimelines.once('end', () => resolve()));
+			runtime.redisForTimelines.disconnect();
+			await ended;
+		}
+
+		afterEach(async () => {
+			if (runtime.redisForTimelines.status === 'end') await runtime.redisForTimelines.connect();
+		});
+
+		/** 投稿者、投稿を通知するフォロワー、投稿者を対象にするアンテナ。 */
+		async function createAudience() {
+			const author = await createLocalUser();
+			const follower = await createLocalUser();
+			await createFollowingInDatabase(runtime.db, {
+				id: genId(),
+				followerId: follower.id,
+				followeeId: author.id,
+				followerHost: null,
+				followeeHost: null,
+				notify: 'normal',
+			});
+			const antennaId = genId();
+			await createAntennaInDatabase(runtime.db, {
+				id: antennaId,
+				lastUsedAt: new Date(),
+				userId: follower.id,
+				name: 'durable',
+				src: 'users',
+				users: [`@${author.username}`],
+				withFile: false,
+				isActive: true,
+			});
+			return {
+				author,
+				follower,
+				timelines: [`userTimeline:${author.id}`, `homeTimeline:${follower.id}`, `antennaTimeline:${antennaId}`],
+			};
+		}
+
+		async function expectReflectedOnce(
+			{ author, follower, timelines }: Awaited<ReturnType<typeof createAudience>>,
+			noteId: string,
+		): Promise<void> {
+			await runtime.redisForTimelines.connect();
+			// 取得済みのままの段も、リースが切れた後の状態にする。
+			await runtime.db
+				.update(queueOutbox)
+				.set({ leaseExpiresAt: new Date(0) })
+				.where(eq(queueOutbox.state, 'publishing'));
+			await startWorkers();
+			const read = async () =>
+				await Promise.all(timelines.map((name) => runtime.redisForTimelines.lrange(`list:${name}`, 0, -1)));
+			await vi.waitFor(async () => expect(await read()).toEqual(timelines.map(() => [noteId])), { timeout: 15_000 });
+			await vi.waitFor(async () => expect(await notificationTypesOf(follower.id)).toEqual(['note']), {
+				timeout: 15_000,
+			});
+			await delay(2200);
+			expect(await read()).toEqual(timelines.map(() => [noteId]));
+			expect(await notificationTypesOf(follower.id)).toEqual(['note']);
+			expect(await notesOf(author.id)).toEqual([noteId]);
+			expect((await fetchUserByIdOrFailFromDatabase(runtime.db, author.id)).notesCount).toBe(1);
+		}
+
+		/** その場の反映が失敗し、回復に使う予定も失われた状態。行ロックの解放を待つ DELETE が、失敗の直後に消す。 */
+		function loseOutboxDuringFanout() {
+			let deleted: Promise<unknown> | undefined;
+			const flush = vi.spyOn(FanoutTimelinePush.prototype, 'flush').mockImplementationOnce(async () => {
+				deleted = runtime.db.delete(queueOutbox).execute();
+				await delay(300);
+				throw new Error('timeline write failed');
+			});
+			return async () => {
+				flush.mockRestore();
+				await deleted;
+			};
+		}
+
+		async function createPost(author: MiLocalUser) {
+			const notePostProcessing = createNotePostProcessing(() => {}, 2);
+			try {
+				return await handleApiNotesCreate(
+					{ ...deps, notePostProcessing },
+					author,
+					parseApiParams(notesCreateParamDef, { text: 'saved', visibility: 'home', localOnly: true }),
+					contractErrors(notesContracts['notes/create']),
+				);
+			} finally {
+				await notePostProcessing.close();
+			}
+		}
+
+		async function createDueDraft(author: MiLocalUser) {
+			const scheduledAt = new Date(Date.now() - 1000);
+			const id = genId();
+			await createNoteDraftInDatabase(runtime.db, {
+				id,
+				userId: author.id,
+				text: 'scheduled',
+				visibility: 'home',
+				localOnly: true,
+				pollMultiple: false,
+				scheduledAt,
+				isActuallyScheduled: true,
+			});
+			return { noteDraftId: id, scheduledAt: scheduledAt.getTime() };
+		}
+
+		test('タイムライン用の Valkey が止まっていても保存した投稿を返し、復旧後に 1 回分だけ反映する', async () => {
+			const audience = await createAudience();
+			const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+			await disconnectTimelines();
+			const { createdNote } = await createPost(audience.author);
+
+			expect(await notesOf(audience.author.id)).toEqual([createdNote.id]);
+			expect(await readRequiredRows()).toMatchObject(
+				requiredStages.map((stage) => ({ stage, state: 'ready', lastError: { message: 'Connection is closed.' } })),
+			);
+			expect(logged.mock.calls.map(([message]) => message)).toContain(
+				`Failed to complete post-create batch for note ${createdNote.id}`,
+			);
+			logged.mockRestore();
+			await expectReflectedOnce(audience, createdNote.id);
+		});
+
+		test('反映の予定が消えていても保存した投稿を返し、消えた段をログに残す', async () => {
+			const { author } = await createAudience();
+			const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+			const settle = loseOutboxDuringFanout();
+			try {
+				const { createdNote } = await createPost(author);
+				await settle();
+				expect(await notesOf(author.id)).toEqual([createdNote.id]);
+				expect(await readRequiredRows()).toEqual([]);
+				await vi.waitFor(() =>
+					expect(logged.mock.calls.map(([message]) => String(message))).toEqual(
+						expect.arrayContaining([
+							`Failed to complete post-create batch for note ${createdNote.id}`,
+							...requiredStages.map((stage) =>
+								expect.stringMatching(`^Post-create ${stage} for note ${createdNote.id} .* is missing$`),
+							),
+						]),
+					),
+				);
+			} finally {
+				await settle();
+				logged.mockRestore();
+			}
+		});
+
+		const deadLettered = {
+			state: 'deadLetter',
+			deadLetterReason: 'deliveryFailed',
+			leaseToken: null,
+			leaseExpiresAt: null,
+		} as const;
+		const takenOver = () => ({ leaseToken: genId(), leaseExpiresAt: new Date(Date.now() + 60 * 60 * 1000) });
+
+		/** 保存してからその場で反映するまでの間に、段ごとの予定を変えて投稿する。undefined の段は変えない。 */
+		async function createPostWithOutbox(
+			author: MiLocalUser,
+			change: (stage: string) => typeof deadLettered | ReturnType<typeof takenOver> | undefined,
+		) {
+			return await fetchAndCreateNote(
+				deps,
+				author,
+				{
+					createdAt: new Date(),
+					replyId: null,
+					renoteId: null,
+					fileIds: [],
+					text: 'saved',
+					cw: null,
+					visibility: 'home',
+					visibleUserIds: [],
+					channelId: null,
+					localOnly: true,
+					reactionAcceptance: null,
+					poll: null,
+				},
+				async (insert) => {
+					const persisted = await insert(runtime.db);
+					for (const { outboxId, data } of persisted.outboxJobs) {
+						const values = change(data.stage);
+						if (values != null) {
+							await runtime.db.update(queueOutbox).set(values).where(eq(queueOutbox.id, outboxId));
+						}
+					}
+					return persisted;
+				},
+			);
+		}
+
+		test.each(requiredStages)(
+			'%s の段だけが失敗で確定していても保存した投稿を返し、どちらの段の予定も残してログに残す',
+			async (deadStage) => {
+				const { author } = await createAudience();
+				const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+				try {
+					const created = await createPostWithOutbox(author, (stage) =>
+						stage === deadStage ? deadLettered : takenOver(),
+					);
+					expect(await notesOf(author.id)).toEqual([created.id]);
+					expect(await readRequiredRows()).toMatchObject(
+						requiredStages.map((stage) => ({ stage, state: stage === deadStage ? 'deadLetter' : 'publishing' })),
+					);
+					await vi.waitFor(() =>
+						expect(logged.mock.calls.map(([message]) => String(message))).toContainEqual(
+							expect.stringMatching(`^Post-create ${deadStage} for note ${created.id} .* is deadLetter$`),
+						),
+					);
+				} finally {
+					logged.mockRestore();
+				}
+			},
+		);
+
+		test.each(
+			requiredStages.flatMap((stage) => [
+				{ stage, state: 'deadLetter' as const },
+				{ stage, state: 'publishing' as const },
+			]),
+		)(
+			'$stage の段だけが別の実行者に渡っても ($state)、その場で終えた段は未完了として記録しない',
+			async ({ stage: handedOver, state }) => {
+				const { author } = await createAudience();
+				const messages: string[] = [];
+				const record = (message: unknown) => void messages.push(String(message));
+				const errors = vi.spyOn(console, 'error').mockImplementation(record);
+				const warnings = vi.spyOn(console, 'warn').mockImplementation(record);
+				try {
+					const created = await createPostWithOutbox(author, (stage) => {
+						if (stage !== handedOver) return undefined;
+						return state === 'deadLetter' ? deadLettered : takenOver();
+					});
+					expect(await readRequiredRows()).toMatchObject([{ stage: handedOver, state }]);
+					const unsettled = () => messages.filter((message) => message.startsWith('Post-create '));
+					await vi.waitFor(() => expect(unsettled()).not.toEqual([]));
+					expect(unsettled()).toEqual([
+						expect.stringMatching(`^Post-create ${handedOver} for note ${created.id} .* is ${state}$`),
+					]);
+				} finally {
+					errors.mockRestore();
+					warnings.mockRestore();
+				}
+			},
+		);
+
+		test('予約投稿は、反映に失敗しても投稿の成功だけを通知し、復旧後に 1 回分だけ反映する', async () => {
+			const audience = await createAudience();
+			const job = await createDueDraft(audience.author);
+			await disconnectTimelines();
+			await handleQueuePostScheduledNote(deps, job, true);
+
+			const noteIds = await notesOf(audience.author.id);
+			expect(noteIds).toHaveLength(1);
+			expect(await fetchNoteDraftByIdFromDatabase(runtime.db, job.noteDraftId)).toBeNull();
+			await vi.waitFor(async () =>
+				expect(await notificationTypesOf(audience.author.id)).toEqual(['scheduledNotePosted']),
+			);
+			await handleQueuePostScheduledNote(deps, job, true);
+			await expectReflectedOnce(audience, noteIds[0]!);
+			expect(await notificationTypesOf(audience.author.id)).toEqual(['scheduledNotePosted']);
+		});
+
+		test('予約投稿は、反映の予定が消えていても、失敗ではなく成功を 1 回だけ通知する', async () => {
+			const { author } = await createAudience();
+			const job = await createDueDraft(author);
+			const settle = loseOutboxDuringFanout();
+			try {
+				await handleQueuePostScheduledNote(deps, job, true);
+			} finally {
+				await settle();
+			}
+			expect(await notesOf(author.id)).toHaveLength(1);
+			await handleQueuePostScheduledNote(deps, job, true);
+			await vi.waitFor(async () => expect(await notificationTypesOf(author.id)).toEqual(['scheduledNotePosted']));
+			await delay(200);
+			expect(await notificationTypesOf(author.id)).toEqual(['scheduledNotePosted']);
+		});
+
+		test('予約投稿を保存できなければ、最後の試行で失敗を通知し、下書きを残す', async () => {
+			const { author } = await createAudience();
+			const job = await createDueDraft(author);
+			const transaction = vi.spyOn(runtime.db, 'transaction').mockRejectedValueOnce(new Error('commit failed'));
+			await expect(handleQueuePostScheduledNote(deps, job, true)).rejects.toThrow('commit failed');
+			transaction.mockRestore();
+			expect(await notesOf(author.id)).toEqual([]);
+			expect(await fetchNoteDraftByIdFromDatabase(runtime.db, job.noteDraftId)).not.toBeNull();
+			await vi.waitFor(async () => expect(await notificationTypesOf(author.id)).toEqual(['scheduledNotePostFailed']));
+		});
+
+		test('連合から受信した投稿は、反映に失敗するとエラーで再試行させ、再試行で増やさない', async () => {
+			const author = await createRemoteUser();
+			const uri = `${author.uri}/notes/${genId()}`;
+			const receive = async () =>
+				await performOneActivity(
+					deps,
+					author as MiRemoteUser,
+					{
+						type: 'Create',
+						id: `${uri}/activity`,
+						actor: author.uri,
+						object: {
+							id: uri,
+							type: 'Note',
+							attributedTo: author.uri,
+							to: ['https://www.w3.org/ns/activitystreams#Public'],
+							content: 'received',
+							published: new Date().toISOString(),
+						},
+					} as unknown as ICreate,
+					new Set(),
+				);
+			await disconnectTimelines();
+			await expect(receive()).rejects.toThrow('Connection is closed.');
+			const noteIds = await notesOf(author.id);
+			expect(noteIds).toHaveLength(1);
+			await runtime.redisForTimelines.connect();
+			await receive();
+			expect(await notesOf(author.id)).toEqual(noteIds);
 		});
 	});
 
