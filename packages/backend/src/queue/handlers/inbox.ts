@@ -5,7 +5,7 @@
 
 import { verifyRequestSignature } from '@/core/activitypub/http-signature.js';
 import * as Bull from 'bullmq';
-import { createJsonLd, JsonLdError } from '@/core/activitypub/json-ld.js';
+import { createJsonLd, JsonLdCompactionTimeoutError, JsonLdError } from '@/core/activitypub/json-ld.js';
 import { getApId, isActor, isDelete } from '@/core/activitypub/type.js';
 import type { IActivity } from '@/core/activitypub/type.js';
 import { StatusError } from '@/misc/status-error.js';
@@ -81,9 +81,16 @@ export async function flushQueueInboxUpdateInstanceQueue(): Promise<void> {
 	await updateInstanceQueue?.performAllNow();
 }
 
+/**
+ * LD 署名の検証で、外部の文書の取得を含む変換が期限を過ぎたときに試す回数。取得が一時的に遅いだけなら次は間に合う。
+ * 送り手が遅らせ続けても、1 件が受信の並列数を占める時間が増えすぎないよう、ほかの失敗の試行回数より少なくする。
+ */
+const MAX_COMPACTION_ATTEMPTS = 3;
+
 async function verifyAndResolveAuthUser(
 	deps: QueueInboxDependencies,
 	data: InboxJobData,
+	attemptsMade: number,
 ): Promise<{ authUser: AuthUser; activity: IActivity } | string> {
 	const signature = data.signature;
 	let activity = data.activity;
@@ -144,7 +151,8 @@ async function verifyAndResolveAuthUser(
 	// HTTP Signature の署名者は activity.actor と一致しなければならない。
 	if (!httpSignatureValidated || authUser.user.uri !== getApId(activity.actor)) {
 		// HTTP Signature が不一致でも LD Signature があれば検証する。
-		const ldSignature = activity.signature;
+		// 再試行でも検証できるよう、ジョブの入力からは署名を外さない。
+		const { signature: ldSignature, ...unsignedActivity } = activity;
 		if (!ldSignature) {
 			throw new Bull.UnrecoverableError(
 				`skip: http-signature verification failed and no LD-Signature. keyId=${signature.keyId}`,
@@ -172,10 +180,12 @@ async function verifyAndResolveAuthUser(
 
 		const jsonLd = createJsonLd(deps.httpRequestService);
 
-		delete activity.signature;
 		try {
-			activity = (await jsonLd.compact(activity)) as IActivity;
+			activity = (await jsonLd.compact(unsignedActivity)) as IActivity;
 		} catch (error) {
+			if (error instanceof JsonLdCompactionTimeoutError && attemptsMade + 1 < MAX_COMPACTION_ATTEMPTS) {
+				throw error;
+			}
 			throw new Bull.UnrecoverableError(`skip: failed to compact activity: ${error}`);
 		}
 		try {
@@ -227,7 +237,11 @@ async function verifyAndResolveAuthUser(
 	return { authUser, activity };
 }
 
-export async function handleQueueInbox(deps: QueueInboxDependencies, data: InboxJobData): Promise<string> {
+export async function handleQueueInbox(
+	deps: QueueInboxDependencies,
+	data: InboxJobData,
+	attemptsMade = 0,
+): Promise<string> {
 	// 一覧の照合はポート付きの項目 (許可リストの `host:port`) も扱うので、ポート込みのホストで判定する。
 	const host = extractDbHost(data.signature.keyId);
 	if (!isFederationAllowedHost(deps.config, deps.meta, host)) {
@@ -239,7 +253,7 @@ export async function handleQueueInbox(deps: QueueInboxDependencies, data: Inbox
 		return `Old keyId is no longer supported. ${keyIdLower}`;
 	}
 
-	const verified = await verifyAndResolveAuthUser(deps, data);
+	const verified = await verifyAndResolveAuthUser(deps, data, attemptsMade);
 	if (typeof verified === 'string') {
 		return verified;
 	}

@@ -54,6 +54,7 @@ import {
 	extractDbHost,
 	fetchNoteFromApId,
 	isFederationAllowedUri,
+	isResolveHistoryError,
 	isSelfHost,
 	parseLocalApUri,
 	resolveApObject,
@@ -506,13 +507,16 @@ export async function createNoteFromAp(
 				return { status: 'permerror' };
 			}
 			try {
-				const res = await resolveNote(deps, u);
+				// 引用が何段続いても取得数の上限がかかるよう、この受信で解決した URI の履歴を引き継ぐ。
+				const res = await resolveNote(deps, u, { resolver: history });
 				if (res == null || (res.userHost === null && res.localOnly)) {
 					return { status: 'permerror' };
 				}
 				return { status: 'ok', res };
 			} catch (e) {
-				return { status: e instanceof StatusError && !e.isRetryable ? 'permerror' : 'temperror' };
+				// 上限に達した引用は、引用を外して受け取る。再試行しても同じ数を取り直すだけになる。
+				const isPermanent = (e instanceof StatusError && !e.isRetryable) || isResolveHistoryError(e);
+				return { status: isPermanent ? 'permerror' : 'temperror' };
 			}
 		};
 

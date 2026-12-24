@@ -359,6 +359,17 @@ export async function signedPost(
 	});
 }
 
+/** 同じ `history` で既に解決した URI か、解決の上限に達した。取り直しても結果は変わらない。 */
+const ALREADY_RESOLVED_ERROR_ID = '0dc86cf6-7cd6-4e56-b1e6-5903d62d7ea5';
+const RESOLVE_LIMIT_ERROR_ID = 'd592da9f-822f-4d91-83d7-4ceefabcf3d2';
+
+export function isResolveHistoryError(error: unknown): boolean {
+	return (
+		error instanceof IdentifiableError &&
+		(error.id === ALREADY_RESOLVED_ERROR_ID || error.id === RESOLVE_LIMIT_ERROR_ID)
+	);
+}
+
 /**
  * 複数回の解決を跨いで再帰を防ぐ呼び出し元は、同じ `history` Set を明示的に使い回すこと。
  * 省略時は呼び出しごとに新しい Set を使うため、単発解決に限って使用できる。
@@ -378,10 +389,10 @@ export async function resolveApObject(
 	}
 
 	if (history.has(value)) {
-		throw new IdentifiableError('0dc86cf6-7cd6-4e56-b1e6-5903d62d7ea5', 'cannot resolve already resolved one');
+		throw new IdentifiableError(ALREADY_RESOLVED_ERROR_ID, 'cannot resolve already resolved one');
 	}
 	if (history.size > 256) {
-		throw new IdentifiableError('d592da9f-822f-4d91-83d7-4ceefabcf3d2', `hit recursion limit: ${extractDbHost(value)}`);
+		throw new IdentifiableError(RESOLVE_LIMIT_ERROR_ID, `hit recursion limit: ${extractDbHost(value)}`);
 	}
 	history.add(value);
 

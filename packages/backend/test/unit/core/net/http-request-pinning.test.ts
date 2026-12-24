@@ -79,6 +79,34 @@ describe('core:net:HttpRequestService の接続先固定', () => {
 		} as unknown as typeof config);
 	}
 
+	test('名前解決を待つ間も期限で終わり、同じホストへのほかの通信には影響しない', async () => {
+		vi.stubEnv('NODE_ENV', 'production');
+		const lookup = Promise.withResolvers<{ address: string; family: number }[]>();
+		const spy = vi
+			.spyOn(dns.promises, 'lookup')
+			.mockImplementation((() => lookup.promise) as unknown as typeof dns.promises.lookup);
+		const service = serviceWith(['127.0.0.0/8']);
+		const url = `http://slow.test:${allowedPort}/`;
+
+		const deadline = new AbortController();
+		const aborted = service.send(url, { signal: deadline.signal });
+		const expired = service.send(url, { timeout: 20 });
+		const patient = service.send(url);
+		deadline.abort(new DOMException('expired', 'TimeoutError'));
+		await expect(aborted).rejects.toMatchObject({ name: 'TimeoutError' });
+		await expect(expired).rejects.toMatchObject({ name: 'AbortError' });
+		expect(hits).toEqual([]);
+
+		lookup.resolve([{ address: '127.0.0.1', family: 4 }]);
+		expect(await (await patient).text()).toBe('allowed');
+		// 期限で終わった通信は、名前が解決しても接続しない。
+		expect(hits).toEqual([`allowed:slow.test:${allowedPort}`]);
+		// 期限で終わったことを、名前解決の失敗として覚えない。
+		const lookups = spy.mock.calls.length;
+		expect(await (await service.send(url)).text()).toBe('allowed');
+		expect(spy).toHaveBeenCalledTimes(lookups);
+	});
+
 	test('検査した IP へ接続し、Host ヘッダは元のホスト名のまま送る', async () => {
 		// 127.0.0.0/8 を許可しないと検査で弾かれるので、許可したうえで固定だけを見る。
 		vi.stubEnv('NODE_ENV', 'production');

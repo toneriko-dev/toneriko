@@ -56,6 +56,7 @@ import type {
 	IUpdate,
 } from '@/core/activitypub/type.js';
 import { parseId } from '@/misc/id/parse-id.js';
+import { isQuote, isRenote } from '@/misc/is-renote.js';
 import { isDuplicateKeyValueDatabaseError } from '@/misc/is-duplicate-key-value-database-error.js';
 import { followRequestExistsInDatabase } from '@/core/user/follow-request-store.js';
 import { followingExistsInDatabase } from '@/core/user/following-store.js';
@@ -406,16 +407,18 @@ async function announceNoteFromAp(
 
 		let renote;
 		try {
-			renote = await resolveNote(deps, target, { resolver: history });
+			renote = await resolveNote(deps, target, {
+				resolver: history,
+				// 種別を見るために URI から取得した内容は、ID と取得元の一致を確かめてあるので、取り直さずに取り込む。
+				// 活動に埋め込まれた内容は、ID の URI から取り直して確かめる。
+				...(typeof activity.object === 'string' ? { sentFrom: new URL(activity.object) } : {}),
+			});
 			if (renote == null) {
 				return 'announce target is null';
 			}
 		} catch (err) {
-			if (err instanceof StatusError) {
-				if (!err.isRetryable) {
-					return `Ignored announce target ${target.id} - ${err.statusCode}`;
-				}
-				return `Error in announce target ${target.id} - ${err.statusCode}`;
+			if (err instanceof StatusError && !err.isRetryable) {
+				return `Ignored announce target ${target.id} - ${err.statusCode}`;
 			}
 			throw err;
 		}
@@ -432,6 +435,11 @@ async function announceNoteFromAp(
 
 		if ((renote.userHost === null && renote.localOnly) || !(await isVisibleForMe(deps, renote, actor.id))) {
 			return 'skip: invalid actor for this activity';
+		}
+
+		// API の notes/create と同じく、引用でないリノートはリノートできない。
+		if (isRenote(renote) && !isQuote(renote)) {
+			return 'skip: cannot renote a pure renote';
 		}
 
 		const activityAudience = await parseAudience(deps, actor, activity.to, activity.cc, history);
