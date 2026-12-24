@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { loadConfig } from '@/config.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
@@ -21,8 +21,17 @@ import {
 	createBlockingInDatabase,
 	fetchBlockingByBlockerIdAndBlockeeIdFromDatabase,
 } from '@/core/user/blocking-store.js';
-import { handleApiFollowingCreate } from '@/server/rest/user/following.js';
-import { updateUserProfileInDatabase } from '@/core/user/user-profile-store.js';
+import {
+	acceptAllFollowRequests,
+	acceptFollowRequest,
+	FollowConditionChangedError,
+	handleApiFollowingCreate,
+	insertFollowingWithSideEffects,
+} from '@/server/rest/user/following.js';
+import {
+	fetchUserProfileByUserIdOrFailFromDatabase,
+	updateUserProfileInDatabase,
+} from '@/core/user/user-profile-store.js';
 import { genId } from '@/misc/id/gen-id.js';
 import {
 	handleQueueRelationshipBlock,
@@ -429,6 +438,97 @@ describe('hono-queue-relationship', () => {
 				}
 			},
 		);
+
+		describe('承認を待っている同じ Follow が、期間の後にもう一度届いたとき', () => {
+			/** 期間が 2 時間の利用者へ、1 時間前に見つけたアカウントから requestId の Follow が届き、期間が過ぎた状態にする。 */
+			async function createPending(options: { autoAcceptFollowed?: boolean; isLocked?: boolean } = {}) {
+				const followee = await createFollowee(null, 7200, options.autoAcceptFollowed);
+				if (options.isLocked) await updateUserInDatabase(deps.db, followee.id, { isLocked: true });
+				const follower = await createTestRemoteUser(deps, 'new-account.example.com', Date.now() - HOUR);
+				const requestId = `${follower.uri}/follows/1`;
+				const receive = async (id = requestId) =>
+					await handleQueueRelationshipFollow(deps, {
+						from: { id: follower.id },
+						to: { id: followee.id },
+						requestId: id,
+					});
+				const fetchRequest = async () => await fetchFollowRequestFromDatabase(deps.db, follower.id, followee.id);
+				expect(await receive()).toBe('ok: follow request created');
+				const pending = await fetchRequest();
+				vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 2 * HOUR });
+				return { followee, follower, receive, fetchRequest, pending };
+			}
+
+			const countAccepts = async (follower: MiUser) =>
+				(await deps.db.select().from(queueOutbox)).filter(({ data }) => {
+					const text = JSON.stringify(data);
+					return text.includes('Accept') && text.includes(follower.uri!);
+				}).length;
+
+			afterEach(() => {
+				vi.useRealTimers();
+			});
+
+			test('同じ申請が残り、承認を送らない', async () => {
+				const { followee, follower, receive, fetchRequest, pending } = await createPending();
+				expect(await receive()).toBe('ok: follow request already pending');
+				expect(await receive()).toBe('ok: follow request already pending');
+				expect(await fetchRequest()).toEqual(pending);
+				expect(await resultOf(follower, followee)).toEqual(['request']);
+				expect(await countAccepts(follower)).toBe(0);
+			});
+
+			test('判定の後に申請が保存されても、保存する時点で読み直して残す', async () => {
+				const { followee, follower, pending } = await createPending();
+				await expect(
+					insertFollowingWithSideEffects(deps, follower, followee, {
+						followeeProfile: await fetchUserProfileByUserIdOrFailFromDatabase(deps.db, followee.id),
+						requestId: pending!.requestId!,
+					}),
+				).rejects.toBeInstanceOf(FollowConditionChangedError);
+				expect(await resultOf(follower, followee)).toEqual(['request']);
+			});
+
+			test('別の ID の新しい Follow は承認する', async () => {
+				const { followee, follower, receive } = await createPending();
+				expect(await receive(`${follower.uri}/follows/2`)).toBe('ok');
+				expect(await resultOf(follower, followee)).toEqual(['following']);
+				expect(await countAccepts(follower)).toBe(1);
+			});
+
+			test('本人が承認すると成立し、その後に届いても成立したまま', async () => {
+				const { followee, follower, receive } = await createPending();
+				await acceptFollowRequest(deps, followee, follower);
+				expect(await receive()).toBe('ok: follow activity already accepted');
+				expect(await resultOf(follower, followee)).toEqual(['following']);
+				expect(await countAccepts(follower)).toBe(1);
+			});
+
+			test('鍵を外したときの一括の承認では、先に同じ Follow が届いても成立する', async () => {
+				const { followee, follower, receive } = await createPending({ isLocked: true });
+				await updateUserInDatabase(deps.db, followee.id, { isLocked: false });
+				expect(await receive()).toBe('ok: follow request already pending');
+				await acceptAllFollowRequests(
+					deps,
+					(await fetchUserByIdOrFailFromDatabase(deps.db, followee.id)) as MiLocalUser,
+				);
+				expect(await resultOf(follower, followee)).toEqual(['following']);
+			});
+
+			test('フォローしている相手を自動で承認する設定なら、フォローした後に届くと成立する', async () => {
+				const { followee, follower, receive } = await createPending({ autoAcceptFollowed: true });
+				await createFollowingInDatabase(deps.db, { id: genId(), followerId: followee.id, followeeId: follower.id });
+				expect(await receive()).toBe('ok');
+				expect(await resultOf(follower, followee)).toEqual(['following']);
+			});
+
+			test('承認制をやめた後に届くと成立する', async () => {
+				const { followee, follower, receive } = await createPending();
+				await updateUserProfileInDatabase(deps.db, followee.id, { followApprovalRemoteSeconds: null });
+				expect(await receive()).toBe('ok');
+				expect(await resultOf(follower, followee)).toEqual(['following']);
+			});
+		});
 
 		test('設定を変えても、成立しているフォローは残る', async () => {
 			const followee = await createFollowee(null, null);

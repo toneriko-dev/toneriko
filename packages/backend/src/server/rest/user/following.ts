@@ -13,7 +13,7 @@ import { enqueueAccountUpdateDeliveryInOutbox } from '@/core/account/account-upd
 import { createDeliverJob } from '@/core/queue/deliver-queue.js';
 import { commitWithDeliveries, enqueueDbJobInOutbox } from '@/core/queue/queue-outbox-store.js';
 import type { DeliveryEnqueuer } from '@/core/queue/queue-outbox-store.js';
-import { isNewAccountFollowApprovalRequired } from '@/core/user/follow-approval.js';
+import { isNewAccountFollowApprovalRequired, isPendingFollowRedelivery } from '@/core/user/follow-approval.js';
 import {
 	followAcceptanceKey,
 	hasAcceptedFollowInDatabase,
@@ -660,6 +660,13 @@ export async function insertFollowingWithSideEffects(
 				followeeProfile: options.followeeProfile,
 				byFollowBack: options.approvedByFollowBack ?? false,
 			});
+			if (
+				isRemoteUser(follower) &&
+				!options.approvedByFollowBack &&
+				isPendingFollowRedelivery(request, options.requestId, options.followeeProfile)
+			) {
+				throw new FollowConditionChangedError();
+			}
 		}
 		await createFollowingInDatabase(db, {
 			id: genId(),
