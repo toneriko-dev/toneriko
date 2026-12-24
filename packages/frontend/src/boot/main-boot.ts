@@ -151,7 +151,7 @@ export async function mainBoot(app: App<Element>, setRootComponent: (component: 
 
 		function onAnnouncementCreated(ev: { announcement: Misskey.entities.Announcement }) {
 			const announcement = ev.announcement;
-			if (announcement.display === 'dialog') {
+			if (announcement.display === 'dialog' && isAnnouncementActive(announcement, Date.now())) {
 				const { dispose } = popup(
 					MkAnnouncementDialog,
 					{
