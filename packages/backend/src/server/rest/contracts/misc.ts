@@ -1828,6 +1828,11 @@ export const endpointMetas = {
 					code: 'NO_SUCH_CODE',
 					id: '97c1f576-e4b8-4b8a-a6dc-9cb65e7f6f85',
 				},
+				usedEmailAddress: {
+					message: 'This email address is already in use.',
+					code: 'USED_EMAIL_ADDRESS',
+					id: 'ee4a2c40-3a5a-4a0e-9d1c-6f5c0b8f6c57',
+				},
 			},
 		},
 		paramDef: verifyEmailParamDef,
