@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
 import { queueOutbox } from '@/db/schema/queue-outbox.js';
-import type { DeliverJobData } from '@/core/queue/types.js';
+import type { DbJobMap, DeliverJobData } from '@/core/queue/types.js';
 import { loadConfig } from '@/config.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
@@ -24,7 +24,6 @@ import { fetchBlockingByBlockerIdAndBlockeeIdFromDatabase } from '@/core/user/bl
 import { createNoteInDatabase, fetchNoteByIdFromDatabase, fetchNoteByUriFromDatabase } from '@/core/note/note-store.js';
 import { fetchNoteReactionByUserAndNoteFromDatabase } from '@/core/note/note-reaction-store.js';
 import { handleQueueAccountMove } from '@/server/rest/account/account-move.js';
-import type { DbJobMap } from '@/core/queue/types.js';
 import { genId } from '@/misc/id/gen-id.js';
 import { performOneActivity } from '@/server/activitypub/inbox-dispatch.js';
 import type { InboxDispatchDependencies } from '@/server/activitypub/inbox-dispatch.js';
