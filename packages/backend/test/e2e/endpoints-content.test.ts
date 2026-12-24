@@ -434,22 +434,6 @@ describe('Endpoints', () => {
 			expect(invalid.status).toBe(400);
 		});
 
-		test('email address availability validates format', async () => {
-			const available = await api('email-address/available', {
-				emailAddress: 'available@example.com',
-			});
-			expect(available.status).toBe(200);
-			expect(available.body.available).toBe(true);
-			expect(available.body.reason).toBeNull();
-
-			const invalid = await api('email-address/available', {
-				emailAddress: 'invalid-email',
-			});
-			expect(invalid.status).toBe(200);
-			expect(invalid.body.available).toBe(false);
-			expect(invalid.body.reason).toBe('format');
-		});
-
 		test('online users count supports GET and cache header', async () => {
 			const res = await relativeFetch('api/get-online-users-count');
 

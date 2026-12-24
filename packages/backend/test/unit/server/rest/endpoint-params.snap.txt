@@ -650,7 +650,6 @@ drive/stream.untilId: pattern="^[a-zA-Z0-9]+$" format="misskey:id"
 drive/stream.sinceDate: minimum=-9007199254740991 maximum=9007199254740991
 drive/stream.untilDate: minimum=-9007199254740991 maximum=9007199254740991
 drive/stream.type: pattern="^[a-zA-Z/\\-*]+$"
-email-address/available: required=["emailAddress"]
 emoji: required=["name"]
 endpoint: required=["endpoint"]
 federation/followers: required=["host"]

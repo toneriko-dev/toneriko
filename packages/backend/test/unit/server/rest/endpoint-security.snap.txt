@@ -203,7 +203,6 @@ drive/folders/find: credential kind=read:drive
 drive/folders/show: credential kind=read:drive
 drive/folders/update: credential kind=write:drive
 drive/stream: credential kind=read:drive
-email-address/available: anonymous
 emoji: anonymous
 emojis: anonymous
 endpoint: anonymous

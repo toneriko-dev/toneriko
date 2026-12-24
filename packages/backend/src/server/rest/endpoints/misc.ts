@@ -28,11 +28,7 @@ import {
 	handleApiAnnouncementUnreact,
 	handleApiAnnouncements,
 } from '../announcement/announcements.js';
-import {
-	handleApiEmailAddressAvailable,
-	handleApiGetOnlineUsersCount,
-	handleApiUsernameAvailable,
-} from '../auth/availability.js';
+import { handleApiGetOnlineUsersCount, handleApiUsernameAvailable } from '../auth/availability.js';
 import { handleApiMiauthGenToken } from '../auth/miauth.js';
 import { handleApiRequestResetPassword, handleApiResetPassword } from '../auth/password-reset.js';
 import { handleApiGetAvatarDecorations } from '../avatar-decoration/avatar-decorations.js';
@@ -82,7 +78,6 @@ export const miscEndpoints = implementEndpoints<ShellDependencies>()(miscContrac
 	'blocking/create': async ({ deps, input, me }) => await handleApiBlockingCreate(deps, me, input),
 	'blocking/delete': async ({ deps, input, me }) => await handleApiBlockingDelete(deps, me, input),
 	'blocking/list': async ({ deps, input, me }) => await handleApiBlockingList(deps, me, input),
-	'email-address/available': async ({ deps, input }) => await handleApiEmailAddressAvailable(deps, input),
 	endpoint: async ({ input }) => await handleApiEndpoint(input),
 	'fetch-external-resources': async ({ deps, input, me }) => await handleApiFetchExternalResources(deps, me, input),
 	'get-avatar-decorations': async ({ deps, me }) => await handleApiGetAvatarDecorations(deps, me),

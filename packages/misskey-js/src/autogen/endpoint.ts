@@ -309,8 +309,6 @@ import type {
     DriveFoldersUpdateResponse,
     DriveStreamRequest,
     DriveStreamResponse,
-    EmailAddressAvailableRequest,
-    EmailAddressAvailableResponse,
     EmojiRequest,
     EmojiResponse,
     EmojisResponse,
@@ -3466,11 +3464,6 @@ export type Endpoints = {
             | 'PERMISSION_DENIED'
             | 'YOUR_ACCOUNT_SUSPENDED';
         reqOptional: true;
-    };
-    'email-address/available': {
-        req: EmailAddressAvailableRequest;
-        res: EmailAddressAvailableResponse;
-        err: 'INTERNAL_ERROR' | 'INVALID_PARAM' | 'PAYLOAD_TOO_LARGE';
     };
     emoji: {
         req: EmojiRequest;

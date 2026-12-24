@@ -7190,32 +7190,6 @@ export interface Locale extends ILocale {
          */
         "maxImagesPerRequestDescription": string;
     };
-    "_emailUnavailable": {
-        /**
-         * 既に使用されています
-         */
-        "used": string;
-        /**
-         * 形式が正しくありません
-         */
-        "format": string;
-        /**
-         * 恒久的に使用可能なアドレスではありません
-         */
-        "disposable": string;
-        /**
-         * 正しいメールサーバーではありません
-         */
-        "mx": string;
-        /**
-         * メールサーバーが応答しません
-         */
-        "smtp": string;
-        /**
-         * このメールアドレスでは登録できません
-         */
-        "banned": string;
-    };
     "_ffVisibility": {
         /**
          * 公開

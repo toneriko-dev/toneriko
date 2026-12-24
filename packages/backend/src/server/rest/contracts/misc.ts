@@ -17,7 +17,7 @@ import {
 	announcementsParamDef,
 } from '@/server/rest/announcement/announcements.js';
 import { apGetParamDef, apShowParamDef } from '@/server/rest/activitypub/ap.js';
-import { emailAddressAvailableParamDef, usernameAvailableParamDef } from '@/server/rest/auth/availability.js';
+import { usernameAvailableParamDef } from '@/server/rest/auth/availability.js';
 import { getAvatarDecorationsParamDef } from '@/server/rest/avatar-decoration/avatar-decorations.js';
 import { emojiParamDef, v2AdminEmojiListParamDef } from '@/server/rest/emoji/emojis.js';
 import { endpointParamDef } from '@/server/rest/endpoint-info.js';
@@ -375,33 +375,6 @@ export const endpointMetas = {
 			},
 		},
 		paramDef: blockingListParamDef,
-	}),
-	'email-address/available': defineContract({
-		meta: {
-			allowQuery: true,
-			tags: ['users'],
-
-			requireCredential: false,
-
-			res: {
-				type: 'object',
-				optional: false,
-				nullable: false,
-				properties: {
-					available: {
-						type: 'boolean',
-						optional: false,
-						nullable: false,
-					},
-					reason: {
-						type: 'string',
-						optional: false,
-						nullable: true,
-					},
-				},
-			},
-		},
-		paramDef: emailAddressAvailableParamDef,
 	}),
 	emoji: defineContract({
 		meta: {

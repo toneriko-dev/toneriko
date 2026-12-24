@@ -5,7 +5,6 @@
 
 import type { Params } from '../validation.js';
 import { z } from 'zod';
-import type { EmailService } from '@/core/email/email-service.js';
 import { isUsedUsername } from '@/core/account/used-username-store.js';
 import { countUsersActiveAfterFromDatabase, isLocalUsernameTaken } from '@/core/user/user-store.js';
 import { USER_ONLINE_THRESHOLD } from '@/const.js';
@@ -17,15 +16,10 @@ import { parseApiParams } from '../validation.js';
 export type AvailabilityDependencies = {
 	db: MiDrizzleDatabase;
 	meta: MiMeta;
-	emailService: Pick<EmailService, 'validateEmailForAccount'>;
 };
 
 export const usernameAvailableParamDef = z.object({
 	username: localUsernameSchema,
-});
-
-export const emailAddressAvailableParamDef = z.object({
-	emailAddress: z.string(),
 });
 
 export async function handleApiUsernameAvailable(
@@ -43,13 +37,6 @@ export async function handleApiUsernameAvailable(
 	return {
 		available: !exists && !used && !preserved,
 	};
-}
-
-export async function handleApiEmailAddressAvailable(
-	deps: AvailabilityDependencies,
-	params: Params<typeof emailAddressAvailableParamDef>,
-): ReturnType<EmailService['validateEmailForAccount']> {
-	return await deps.emailService.validateEmailForAccount(params.emailAddress);
 }
 
 export async function handleApiGetOnlineUsersCount(deps: AvailabilityDependencies): Promise<{ count: number }> {

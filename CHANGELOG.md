@@ -361,6 +361,7 @@
 - Fix: `misskey-js` のモデレーションログ型に `pauseQueue` / `resumeQueue` が含まれておらず、キューの一時停止・再開のログを型付きで扱えなかった問題を修正
 - Fix: 管理画面の設定検索で、リモートノートの削除設定の項目が見つからない問題を修正
 - Fix: コントロールパネルの広告で、夏時間の切り替えをまたぐ掲載開始・終了日時が 1 時間ずれて表示・保存される問題を修正
+- Change: 登録画面で、メールアドレスの入力中に使えるかどうかを表示しないように
 - Fix: 一覧の続きの読み込みに失敗すると、何も表示されずに止まる問題を修正 (理由と再試行ボタンを出す)
 
 ### Server
@@ -654,6 +655,7 @@
 - Fix: 二要素認証の設定用の秘密鍵を 1 度だけ使えるようにし、設定の完了・解除・管理者による解除で消すように (更新したときに設定の途中だった場合は、設定を最初からやり直してください)
 - Fix: 削除の処理中のアカウントでは、ログイン・アクセストークンの利用・アプリの認可ができないように。凍結中のアカウントでは、アプリの認可もできないように
 - Fix: `admin/accounts/create` をrootしか使えず、後から管理者ロールを付与したアカウントが弾かれていた問題を修正 (管理者なら使えるように)
+- Change: API `email-address/available` を廃止。メールアドレスの形式や重複などの検査は、メールアドレスの設定 (`i/update-email`) のときに行います
 - Fix: `admin/queue/stats` が必要とするAPI権限が `read:admin:emoji` になっていた問題を修正 (`read:admin:queue` に訂正)
 - Change: 下書きの API (`notes/drafts/create`、`notes/drafts/update`、`notes/drafts/delete`) に必要な権限を `write:account` から `write:notes` に、`drive/files/attached-chat-messages` に必要な権限を `read:drive` から `read:chat` に変更
 	- 新しい権限を持たないアクセストークンでは `PERMISSION_DENIED` になります。これらの API を使うアプリは、必要な権限を加えて、利用者に許可を取り直してください。下書きの一覧と件数 (`read:account`) は変わりません。
