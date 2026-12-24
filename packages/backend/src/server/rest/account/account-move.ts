@@ -461,11 +461,11 @@ async function moveFromLocal(
 		};
 	});
 
+	publishAccountMoveAfterCommit(deps, outboxIds.followUp);
 	deps.publishInternalEvent?.('localUserUpdated', updatedSrc);
 
 	publishAccountUpdateDeliveryAfterCommit(deps, outboxIds.update);
 	publishActivityBroadcastAfterCommit(deps, outboxIds.move);
-	publishAccountMoveAfterCommit(deps, outboxIds.followUp);
 	// リレー配信は fire-and-forget とし、アカウント移行の完了を待たせない。
 	const updateAct = renderOnce(async () =>
 		addActivityContext(deps.config, renderUpdate(deps.config, await renderPerson(deps, updatedSrc), updatedSrc)),
