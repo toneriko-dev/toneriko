@@ -5,7 +5,7 @@
 
 import { createServer } from 'node:net';
 import type { AddressInfo, Server, Socket } from 'node:net';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { loadConfig } from '@/config.js';
 import { registrationTicket } from '@/db/schema/registration-ticket.js';
@@ -359,6 +359,70 @@ describe('登録の流れ', () => {
 				expect(codes(results)).toEqual(['USED_EMAIL_ADDRESS', 'USED_EMAIL_ADDRESS', 'ok']);
 				expect(await verifiedProfiles(emailAddress)).toHaveLength(1);
 			}
+		});
+
+		describe('ドメインの大文字と小文字だけが違うとき', () => {
+			async function requestSignupBy(emailAddress: string) {
+				const username = unique();
+				configure({ email: true });
+				await signup({ username, emailAddress });
+				const code = receiveCode();
+				return {
+					confirm: async () => await complete(code),
+					fetchUserId: async () => (await fetchLocalUserByUsernameFromDatabase(runtime.db, username))?.id,
+				};
+			}
+
+			async function requestChangeBy(emailAddress: string) {
+				const { userId, code } = await requestChange(emailAddress);
+				return { confirm: async () => await verify(code), fetchUserId: async () => userId };
+			}
+
+			const requests = { 登録: requestSignupBy, 変更: requestChangeBy };
+
+			test.each([
+				['登録', '登録'],
+				['登録', '変更'],
+				['変更', '登録'],
+				['変更', '変更'],
+			] as const)('%sの後に%sを確認しても、確認済みになるのは先の 1 人だけ', async (first, second) => {
+				for (const domains of [
+					['example.test', 'Example.TEST'],
+					['Example.TEST', 'example.test'],
+				]) {
+					const local = unique();
+					const former = await requests[first](`${local}@${domains[0]}`);
+					const latter = await requests[second](`${local}@${domains[1]}`);
+					await former.confirm();
+					await expect(latter.confirm()).rejects.toMatchObject({ code: 'USED_EMAIL_ADDRESS' });
+
+					const userIds = [await former.fetchUserId(), await latter.fetchUserId()].filter((id) => id != null);
+					const verified = await runtime.db
+						.select({ userId: userProfile.userId })
+						.from(userProfile)
+						.where(and(inArray(userProfile.userId, userIds), eq(userProfile.emailVerified, true)));
+					expect(verified).toEqual([{ userId: userIds[0] }]);
+				}
+			});
+
+			test('登録済みのアドレスとして、登録と変更の申し込みを受け付ける', async () => {
+				const local = unique();
+				await (await requestSignupBy(`${local}@example.test`)).confirm();
+				expect(await runtime.emailService.validateEmailForAccount(`${local}@EXAMPLE.test`)).toMatchObject({
+					available: false,
+					reason: 'used',
+				});
+				mail.mails.length = 0;
+				await signup({ username: unique(), emailAddress: `${local}@EXAMPLE.test` });
+				expect(signupMails()[0]!.body).toContain('already exists');
+			});
+
+			test('@ より前の違いは、別のアドレスとして扱う', async () => {
+				const local = unique();
+				await (await requestSignupBy(`a${local}@example.test`)).confirm();
+				const other = await requestChangeBy(`A${local}@Example.test`);
+				await expect(other.confirm()).resolves.toBeUndefined();
+			});
 		});
 
 		test('確認の途中で別のアドレスへ変わると、変更後のアドレスを確認済みにしない', async () => {
