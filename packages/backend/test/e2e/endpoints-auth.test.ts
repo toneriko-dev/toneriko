@@ -43,7 +43,7 @@ import {
 	createRoleAssignmentInDatabase,
 	createRoleInDatabase,
 	createSigninInDatabase,
-	createSwSubscriptionInDatabase,
+	registerSwSubscriptionInDatabase,
 	createUserInDatabase,
 	createUserListInDatabase,
 	createUserListMembershipInDatabase,
@@ -487,7 +487,7 @@ describe('Endpoints', () => {
 	describe('sw endpoints', () => {
 		test('sw/show-registration returns own subscription or null', async () => {
 			const endpoint = `https://push.example.test/${genId()}`;
-			await createSwSubscriptionInDatabase(db, {
+			await registerSwSubscriptionInDatabase(db, {
 				id: genId(),
 				userId: alice.id,
 				endpoint,

@@ -11,6 +11,13 @@ import { z } from 'zod';
  */
 export const antennaKeywordMatrixSchema = z.array(z.array(z.string().max(200)).max(10)).max(100);
 
+/**
+ * アンテナの対象ユーザーの一覧。投稿ごと・アンテナごとに先頭から照合し、一覧はアンテナの更新のたびに読み直すため、
+ * 件数と長さを制限する。1000 件の照合は 1 ms に収まり、リストに入れられる人数の既定値 (50 人) より十分に多い。
+ * 1 件の長さは、username (128 文字) と host (512 文字) に「@」2 つを足した最大の長さ。
+ */
+export const antennaUsersSchema = z.array(z.string().max(642)).max(1000);
+
 export function compactAntennaKeywords(matrix: string[][]): string[][] {
 	return matrix.map((group) => group.filter((keyword) => keyword !== '')).filter((group) => group.length > 0);
 }

@@ -44,7 +44,7 @@ import {
 	createRoleAssignmentInDatabase,
 	createRoleInDatabase,
 	createSigninInDatabase,
-	createSwSubscriptionInDatabase,
+	registerSwSubscriptionInDatabase,
 	createUserInDatabase,
 	createUserPendingInDatabase,
 	createUserSecurityKeyInDatabase,

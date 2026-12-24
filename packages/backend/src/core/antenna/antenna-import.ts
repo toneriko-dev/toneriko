@@ -5,7 +5,7 @@
 
 import { z } from 'zod';
 import type { AntennaCreateValues } from '@/core/antenna/antenna-store.js';
-import { antennaKeywordMatrixSchema } from '@/core/antenna/antenna-keywords.js';
+import { antennaKeywordMatrixSchema, antennaUsersSchema } from '@/core/antenna/antenna-keywords.js';
 import { genId } from '@/misc/id/gen-id.js';
 
 function hasKeyword(matrix: string[][]): boolean {
@@ -16,10 +16,10 @@ const exportedAntennaSchema = z
 	.object({
 		name: z.string().min(1).max(100),
 		src: z.enum(['home', 'all', 'users', 'list', 'users_blacklist']),
-		userListAccts: z.array(z.string()).nullable(),
+		userListAccts: antennaUsersSchema.nullable(),
 		keywords: antennaKeywordMatrixSchema,
 		excludeKeywords: antennaKeywordMatrixSchema,
-		users: z.array(z.string()),
+		users: antennaUsersSchema,
 		caseSensitive: z.boolean(),
 		localOnly: z.boolean(),
 		excludeBots: z.boolean(),

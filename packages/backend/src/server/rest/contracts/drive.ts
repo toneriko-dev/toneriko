@@ -181,7 +181,8 @@ export const endpointMetas = {
 
 			kind: 'write:drive',
 
-			description: 'Upload a new drive file.',
+			description:
+				'Upload a new drive file. Send the credential in the Authorization header, or put the `i` field before the `file` field.',
 
 			res: {
 				type: 'object',

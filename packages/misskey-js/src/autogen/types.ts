@@ -1724,7 +1724,7 @@ export type paths = {
     '/drive/files/create': {
         /**
          * drive/files/create
-         * @description Upload a new drive file.
+         * @description Upload a new drive file. Send the credential in the Authorization header, or put the `i` field before the `file` field.
          *
          *     **Credential required**: *Yes* / **Permission**: *write:drive*
          */
@@ -34493,6 +34493,15 @@ export interface operations {
             };
             /** @description Payload too large */
             413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    'application/json': components['schemas']['Error'];
+                };
+            };
+            /** @description Too many requests */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

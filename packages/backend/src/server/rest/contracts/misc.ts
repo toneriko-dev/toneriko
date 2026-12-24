@@ -1635,6 +1635,12 @@ export const endpointMetas = {
 			requireCredential: true,
 			secure: true,
 
+			// アカウントを切り替えながら登録しても当たらない回数にする。
+			limit: {
+				duration: MINUTE,
+				max: 10,
+			},
+
 			description: 'Register to receive push notifications.',
 
 			res: {

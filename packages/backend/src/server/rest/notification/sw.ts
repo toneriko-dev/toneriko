@@ -7,11 +7,9 @@ import type { Params } from '../validation.js';
 import { z } from 'zod';
 import type { Config } from '@/config.js';
 import {
-	createSwSubscriptionInDatabase,
 	deleteSwSubscriptionsByPushSubscriptionFromDatabase,
 	fetchSwSubscriptionFromDatabase,
-	isDuplicateKeyValueDatabaseError,
-	updateSwSubscriptionByUserAndEndpointInDatabase,
+	registerSwSubscriptionInDatabase,
 	updateSwSubscriptionInDatabase,
 } from '@/core/sw/sw-subscription-store.js';
 import type { MiDrizzleDatabase } from '@/drizzle.js';
@@ -126,26 +124,14 @@ export async function handleApiSwRegister(
 		};
 	}
 
-	try {
-		await createSwSubscriptionInDatabase(deps.db, {
-			id: genId(),
-			userId: me.id,
-			endpoint: params.endpoint,
-			auth: params.auth,
-			publickey: params.publickey,
-			sendReadMessage: params.sendReadMessage,
-		});
-	} catch (err) {
-		if (!isDuplicateKeyValueDatabaseError(err)) {
-			throw err;
-		}
-
-		await updateSwSubscriptionByUserAndEndpointInDatabase(deps.db, me.id, params.endpoint, {
-			auth: params.auth,
-			publickey: params.publickey,
-			sendReadMessage: params.sendReadMessage,
-		});
-	}
+	await registerSwSubscriptionInDatabase(deps.db, {
+		id: genId(),
+		userId: me.id,
+		endpoint: params.endpoint,
+		auth: params.auth,
+		publickey: params.publickey,
+		sendReadMessage: params.sendReadMessage,
+	});
 
 	return {
 		state: 'subscribed',

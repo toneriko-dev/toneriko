@@ -34,9 +34,16 @@ const MULTIPART_OVERHEAD = 1024 * 1024;
 /**
  * multipart の本文を届いた順に読み、ファイルを一時ファイルへ書き出す。本文全体をメモリに溜めない。
  *
+ * ファイルが現れたら、それより前に届いた項目を authorize へ渡す。authorize が終わるまでファイルは書き出さず、
+ * reject したら残りを読まずに同じエラーで reject する。
+ *
  * `status: 'ok'` のときは、呼び出し元が cleanup を呼んで一時ファイルを消す。それ以外では、戻る前にここで消す。
  */
-export async function readMultipartUpload(request: Request, maxFileSize: number): Promise<MultipartResult> {
+export async function readMultipartUpload(
+	request: Request,
+	maxFileSize: number,
+	authorize: (fields: Record<string, unknown>) => Promise<void>,
+): Promise<MultipartResult> {
 	const contentType = request.headers.get('content-type') ?? '';
 	const maxBodySize = maxFileSize + MULTIPART_OVERHEAD;
 	if (Number(request.headers.get('content-length') ?? 0) > maxBodySize) {
@@ -64,10 +71,12 @@ export async function readMultipartUpload(request: Request, maxFileSize: number)
 		return { status: 'missing-file' };
 	}
 
-	const [path] = await createTemp();
+	let path: string | null = null;
 	// createTemp() の cleanup は production 以外で一時ファイルを残すため、環境によらずディレクトリごと消すものを使う。
 	const cleanup = async (): Promise<void> => {
-		await rm(dirname(path), { recursive: true, force: true });
+		if (path != null) {
+			await rm(dirname(path), { recursive: true, force: true });
+		}
 	};
 
 	const controller = new AbortController();
@@ -106,9 +115,15 @@ export async function readMultipartUpload(request: Request, maxFileSize: number)
 		stream.on('limit', () => reject('too-large'));
 		// 本文が途中で終わると、ファイルの stream だけがエラーになる。
 		stream.on('error', () => reject('missing-file'));
-		const output = fs.createWriteStream(path);
-		output.on('error', fail);
-		fileWrite = pipeline(stream, output, { signal }).catch(fail);
+		// 小さいファイルでは authorize の間に後ろの項目まで読み進むため、この時点の写しを渡す。
+		const precedingFields = { ...fields };
+		fileWrite = (async () => {
+			await authorize(precedingFields);
+			[path] = await createTemp();
+			const output = fs.createWriteStream(path);
+			output.on('error', fail);
+			await pipeline(stream, output, { signal });
+		})().catch(fail);
 	});
 
 	let received = 0;
@@ -130,7 +145,7 @@ export async function readMultipartUpload(request: Request, maxFileSize: number)
 
 	// コールバックの中の代入は型の絞り込みに反映されないため、宣言した型へ戻す。
 	const result = failure as { status: 'missing-file' | 'too-large' } | { error: unknown } | null;
-	if (result != null || fileWrite == null) {
+	if (result != null || path == null) {
 		await cleanup();
 		if (result != null && 'error' in result) {
 			throw result.error;

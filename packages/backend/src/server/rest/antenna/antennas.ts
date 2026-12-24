@@ -6,7 +6,7 @@
 import type { Params } from '../validation.js';
 import { z } from 'zod';
 import { omitUndefined } from '@/misc/clone.js';
-import { antennaKeywordMatrixSchema } from '@/core/antenna/antenna-keywords.js';
+import { antennaKeywordMatrixSchema, antennaUsersSchema } from '@/core/antenna/antenna-keywords.js';
 import {
 	createAntennasWithinLimitInDatabase,
 	deleteAntennaFromDatabase,
@@ -94,7 +94,7 @@ export const antennasCreateParamDef = z
 		userListId: misskeyId().nullable().optional(),
 		keywords: antennaKeywordMatrixSchema,
 		excludeKeywords: antennaKeywordMatrixSchema,
-		users: z.array(z.string()),
+		users: antennaUsersSchema,
 		caseSensitive: z.boolean(),
 		localOnly: z.boolean().optional(),
 		excludeBots: z.boolean().optional(),
@@ -191,7 +191,7 @@ export const antennasUpdateParamDef = z
 		userListId: misskeyId().nullable().optional(),
 		keywords: antennaKeywordMatrixSchema.optional(),
 		excludeKeywords: antennaKeywordMatrixSchema.optional(),
-		users: z.array(z.string()).optional(),
+		users: antennaUsersSchema.optional(),
 		caseSensitive: z.boolean().optional(),
 		localOnly: z.boolean().optional(),
 		excludeBots: z.boolean().optional(),

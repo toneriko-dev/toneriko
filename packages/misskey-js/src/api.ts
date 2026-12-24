@@ -118,7 +118,9 @@ export async function requestAPI(options: APITransportRequest): Promise<APITrans
 		url += `?${query}`;
 	} else if (mediaType === 'multipart/form-data') {
 		const form = new FormData();
-		for (const key in params) {
+		// サーバーはファイルを受け取る前に認証するため、i はほかの項目より先に送る。
+		const keys = Object.keys(params).sort((a, b) => Number(b === 'i') - Number(a === 'i'));
+		for (const key of keys) {
 			if (key === 'i' && 'credential' in options) continue;
 			const value = params[key];
 			if (value == null) continue;

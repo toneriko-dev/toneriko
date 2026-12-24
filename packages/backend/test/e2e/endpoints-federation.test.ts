@@ -56,7 +56,7 @@ import {
 	createRoleAssignmentInDatabase,
 	createRoleInDatabase,
 	createSigninInDatabase,
-	createSwSubscriptionInDatabase,
+	registerSwSubscriptionInDatabase,
 	createUserInDatabase,
 	createUserListInDatabase,
 	createUserListMembershipInDatabase,

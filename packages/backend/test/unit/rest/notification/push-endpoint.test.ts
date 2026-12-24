@@ -12,7 +12,7 @@ import { createHttpRequestService } from '@/core/net/http-request-service.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
 import { createUserWithProfileAndPublickeyInDatabase } from '@/core/user/user-store.js';
-import { createSwSubscriptionInDatabase } from '@/core/sw/sw-subscription-store.js';
+import { registerSwSubscriptionInDatabase } from '@/core/sw/sw-subscription-store.js';
 import { pushSwNotification } from '@/core/notification/push-notification.js';
 import { genId } from '@/misc/id/gen-id.js';
 
@@ -81,7 +81,7 @@ test('内部アドレス宛ての push は検査で弾かれ、接続しない',
 	});
 	const endpoint = `https://127.0.0.1:${internalPort}/push`;
 	const keys = await browserSubscriptionKeys();
-	await createSwSubscriptionInDatabase(runtime.db, {
+	await registerSwSubscriptionInDatabase(runtime.db, {
 		id: genId(),
 		userId: id,
 		endpoint,
