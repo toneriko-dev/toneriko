@@ -174,9 +174,17 @@ export async function performActivity(
 	}
 
 	if (actor.uri && isStale(actor)) {
-		// この活動で更新した actor を取り直すと、中間キャッシュの古い内容で上書きすることがある。
-		const current = await fetchUserByIdFromDatabase(deps.db, actor.id);
-		if (current == null || isStale(current)) void updatePerson(deps, actor.uri, actor).catch(() => {});
+		try {
+			// この活動で更新した actor を取り直すと、中間キャッシュの古い内容で上書きすることがある。
+			const current = await fetchUserByIdFromDatabase(deps.db, actor.id);
+			if (current == null || isStale(current)) void updatePerson(deps, actor.uri, actor).catch(() => {});
+		} catch (error) {
+			// 活動は処理を終えている。ここで失敗を返すと受信ジョブが再試行され、同じ活動をもう一度適用する。
+			deps.logger.error(
+				`Failed to check when ${actor.uri} was last fetched`,
+				error instanceof Error ? error : new Error(String(error)),
+			);
+		}
 	}
 
 	return result;
