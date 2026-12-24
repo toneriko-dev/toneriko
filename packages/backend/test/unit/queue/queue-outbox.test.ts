@@ -30,6 +30,7 @@ import {
 	fetchQueueOutboxStats,
 	publishDbOutboxRowEagerly,
 	releaseDbOutboxJobs,
+	runDbOutboxJobWithoutTransaction,
 	runInlineDbOutboxJobs,
 	runQueuedDbOutboxJob,
 	waitForDbOutboxJob,
@@ -541,17 +542,98 @@ describe('queue outbox', () => {
 			}
 		});
 
+		test('ほかの行の応答を待つ間に管理者が再試行したジョブは、失敗として確定せずに実行する', async () => {
+			// 引っ越しの後続は、最終失敗を SQL に記録せず、照合が失敗を確定する。
+			const enqueueMove = async () =>
+				await enqueueDbJobInOutbox(
+					runtime.db,
+					'accountMove',
+					{ srcId: genId(), movedToUri: 'https://remote.example.test/users/1', movePreventUris: [] },
+					{ attempts: 1, removeOnComplete: true, removeOnFail: false },
+				);
+			const retried = await enqueueMove();
+			const slow = await enqueueMove();
+			const ids = [retried, slow];
+			await dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+			const readRetried = async () => await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, retried));
+			const startWorker = (task: () => Promise<void>) =>
+				new Bull.Worker(
+					QUEUE.DB,
+					async (job) => await runDbOutboxJobWithoutTransaction(runtime.db, job.id!, task),
+					baseWorkerOptions(runtime.config, QUEUE.DB),
+				);
+			const failing = startWorker(async () => await Promise.reject(new Error('move failed')));
+			try {
+				await vi.waitFor(async () => {
+					for (const id of ids) {
+						expect(await (await runtime.dbQueue.getJob(`outbox-${id}`))?.getState()).toBe('failed');
+					}
+				});
+			} finally {
+				await failing.close();
+			}
+			await runtime.db
+				.update(queueOutbox)
+				.set({ availableAt: new Date(0) })
+				.where(inArray(queueOutbox.id, ids));
+
+			const failureRead = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const getJob = runtime.dbQueue.getJob.bind(runtime.dbQueue);
+			const spy = vi.spyOn(runtime.dbQueue, 'getJob').mockImplementation(async (jobId) => {
+				const job = await getJob(jobId);
+				if (jobId === `outbox-${slow}`) await resume.promise;
+				if (jobId === `outbox-${retried}` && job != null) {
+					const getState = job.getState.bind(job);
+					job.getState = async () => {
+						const state = await getState();
+						failureRead.resolve();
+						return state;
+					};
+				}
+				return job;
+			});
+			let dispatching: Promise<number> | undefined;
+			let succeeding: Bull.Worker | undefined;
+			const task = vi.fn(async () => {});
+			try {
+				dispatching = dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+				await failureRead.promise;
+				await retryQueueJob(runtime, 'db', `outbox-${retried}`);
+				resume.resolve();
+				await dispatching;
+				expect(await readRetried()).toMatchObject([{ state: 'published', deadLetterReason: null }]);
+				expect(await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, slow))).toMatchObject([
+					{
+						state: 'deadLetter',
+						deadLetterReason: 'deliveryFailed',
+						lastError: { message: 'move failed', attemptsMade: 1 },
+					},
+				]);
+				succeeding = startWorker(task);
+				await vi.waitFor(async () => expect(await readRetried()).toEqual([]));
+				expect(task).toHaveBeenCalledOnce();
+			} finally {
+				resume.resolve();
+				await Promise.allSettled([dispatching]);
+				await succeeding?.close();
+				spy.mockRestore();
+				await cleanUp(ids);
+			}
+		});
+
 		test('queue の応答を待つ間に別の実行者へ移った行とジョブは変えない', async () => {
 			const ids = await publishFanout();
 			const [id] = ids as [string];
 			// 完了したまま残るジョブは、照合が消して発行し直す対象になる。
-			const worker = new Bull.Worker(QUEUE.DB, async () => {}, baseWorkerOptions(runtime.config, QUEUE.DB));
+			// 実行中のジョブは消せないので、入れ替えてから worker を動かす。
 			await runtime.dbQueue.remove(`outbox-${id}`);
 			await (runtime.dbQueue as unknown as Bull.Queue).add(
 				'notePostCreate',
 				{},
 				{ jobId: `outbox-${id}`, removeOnComplete: false },
 			);
+			const worker = new Bull.Worker(QUEUE.DB, async () => {}, baseWorkerOptions(runtime.config, QUEUE.DB));
 			await vi.waitFor(async () =>
 				expect(await (await runtime.dbQueue.getJob(`outbox-${id}`))?.getState()).toBe('completed'),
 			);

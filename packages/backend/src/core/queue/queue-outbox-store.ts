@@ -1868,20 +1868,21 @@ async function reconcilePublishedDbExecutions(
 	if (rows.length === 0) return;
 	// queue の応答は、行ロックと接続を持たずに待つ。ジョブの実行は SQL の結果を queue より先に確定するので、
 	// 読んだ後に状態が変わっていても、ロック後の token/state の再確認で除かれる。
-	const observed = new Map(
-		await Promise.all(
-			rows.map(async (row) => {
-				const job = await dbQueue.getJob(outboxJobId(row));
-				return [row.id, { job, state: await job?.getState() }] as const;
-			}),
-		),
-	);
+	const observe = async (row: QueueOutboxRow) => {
+		const job = await dbQueue.getJob(outboxJobId(row));
+		return [row.id, { job, state: await job?.getState() }] as const;
+	};
+	const observed = new Map(await Promise.all(rows.map(observe)));
 	await withOutboxClaim(
 		db,
 		rows.map((row) => row.id),
 		'reconciling',
 		leaseToken,
 		async (tx, owned) => {
+			// 管理者による再試行は SQL の行を変えずにジョブだけを動かすので、token/state では見分けられない。
+			// 再試行したジョブを失敗として確定しないよう、失敗と読んだ行だけは今の状態で判断する。
+			const failed = owned.filter((row) => observed.get(row.id)!.state === 'failed');
+			for (const [id, current] of await Promise.all(failed.map(observe))) observed.set(id, current);
 			const waiting: QueueOutboxRow[] = [];
 			const republished: string[] = [];
 			for (const row of owned) {
