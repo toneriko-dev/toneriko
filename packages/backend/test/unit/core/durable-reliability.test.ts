@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
@@ -362,6 +363,67 @@ describe('durable reliability boundaries', () => {
 			const outboxIds = rows.filter((row) => ids.includes(jobData.parse(row.data).noteId)).map((row) => row.id);
 			if (outboxIds.length > 0) await runtime.db.delete(queueOutbox).where(inArray(queueOutbox.id, outboxIds));
 			if (ids.length > 0) await deleteNotesByIdsFromDatabase(runtime.db, ids);
+			await deleteUserByIdFromDatabase(runtime.db, user.id);
+		}
+	});
+
+	test('必須の後処理を別の実行者が引き継いだまま終わらなくても、保存した投稿を返し、後処理の予定を残す', async () => {
+		const user = await createLocalUser('stalledrequired');
+		const jobData = z.object({ noteId: z.string(), stage: z.string() });
+		const readOutboxRows = async (noteId: string) =>
+			(await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.name, 'notePostCreate'))).filter(
+				(row) => jobData.parse(row.data).noteId === noteId,
+			);
+		const fanout = vi.spyOn(FanoutTimelinePush.prototype, 'flush');
+		let noteId: string | undefined;
+		try {
+			const creating = createNote(
+				runtime,
+				user,
+				{
+					createdAt: new Date(),
+					text: 'committed but unconfirmed',
+					reply: null,
+					renote: null,
+					files: [],
+					poll: null,
+					localOnly: true,
+					reactionAcceptance: null,
+					cw: null,
+					visibility: 'home',
+					visibleUsers: [],
+					channel: null,
+				},
+				false,
+				async (insert) => {
+					const persisted = await insert(runtime.db);
+					noteId = persisted.note.id;
+					// リース期限の後に別の実行者が取得し、処理が終わる前に止まった状態。
+					await runtime.db
+						.update(queueOutbox)
+						.set({ leaseToken: genId(), leaseExpiresAt: new Date(Date.now() + 60 * 60 * 1000) })
+						.where(
+							inArray(
+								queueOutbox.id,
+								persisted.outboxJobs.map((job) => job.outboxId),
+							),
+						);
+					return persisted;
+				},
+			);
+			const result = await Promise.race([creating, delay(15_000, null)]);
+			expect(result?.id).toBe(noteId);
+			expect(fanout).not.toHaveBeenCalled();
+			const rows = await readOutboxRows(noteId!);
+			expect(rows.map((row) => jobData.parse(row.data).stage)).toContain('fanout');
+			expect(rows.every((row) => row.state === 'publishing')).toBe(true);
+		} finally {
+			fanout.mockRestore();
+			if (noteId != null) {
+				const ids = (await readOutboxRows(noteId)).map((row) => row.id);
+				if (ids.length > 0) await runtime.db.delete(queueOutbox).where(inArray(queueOutbox.id, ids));
+				await deleteNotesByIdsFromDatabase(runtime.db, [noteId]);
+			}
 			await deleteUserByIdFromDatabase(runtime.db, user.id);
 		}
 	});

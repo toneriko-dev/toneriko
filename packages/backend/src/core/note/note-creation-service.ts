@@ -25,7 +25,11 @@ import { normalizeForSearch } from '@/misc/normalize-for-search.js';
 import { concat } from '@/misc/prelude/array.js';
 import type { Config } from '@/config.js';
 import { queueRetentionOptions } from '@/core/queue/const.js';
-import { runInlineDbOutboxJobs, waitForDbOutboxJob } from '@/core/queue/queue-outbox-store.js';
+import {
+	EXECUTION_WAIT_TIMEOUT_MS,
+	runInlineDbOutboxJobs,
+	waitForDbOutboxJob,
+} from '@/core/queue/queue-outbox-store.js';
 import type { InlineDbOutboxJob } from '@/core/queue/queue-outbox-store.js';
 import type { NotePostProcessingReservation } from '@/core/note/note-post-processing.js';
 import type { MiMeta } from '@/models/entities.js';
@@ -1327,13 +1331,17 @@ export async function handleQueueNotePostCreate(
 	if (context != null) await runNotePostCreateStage(deps, context, data.stage, pushDeps);
 }
 
+/**
+ * required の段は、別の実行者に移っていれば期限まで終了を待つ。終了を確認できなければ false を返す。
+ * 投稿は確定済みで、段の予定も outbox に残るので、失敗とは区別する (エラーを返すと、同じ投稿の再送を誘う)。
+ */
 async function runNotePostCreateBatch(
 	deps: NoteCreationDependencies,
 	jobs: PersistedNote['outboxJobs'],
 	required: boolean,
 	input?: NotePostCreateContext,
-): Promise<void> {
-	if (jobs.length === 0) return;
+): Promise<boolean> {
+	if (jobs.length === 0) return true;
 	try {
 		// transaction 内の書き込みは outbox 行の削除だけなので、COMMIT で WAL の書き出しを待たない。
 		// クラッシュで削除が失われても、Redis・queue・通知の冪等キーで同じステージを再実行できる。
@@ -1354,13 +1362,24 @@ async function runNotePostCreateBatch(
 			{ asyncCommit: true },
 		);
 		if (required) {
+			// 期限は段ごとではなく、投稿 1 件の待機全体に適用する。
+			const deadline = Date.now() + EXECUTION_WAIT_TIMEOUT_MS;
 			for (const job of jobs) {
-				if (!ownedIds.has(job.outboxId)) await waitForDbOutboxJob(deps.db, deps.dbQueue, job.outboxId);
+				if (ownedIds.has(job.outboxId)) continue;
+				const remaining = Math.max(0, deadline - Date.now());
+				if ((await waitForDbOutboxJob(deps.db, deps.dbQueue, job.outboxId, remaining)) === 'unconfirmed') {
+					console.warn(
+						`Post-create ${job.data.stage} for note ${job.data.noteId} is still pending in outbox ${job.outboxId}`,
+					);
+					return false;
+				}
 			}
 		}
+		return true;
 	} catch (error) {
 		console.error(`Failed to complete post-create batch for note ${jobs[0]!.data.noteId}`, error);
 		if (required) throw error;
+		return false;
 	}
 }
 
@@ -1703,16 +1722,17 @@ export async function createNote(
 	if (options.reservation) {
 		let requiredComplete = false;
 		try {
-			await runNotePostCreateBatch(deps, awaited, true, context);
-			requiredComplete = true;
+			requiredComplete = await runNotePostCreateBatch(deps, awaited, true, context);
 		} finally {
 			// 保存済み作成イベントは一度だけ試行し、未完了の必須効果は outbox の回復へ残す。
 			options.reservation.submit(deferredNotePostCreateTask(deps, requiredComplete ? deferred : [], analytics));
 		}
 	} else {
 		await runNoteAnalytics(deps, analytics);
-		await runNotePostCreateBatch(deps, awaited, true, context);
-		await runNotePostCreateBatch(deps, deferred, false, context);
+		// 必須の段を確認できなければ、残りの段も outbox の回復へ残す。
+		if (await runNotePostCreateBatch(deps, awaited, true, context)) {
+			await runNotePostCreateBatch(deps, deferred, false, context);
+		}
 	}
 
 	return persisted.note;
