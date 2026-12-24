@@ -56,6 +56,7 @@ import type {
 	IUpdate,
 } from '@/core/activitypub/type.js';
 import { parseId } from '@/misc/id/parse-id.js';
+import { isQuote, isRenote } from '@/misc/is-renote.js';
 import { isDuplicateKeyValueDatabaseError } from '@/misc/is-duplicate-key-value-database-error.js';
 import { followRequestExistsInDatabase } from '@/core/user/follow-request-store.js';
 import { followingExistsInDatabase } from '@/core/user/following-store.js';
@@ -406,6 +407,8 @@ async function announceNoteFromAp(
 
 		let renote;
 		try {
+			// 種別を見るために取得した URI は履歴に残っている。残したままだと、未取得のノートを取り込めない。
+			history.delete(getApId(target));
 			renote = await resolveNote(deps, target, { resolver: history });
 			if (renote == null) {
 				return 'announce target is null';
@@ -432,6 +435,11 @@ async function announceNoteFromAp(
 
 		if ((renote.userHost === null && renote.localOnly) || !(await isVisibleForMe(deps, renote, actor.id))) {
 			return 'skip: invalid actor for this activity';
+		}
+
+		// API の notes/create と同じく、引用でないリノートはリノートできない。
+		if (isRenote(renote) && !isQuote(renote)) {
+			return 'skip: cannot renote a pure renote';
 		}
 
 		const activityAudience = await parseAudience(deps, actor, activity.to, activity.cc, history);

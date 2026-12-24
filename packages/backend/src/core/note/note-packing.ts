@@ -502,6 +502,12 @@ export type PackNoteBatchHint = {
 	followeeIdCoverage?: Set<MiUser['id']>;
 };
 
+/**
+ * リノート先を、さらにその返信先・リノート先まで含めて組み立てる段数。画面が表示するのは、リノート、そのリノート先の引用、
+ * 引用先までなので 2 段で足りる。それより先は ID (renoteId) だけを持つ。
+ */
+const MAX_RENOTE_DETAIL_DEPTH = 2;
+
 export async function packNote(
 	deps: NoteDependencies,
 	src: MiNote['id'] | MiNote,
@@ -513,6 +519,8 @@ export async function packNote(
 		/** ログイン中の閲覧者へ、閲覧者固有の情報を含めずに (me を null にして) 返すときに true にする。 */
 		ignoreVisitorVisibility?: boolean;
 		hint?: PackNoteBatchHint;
+		/** 呼び出し元のノートから数えたリノートの段数。packNote が自身を呼ぶときだけ指定する。 */
+		renoteDepth?: number;
 	},
 ): Promise<Packed<'Note'>> {
 	const opts = {
@@ -520,6 +528,7 @@ export async function packNote(
 		skipHide: false,
 		withReactionAndUserPairCache: false,
 		ignoreVisitorVisibility: false,
+		renoteDepth: 0,
 		...options,
 	};
 
@@ -579,7 +588,8 @@ export async function packNote(
 						note.renote ?? note.renoteId,
 						me,
 						omitUndefined({
-							detail: true,
+							detail: opts.renoteDepth < MAX_RENOTE_DETAIL_DEPTH,
+							renoteDepth: opts.renoteDepth + 1,
 							skipHide: opts.skipHide,
 							withReactionAndUserPairCache: opts.withReactionAndUserPairCache,
 							ignoreVisitorVisibility: opts.ignoreVisitorVisibility,

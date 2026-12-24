@@ -110,6 +110,97 @@ describe('hono-ap-inbox performOneActivity', () => {
 		await runtime.dispose();
 	});
 
+	describe('他サーバーのノートの取得', () => {
+		const PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
+
+		/** 取得先の応答を差し替える。URI ごとに、応答へ足す項目を渡す。 */
+		function serveNotes(author: MiUser, extraOf: (uri: string) => Record<string, unknown>) {
+			const getActivityJson = vi.fn(async (uri: string) => ({
+				'@context': 'https://www.w3.org/ns/activitystreams',
+				type: 'Note',
+				id: uri,
+				attributedTo: author.uri,
+				content: 'remote note',
+				to: [PUBLIC],
+				...extraOf(uri),
+			}));
+			return {
+				getActivityJson,
+				deps: {
+					...deps,
+					meta: { ...deps.meta, signToActivityPubGet: false },
+					httpRequestService: Object.assign(Object.create(deps.httpRequestService), { getActivityJson }),
+				} as InboxDispatchDependencies,
+			};
+		}
+
+		const announce = async (target: InboxDispatchDependencies, actor: MiUser, object: string) => {
+			const id = `https://${actor.host}/activities/${genId()}`;
+			const result = await performOneActivity(
+				target,
+				asRemote(actor),
+				{ type: 'Announce', id, actor: actor.uri!, object, to: [PUBLIC] } as IObject,
+				new Set(),
+			);
+			return { result, note: await fetchNoteByUriFromDatabase(deps.db, id) };
+		};
+
+		async function createLocalNote(user: MiUser, values: Record<string, unknown> = {}): Promise<string> {
+			const id = genId();
+			await createNoteInDatabase(deps.db, {
+				id,
+				userId: user.id,
+				userHost: null,
+				text: 'local note',
+				visibility: 'public',
+				...values,
+			} as Parameters<typeof createNoteInDatabase>[1]);
+			return id;
+		}
+
+		test('Announce: URI だけで示された未取得のノートを取り込み、リノートを作る', async () => {
+			const actor = await createTestRemoteUser(deps, 'announcer', 'announce-unseen.example.com');
+			const uri = `https://${actor.host}/notes/${genId()}`;
+			const remote = serveNotes(actor, () => ({}));
+
+			const { note } = await announce(remote.deps, actor, uri);
+			const target = await fetchNoteByUriFromDatabase(deps.db, uri);
+			expect(target?.text).toBe('remote note');
+			expect(note?.renoteId).toBe(target?.id);
+		});
+
+		test('Announce: 引用はリノートし、引用でないリノートはリノートしない', async () => {
+			const author = await createTestLocalUser(deps, 'announced');
+			const actor = await createTestRemoteUser(deps, 'announcer', 'announce-renote.example.com');
+			const original = await createLocalNote(author);
+			const relation = { renoteId: original, renoteUserId: author.id };
+			const quote = await createLocalNote(author, relation);
+			const renote = await createLocalNote(author, { ...relation, text: null });
+			const uriOf = (id: string) => `${deps.config.instance.url}/notes/${id}`;
+
+			expect((await announce(deps, actor, uriOf(quote))).note?.renoteId).toBe(quote);
+			expect(await announce(deps, actor, uriOf(renote))).toStrictEqual({
+				result: 'skip: cannot renote a pure renote',
+				note: null,
+			});
+		});
+
+		test('Create: 引用が続くときは、返信などと合わせた取得数の上限で止め、そこまでを引用つきで取り込む', async () => {
+			const actor = await createTestRemoteUser(deps, 'quoter', `quote-chain-${genId()}.example.com`);
+			const uriOf = (index: number) => `https://${actor.host}/notes/${index}`;
+			const remote = serveNotes(actor, (uri) => {
+				const index = Number(uri.split('/').at(-1));
+				if (index > 400) throw new Error('too many requests');
+				return { _misskey_quote: uriOf(index + 1) };
+			});
+
+			const note = await createNoteFromAp(remote.deps, uriOf(1), asRemote(actor), new Set(), true);
+			expect(remote.getActivityJson).toHaveBeenCalledTimes(257);
+			expect(note?.renoteId).toBe((await fetchNoteByUriFromDatabase(deps.db, uriOf(2)))?.id);
+			expect((await fetchNoteByUriFromDatabase(deps.db, uriOf(257)))?.renoteId).toBeNull();
+		});
+	});
+
 	test.each(['source', 'other', null])(
 		'Move: 移行先の承認に従ってフォロワーを引き継ぎ、同じ通知では重複処理しない (別名=%s)',
 		async (alias) => {

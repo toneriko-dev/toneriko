@@ -110,6 +110,12 @@ class JsonLdForbiddenDirectiveError extends JsonLdError {
 	}
 }
 
+class JsonLdCompactionTimeoutError extends JsonLdError {
+	constructor() {
+		super('2a6641c1-bbfe-4b96-8d50-55df9ef3a185', 'JSON-LD compaction timed out');
+	}
+}
+
 class JsonLdCanonicalizationTimeoutError extends JsonLdError {
 	constructor() {
 		super('8562cce7-8f40-4d38-9198-617015073251', 'LD signature canonicalization timed out');
@@ -118,6 +124,8 @@ class JsonLdCanonicalizationTimeoutError extends JsonLdError {
 
 /** 空白ノードの多い文書では正規化の計算量が大きく増えるため、署名検証 1 回あたりの時間を制限する。 */
 const LD_SIGNATURE_CANONICALIZATION_TIMEOUT = 5000;
+/** 参照する context の数と入れ子は送り手が決めるため、1 件ずつの LOADER_TIMEOUT とは別に、変換 1 回あたりの時間を制限する。 */
+const COMPACTION_TIMEOUT = 10_000;
 const FORBIDDEN_DIRECTIVES = new Set(['@included', '@graph', '@reverse']);
 const LOADER_TIMEOUT = 5000;
 
@@ -152,7 +160,7 @@ export function createJsonLd(httpRequestService: HttpRequestService) {
 		}
 	}
 
-	async function fetchDocument(url: string): Promise<JsonLdObject> {
+	async function fetchDocument(url: string, signal?: AbortSignal): Promise<JsonLdObject> {
 		const json = await httpRequestService
 			.send(
 				url,
@@ -161,6 +169,7 @@ export function createJsonLd(httpRequestService: HttpRequestService) {
 						Accept: 'application/ld+json, application/json',
 					},
 					timeout: LOADER_TIMEOUT,
+					...(signal === undefined ? {} : { signal }),
 				},
 				{
 					throwErrorWhenResponseNotOk: false,
@@ -178,8 +187,9 @@ export function createJsonLd(httpRequestService: HttpRequestService) {
 		return json as JsonLdObject;
 	}
 
-	function getLoader() {
+	function getLoader(signal?: AbortSignal) {
 		return async (url: string): Promise<RemoteDocument> => {
+			signal?.throwIfAborted();
 			if (!/^https?:\/\//.test(url)) {
 				throw new Error(`Invalid URL ${url}`);
 			}
@@ -205,7 +215,7 @@ export function createJsonLd(httpRequestService: HttpRequestService) {
 				throw new JsonLdCacheFrozenError();
 			}
 
-			const document = await fetchDocument(url);
+			const document = await fetchDocument(url, signal);
 			checkForForbiddenDirectives(document);
 
 			const remoteDocument = {
@@ -318,12 +328,22 @@ export function createJsonLd(httpRequestService: HttpRequestService) {
 		},
 
 		async compact(data: unknown, context: unknown = CONTEXT): Promise<JsonLdDocument> {
-			const customLoader = getLoader();
+			const signal = AbortSignal.timeout(COMPACTION_TIMEOUT);
 			// jsonld は読み込むだけで RSS が増え、読み込みに時間がかかる。使うのは LD 署名付きの受信と
 			// 署名の作成だけなので、プロセス起動時ではなく必要になった時点で読み込む。
-			return (await import('jsonld')).default.compact(data as unknown as JsonLdDocument, context as ContextDefinition, {
-				documentLoader: customLoader,
-			});
+			const { default: jsonld } = await import('jsonld');
+			try {
+				const compacted = await jsonld.compact(data as unknown as JsonLdDocument, context as ContextDefinition, {
+					documentLoader: getLoader(signal),
+				});
+				signal.throwIfAborted();
+				return compacted;
+			} catch (error) {
+				if (signal.aborted) {
+					throw new JsonLdCompactionTimeoutError();
+				}
+				throw error;
+			}
 		},
 
 		/** JSON-LD 署名検証のための追加 HTTP リクエストを発生させない。 */
