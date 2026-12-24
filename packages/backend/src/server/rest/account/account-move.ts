@@ -55,11 +55,8 @@ import type { MiLocalUser, MiUser } from '@/models/User.js';
 import { ApiError } from '../error.js';
 import {
 	addActivityContext,
-	deliverToRelays,
 	enqueueActivityBroadcastInOutbox,
 	publishActivityBroadcastAfterCommit,
-	renderOnce,
-	renderUpdate,
 } from '../../../core/activitypub/notes-ap.js';
 import type { NoteApDependencies, RelayDeliverDependencies } from '../../../core/activitypub/notes-ap.js';
 import { onMoveAccount } from '../../../core/antenna/antenna-delivery.js';
@@ -67,7 +64,6 @@ import {
 	enqueueAccountUpdateDeliveryInOutbox,
 	publishAccountUpdateDeliveryAfterCommit,
 } from '@/core/account/account-update-delivery.js';
-import { renderPerson } from './account-update.js';
 import type { AccountUpdateDependencies } from './account-update.js';
 import { createRoleAssignedNotification } from '../../../core/notification/notification.js';
 import type { NotificationDependencies } from '../../../core/notification/notification.js';
@@ -466,11 +462,8 @@ async function moveFromLocal(
 
 	publishAccountUpdateDeliveryAfterCommit(deps, outboxIds.update);
 	publishActivityBroadcastAfterCommit(deps, outboxIds.move);
-	// リレー配信は fire-and-forget とし、アカウント移行の完了を待たせない。
-	const updateAct = renderOnce(async () =>
-		addActivityContext(deps.config, renderUpdate(deps.config, await renderPerson(deps, updatedSrc), updatedSrc)),
-	);
-	void deliverToRelays(deps, { id: updatedSrc.id, host: null }, updateAct).catch(() => {});
+	// リレーには送らない。リレーに送る本文には LD 署名が必要だが、movedTo は本家と同じ context で定義していないので署名できない。
+	// Actor の URI だけを送ると、相手が中間キャッシュの古い Actor を取得し、直接届いた引っ越しの記録を消すことがある。
 
 	const iObj = await packMeDetailed(deps, updatedSrc, { includeSecrets: true });
 	deps.publishMainStream?.(updatedSrc.id, 'meUpdated', iObj);

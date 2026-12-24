@@ -21,7 +21,11 @@ import { omitUndefined } from '@/misc/clone.js';
 import { descriptionSchema, localUsernameSchema, passwordSchema } from '@/models/User.js';
 import type { MiLocalUser } from '@/models/User.js';
 import { hashPassword } from '@/misc/password.js';
+import { publishAccountUpdateDeliveryAfterCommit } from '@/core/account/account-update-delivery.js';
+import type { MiDrizzleDatabase } from '@/drizzle.js';
 import { ApiError } from '../error.js';
+import { saveAccountAndEnqueueDelivery } from '../account/account-update.js';
+import type { AccountUpdateDependencies } from '../account/account-update.js';
 import type { Authenticated } from '../auth/auth.js';
 import type { InternalEventPublisher } from '../../../core/events.js';
 import { userIsAdministrator } from '../../../core/role/role-policy.js';
@@ -33,6 +37,7 @@ import type { MeDetailedApiResponse, UserDetailedNotMeApiResponse } from '../use
 import { parseApiParams } from '../validation.js';
 
 export type AdminAccountsDependencies = UserPackingDependencies &
+	AccountUpdateDependencies &
 	SignupDependencies & {
 		dbQueue: DbQueue;
 		deliverQueue: DeliverQueue;
@@ -180,13 +185,19 @@ export async function handleApiAdminUpdateProxyAccount(
 	params: Params<typeof adminUpdateProxyAccountParamDef>,
 ): Promise<MeDetailedApiResponse> {
 	const proxy = await fetchOrCreateSystemAccount(deps.db, deps.config, deps.meta, 'proxy');
-	const updated = await updateSystemAccountUserInDatabase(
-		deps.db,
-		omitUndefined({
-			userId: proxy.id,
-			description: params.description,
-		}),
-	);
+	const { after, accountUpdateOutboxId } = await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		return await saveAccountAndEnqueueDelivery({ ...deps, db: tx }, proxy.id, async () => {
+			await updateSystemAccountUserInDatabase(
+				tx,
+				omitUndefined({
+					userId: proxy.id,
+					description: params.description,
+				}),
+			);
+		});
+	});
+	if (accountUpdateOutboxId != null) publishAccountUpdateDeliveryAfterCommit(deps, accountUpdateOutboxId);
 
 	if (params.description !== undefined) {
 		void logModerationEventInDatabase(deps, me, 'updateProxyAccountDescription', {
@@ -195,7 +206,7 @@ export async function handleApiAdminUpdateProxyAccount(
 		});
 	}
 
-	return await packMeDetailed(deps, updated, {
+	return await packMeDetailed(deps, after.user, {
 		includeSecrets: false,
 	});
 }

@@ -10,7 +10,10 @@ import { hashPasswordSync } from '@/misc/password.js';
 import { z } from 'zod';
 import type { Config } from '@/config.js';
 import { logModerationEventInDatabase } from '@/core/moderation/moderation-log-logic.js';
+import { publishAccountUpdateDeliveryAfterCommit } from '@/core/account/account-update-delivery.js';
+import type { DbQueue } from '@/core/queue/queues.js';
 import { fetchUserByIdFromDatabase, updateUserInDatabase } from '@/core/user/user-store.js';
+import type { UserUpdate } from '@/core/user/user-store.js';
 import {
 	fetchUserProfileByUserIdOrFailFromDatabase,
 	unsetUserMfaInDatabase,
@@ -22,6 +25,8 @@ import { misskeyId } from '@/misc/zod-params.js';
 import type { MiMeta } from '@/models/entities.js';
 import type { MiLocalUser, MiUser } from '@/models/User.js';
 import { ApiError } from '../error.js';
+import { saveAccountAndEnqueueDelivery } from '../account/account-update.js';
+import type { AccountUpdateDependencies } from '../account/account-update.js';
 import { userIsAdministrator } from '../../../core/role/role-policy.js';
 import { parseApiParams } from '../validation.js';
 
@@ -30,6 +35,9 @@ export type AdminUserMaintenanceDependencies = {
 	db: MiDrizzleDatabase;
 	meta: MiMeta;
 };
+
+type AdminProfileImageDependencies = AdminUserMaintenanceDependencies &
+	AccountUpdateDependencies & { dbQueue: DbQueue };
 
 export const adminUserMaintenanceParamDef = z.object({
 	userId: misskeyId(),
@@ -114,8 +122,27 @@ export async function handleApiAdminUnsetMfa(
 	});
 }
 
+/** ローカルの利用者なら、変えた Actor をフォロワーのサーバーにも届ける。 */
+async function unsetProfileImage(
+	deps: AdminProfileImageDependencies,
+	user: Pick<MiUser, 'id' | 'host'>,
+	updates: UserUpdate,
+): Promise<void> {
+	if (user.host != null) {
+		await updateUserInDatabase(deps.db, user.id, updates);
+		return;
+	}
+	const { accountUpdateOutboxId } = await deps.db.transaction(async (transaction) => {
+		const tx = transaction as MiDrizzleDatabase;
+		return await saveAccountAndEnqueueDelivery({ ...deps, db: tx }, user.id, async () => {
+			await updateUserInDatabase(tx, user.id, updates);
+		});
+	});
+	if (accountUpdateOutboxId != null) publishAccountUpdateDeliveryAfterCommit(deps, accountUpdateOutboxId);
+}
+
 export async function handleApiAdminUnsetUserAvatar(
-	deps: AdminUserMaintenanceDependencies,
+	deps: AdminProfileImageDependencies,
 	me: MiLocalUser,
 	params: Params<typeof adminUserMaintenanceParamDef>,
 ): Promise<void> {
@@ -127,11 +154,7 @@ export async function handleApiAdminUnsetUserAvatar(
 		return;
 	}
 
-	await updateUserInDatabase(deps.db, user.id, {
-		avatarId: null,
-		avatarUrl: null,
-		avatarBlurhash: null,
-	});
+	await unsetProfileImage(deps, user, { avatarId: null, avatarUrl: null, avatarBlurhash: null });
 
 	await logModerationEventInDatabase(deps, me, 'unsetUserAvatar', {
 		userId: user.id,
@@ -142,7 +165,7 @@ export async function handleApiAdminUnsetUserAvatar(
 }
 
 export async function handleApiAdminUnsetUserBanner(
-	deps: AdminUserMaintenanceDependencies,
+	deps: AdminProfileImageDependencies,
 	me: MiLocalUser,
 	params: Params<typeof adminUserMaintenanceParamDef>,
 ): Promise<void> {
@@ -154,11 +177,7 @@ export async function handleApiAdminUnsetUserBanner(
 		return;
 	}
 
-	await updateUserInDatabase(deps.db, user.id, {
-		bannerId: null,
-		bannerUrl: null,
-		bannerBlurhash: null,
-	});
+	await unsetProfileImage(deps, user, { bannerId: null, bannerUrl: null, bannerBlurhash: null });
 
 	await logModerationEventInDatabase(deps, me, 'unsetUserBanner', {
 		userId: user.id,
