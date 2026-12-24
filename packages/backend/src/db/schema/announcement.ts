@@ -23,6 +23,7 @@ export const announcement = pgTable(
 			.notNull(),
 		needConfirmationToRead: boolean().default(false).notNull(),
 		isActive: boolean().default(true).notNull(),
+		autoArchiveAt: timestamp({ withTimezone: true }),
 		forExistingUsers: boolean().default(false).notNull(),
 		silence: boolean().default(false).notNull(),
 		userId: varchar({ length: 32 })

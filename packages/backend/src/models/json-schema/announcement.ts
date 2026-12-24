@@ -57,6 +57,12 @@ export const packedAnnouncementSchema = {
 			optional: false,
 			nullable: false,
 		},
+		autoArchiveAt: {
+			type: 'string',
+			optional: false,
+			nullable: true,
+			format: 'date-time',
+		},
 		forYou: {
 			type: 'boolean',
 			optional: false,

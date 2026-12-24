@@ -345,6 +345,14 @@ export const endpointMetas = {
 			requireModerator: true,
 			kind: 'write:admin:announcements',
 
+			errors: {
+				invalidAutoArchiveAt: {
+					message: 'The end time must be in the future.',
+					code: 'INVALID_AUTO_ARCHIVE_AT',
+					id: '0f7a4c0b-6d1e-4f43-a7a5-3b0c9d8e5f21',
+				},
+			},
+
 			res: {
 				type: 'object',
 				optional: false,
@@ -471,6 +479,12 @@ export const endpointMetas = {
 							optional: false,
 							nullable: false,
 						},
+						autoArchiveAt: {
+							type: 'string',
+							optional: false,
+							nullable: true,
+							format: 'date-time',
+						},
 						forExistingUsers: {
 							type: 'boolean',
 							optional: false,
@@ -520,6 +534,11 @@ export const endpointMetas = {
 					message: 'No such announcement.',
 					code: 'NO_SUCH_ANNOUNCEMENT',
 					id: 'd3aae5a7-6372-4cb4-b61c-f511ffc2d7cc',
+				},
+				invalidAutoArchiveAt: {
+					message: 'The end time must be in the future.',
+					code: 'INVALID_AUTO_ARCHIVE_AT',
+					id: '6b2d9e14-8c57-4a3f-9e60-c41f7a05b8d3',
 				},
 			},
 		},

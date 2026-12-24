@@ -47,6 +47,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 					{{ i18n.ts._announcement.needConfirmationToRead }}
 					<template #caption>{{ i18n.ts._announcement.needConfirmationToReadDescription }}</template>
 				</MkSwitch>
+				<MkInput v-model="autoArchiveAtInput" type="datetime-local">
+					<template #label>{{ i18n.ts._announcement.autoArchiveAt }}</template>
+					<template #caption>{{ i18n.ts._announcement.autoArchiveAtDescription }}</template>
+				</MkInput>
 				<MkButton v-if="announcement" danger @click="del()"><i class="ti ti-trash"></i> {{ i18n.ts.delete }}</MkButton>
 			</div>
 		</div>
@@ -69,12 +73,17 @@ import { i18n } from '@/i18n.js';
 import MkTextarea from '@/components/form/MkTextarea.vue';
 import MkSwitch from '@/components/form/MkSwitch.vue';
 import MkRadios from '@/components/form/MkRadios.vue';
+import {
+	autoArchiveAtErrors,
+	fromAutoArchiveAtInput,
+	toAutoArchiveAtInput,
+} from '@/features/announcement/auto-archive.js';
 
 type AdminAnnouncementType = Misskey.entities.AdminAnnouncementsCreateRequest & { id: string };
 
 const props = defineProps<{
 	user: Misskey.entities.User;
-	announcement?: Required<AdminAnnouncementType>;
+	announcement?: Misskey.entities.AdminAnnouncementsListResponse[number];
 }>();
 
 const emit = defineEmits<{
@@ -89,6 +98,8 @@ const icon = ref(props.announcement ? props.announcement.icon : 'info');
 const display = ref(props.announcement ? props.announcement.display : 'dialog');
 const needConfirmationToRead = ref(props.announcement ? props.announcement.needConfirmationToRead : false);
 
+const autoArchiveAtInput = ref(toAutoArchiveAtInput(props.announcement?.autoArchiveAt));
+
 async function done() {
 	const params = {
 		title: title.value,
@@ -98,13 +109,19 @@ async function done() {
 		display: display.value,
 		needConfirmationToRead: needConfirmationToRead.value,
 		userId: props.user.id,
+		autoArchiveAt: fromAutoArchiveAtInput(autoArchiveAtInput.value, props.announcement?.autoArchiveAt),
 	} satisfies Misskey.entities.AdminAnnouncementsCreateRequest;
 
 	if (props.announcement) {
-		await os.apiWithDialog('admin/announcements/update', {
-			...params,
-			id: props.announcement.id,
-		});
+		await os.apiWithDialog(
+			'admin/announcements/update',
+			{
+				...params,
+				id: props.announcement.id,
+			},
+			undefined,
+			autoArchiveAtErrors,
+		);
 
 		emit('done', {
 			updated: {
@@ -115,7 +132,7 @@ async function done() {
 
 		dialog.value?.close();
 	} else {
-		const created = await os.apiWithDialog('admin/announcements/create', params);
+		const created = await os.apiWithDialog('admin/announcements/create', params, undefined, autoArchiveAtErrors);
 
 		emit('done', {
 			created,

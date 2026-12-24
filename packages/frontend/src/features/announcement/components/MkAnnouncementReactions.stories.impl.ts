@@ -25,6 +25,7 @@ const announcement: Misskey.entities.Announcement = {
 	reactions: { '👍': 2, '🎉': 1 },
 	myReaction: '👍',
 	isActive: true,
+	autoArchiveAt: null,
 };
 
 const calls: { endpoint: string; body: Record<string, unknown> }[] = [];

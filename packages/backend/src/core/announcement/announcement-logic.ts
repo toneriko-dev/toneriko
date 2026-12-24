@@ -31,6 +31,7 @@ export type AnnouncementCreateValues = Pick<
 	| 'userId'
 > & {
 	updatedAt?: MiAnnouncement['updatedAt'];
+	autoArchiveAt?: MiAnnouncement['autoArchiveAt'];
 };
 
 export type AnnouncementUpdateValues = Partial<
@@ -45,6 +46,7 @@ export type AnnouncementUpdateValues = Partial<
 		| 'silence'
 		| 'needConfirmationToRead'
 		| 'isActive'
+		| 'autoArchiveAt'
 	>
 >;
 
@@ -82,6 +84,7 @@ export async function createAnnouncementWithSideEffects(
 		silence: values.silence,
 		needConfirmationToRead: values.needConfirmationToRead,
 		userId: values.userId,
+		autoArchiveAt: values.autoArchiveAt ?? null,
 	} as AnnouncementInsert);
 
 	const packed = await deps.packAnnouncement(announcement);
@@ -137,6 +140,7 @@ export async function updateAnnouncementWithModerationLog(
 		...(values.silence === undefined ? {} : { silence: values.silence }),
 		...(values.needConfirmationToRead === undefined ? {} : { needConfirmationToRead: values.needConfirmationToRead }),
 		...(values.isActive === undefined ? {} : { isActive: values.isActive }),
+		...(values.autoArchiveAt === undefined ? {} : { autoArchiveAt: values.autoArchiveAt }),
 	});
 
 	const after = await fetchAnnouncementByIdOrFailFromDatabase(deps.db, announcement.id);

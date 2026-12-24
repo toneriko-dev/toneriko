@@ -79,6 +79,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 						<MkSwitch v-model="announcement.needConfirmationToRead" :helpText="i18n.ts._announcement.needConfirmationToReadDescription">
 							{{ i18n.ts._announcement.needConfirmationToRead }}
 						</MkSwitch>
+						<MkInput v-model="announcement.autoArchiveAtInput" type="datetime-local">
+							<template #label>{{ i18n.ts._announcement.autoArchiveAt }}</template>
+							<template #caption>{{ i18n.ts._announcement.autoArchiveAtDescription }}</template>
+						</MkInput>
 						<p v-if="announcement.reads">{{ i18n.tsx.nUsersRead({ n: announcement.reads }) }}</p>
 					</div>
 				</MkFolder>
@@ -108,6 +112,11 @@ import { definePage } from '@/page.js';
 import MkFolder from '@/components/layout/MkFolder.vue';
 import MkTextarea from '@/components/form/MkTextarea.vue';
 import { genId } from '@/utility/id.js';
+import {
+	autoArchiveAtErrors,
+	fromAutoArchiveAtInput,
+	toAutoArchiveAtInput,
+} from '@/features/announcement/auto-archive.js';
 import { useMkSelect } from '@/composables/useMkSelect.js';
 
 const { model: announcementsStatus, def: announcementsStatusDef } = useMkSelect({
@@ -128,10 +137,12 @@ let listGeneration = 0;
 const announcements = ref<
 	(Omit<
 		Misskey.entities.AdminAnnouncementsListResponse[number],
-		'id' | 'createdAt' | 'updatedAt' | 'reads' | 'isActive'
+		'id' | 'createdAt' | 'updatedAt' | 'reads' | 'isActive' | 'autoArchiveAt'
 	> & {
 		id: string | null;
 		_id?: string;
+		autoArchiveAt?: string | null;
+		autoArchiveAtInput: string;
 		isActive?: Misskey.entities.AdminAnnouncementsListResponse[number]['isActive'];
 		reads?: Misskey.entities.AdminAnnouncementsListResponse[number]['reads'];
 	})[]
@@ -153,7 +164,17 @@ function add() {
 		silence: false,
 		needConfirmationToRead: false,
 		userId: null,
+		autoArchiveAtInput: '',
 	});
+}
+
+function toEditable(announcement: Misskey.entities.AdminAnnouncementsListResponse[number]) {
+	return { ...announcement, autoArchiveAtInput: toAutoArchiveAtInput(announcement.autoArchiveAt) };
+}
+
+function toRequest(announcement: (typeof announcements)['value'][number]) {
+	const { _id, autoArchiveAtInput, autoArchiveAt, ...data } = announcement;
+	return { ...data, autoArchiveAt: fromAutoArchiveAtInput(autoArchiveAtInput, autoArchiveAt) };
 }
 
 async function del(announcement: (typeof announcements)['value'][number]) {
@@ -177,12 +198,16 @@ async function archive(announcement: (typeof announcements)['value'][number]) {
 	if (announcement.id == null) {
 		return;
 	}
-	const { _id, ...data } = announcement;
-	await os.apiWithDialog('admin/announcements/update', {
-		...data,
-		id: announcement.id,
-		isActive: false,
-	});
+	await os.apiWithDialog(
+		'admin/announcements/update',
+		{
+			...toRequest(announcement),
+			id: announcement.id,
+			isActive: false,
+		},
+		undefined,
+		autoArchiveAtErrors,
+	);
 	refresh();
 }
 
@@ -190,25 +215,38 @@ async function unarchive(announcement: (typeof announcements)['value'][number]) 
 	if (announcement.id == null) {
 		return;
 	}
-	const { _id, ...data } = announcement;
-	await os.apiWithDialog('admin/announcements/update', {
-		...data,
-		id: announcement.id,
-		isActive: true,
-	});
+	const data = toRequest(announcement);
+	await os.apiWithDialog(
+		'admin/announcements/update',
+		{
+			...data,
+			id: announcement.id,
+			isActive: true,
+			// 過ぎた終了日時を残すと、戻しても終わったままになる。
+			autoArchiveAt: data.autoArchiveAt != null && data.autoArchiveAt <= Date.now() ? null : data.autoArchiveAt,
+		},
+		undefined,
+		autoArchiveAtErrors,
+	);
 	refresh();
 }
 
 async function save(announcement: (typeof announcements)['value'][number]) {
-	const { _id, ...data } = announcement;
+	const data = toRequest(announcement);
 	if (announcement.id == null) {
-		await os.apiWithDialog('admin/announcements/create', data);
+		await os.apiWithDialog('admin/announcements/create', data, undefined, autoArchiveAtErrors);
 		refresh();
 	} else {
-		os.apiWithDialog('admin/announcements/update', {
-			...data,
-			id: announcement.id,
-		});
+		await os.apiWithDialog(
+			'admin/announcements/update',
+			{
+				...data,
+				id: announcement.id,
+			},
+			undefined,
+			autoArchiveAtErrors,
+		);
+		announcement.autoArchiveAt = data.autoArchiveAt == null ? null : new Date(data.autoArchiveAt).toISOString();
 	}
 }
 
@@ -225,7 +263,7 @@ async function more() {
 			untilId,
 		});
 		if (generation !== listGeneration || status !== announcementsStatus.value) return;
-		announcements.value = announcements.value.concat(announcementResponse);
+		announcements.value = announcements.value.concat(announcementResponse.map(toEditable));
 		hasMore.value = announcementResponse.length === pageSize;
 	} finally {
 		if (generation === listGeneration) loadingMore.value = false;
@@ -243,7 +281,7 @@ function refresh(status = announcementsStatus.value) {
 	}).then(
 		(announcementResponse) => {
 			if (generation !== listGeneration || status !== announcementsStatus.value) return;
-			announcements.value = announcementResponse;
+			announcements.value = announcementResponse.map(toEditable);
 			hasMore.value = announcementResponse.length === pageSize;
 			loading.value = false;
 		},
