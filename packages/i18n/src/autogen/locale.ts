@@ -2428,6 +2428,18 @@ export interface Locale extends ILocale {
      */
     "disablePlayer": string;
     /**
+     * リンクのプレイヤーを開いたとき、自動で再生する
+     */
+    "autoplayUrlPreviewPlayer": string;
+    /**
+     * リンクのプレイヤーを最初から開いておく
+     */
+    "expandUrlPreviewPlayer": string;
+    /**
+     * 最初から開いているプレイヤーは、自動では再生しません。センシティブなリンクと、データセーバーを使っている間は開きません。
+     */
+    "expandUrlPreviewPlayerDescription": string;
+    /**
      * ポストを展開する
      */
     "expandTweet": string;

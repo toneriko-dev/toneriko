@@ -4,16 +4,27 @@
  */
 
 import { describe, test, assert, afterEach } from 'vitest';
-import { render, cleanup } from '@testing-library/vue';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/vue';
 import type { RenderResult } from '@testing-library/vue';
-import { resetFetchMocks } from './fixtures.js';
+import { preferState, resetFetchMocks } from './fixtures.js';
 import type { UrlPreviewSummary } from 'misskey-js/entities.js';
 import { components } from '@/components/index.js';
 import { directives } from '@/directives/index.js';
 import MkUrlPreview from '@/features/link-preview/components/MkUrlPreview.vue';
+import { transformPlayerUrl } from '@/features/link-preview/url-preview.js';
+
+const noDataSaver = { media: false, avatar: false, urlPreviewThumbnail: false, disableUrlPreview: false, code: false };
+const withPlayer = {
+	url: 'https://example.local',
+	title: 'Mocked title',
+	player: { url: 'https://example.local/player', width: 400, height: 200, allow: ['autoplay', 'fullscreen'] },
+};
 
 describe('MkUrlPreview', () => {
-	const renderPreviewBy = async (summary: Partial<UrlPreviewSummary>): Promise<RenderResult> => {
+	const renderPreviewBy = async (
+		summary: Partial<UrlPreviewSummary>,
+		props: { autoExpandPlayer?: boolean } = {},
+	): Promise<RenderResult> => {
 		if (!summary.player) {
 			summary.player = {
 				url: null,
@@ -37,7 +48,7 @@ describe('MkUrlPreview', () => {
 		);
 
 		const result = render(MkUrlPreview, {
-			props: { url: summary.url! },
+			props: { url: summary.url!, ...props },
 			global: { directives, components },
 		});
 
@@ -68,6 +79,9 @@ describe('MkUrlPreview', () => {
 	afterEach(() => {
 		resetFetchMocks();
 		cleanup();
+		preferState['autoplayUrlPreviewPlayer'] = true;
+		preferState['expandUrlPreviewPlayer'] = false;
+		preferState['dataSaver'] = noDataSaver;
 	});
 
 	test('renders the description and sets up the player iframe', async () => {
@@ -176,5 +190,70 @@ describe('MkUrlPreview', () => {
 			iframe?.getAttribute('sandbox'),
 			'allow-popups allow-popups-to-escape-sandbox allow-scripts allow-same-origin',
 		);
+	});
+
+	test('sends the origin to the player so that embeds are not refused', async () => {
+		const iframe = await renderAndOpenPreview(withPlayer);
+		assert.strictEqual(iframe?.referrerPolicy, 'strict-origin-when-cross-origin');
+	});
+
+	test('opens the player without autoplay when autoplay is turned off', async () => {
+		preferState['autoplayUrlPreviewPlayer'] = false;
+		const iframe = await renderAndOpenPreview(withPlayer);
+		assert.strictEqual(iframe?.src, 'https://example.local/player?autoplay=0&auto_play=0');
+		assert.strictEqual(iframe?.allow, 'fullscreen');
+	});
+
+	test('turns Twitch autoplay off explicitly', () => {
+		const url = new URL(transformPlayerUrl('https://player.twitch.tv/?video=1&autoplay=true', false));
+		assert.strictEqual(url.searchParams.get('autoplay'), 'false');
+		assert.strictEqual(url.searchParams.get('parent'), window.location.hostname);
+	});
+
+	test('keeps the player closed by default', async () => {
+		const result = await renderPreviewBy(withPlayer, { autoExpandPlayer: true });
+		await result.findByText('Mocked title');
+		assert.isNull(result.container.querySelector('iframe'));
+	});
+
+	test('expands the player without autoplay, and autoplays after the user reopens it', async () => {
+		preferState['expandUrlPreviewPlayer'] = true;
+		const result = await renderPreviewBy(withPlayer, { autoExpandPlayer: true });
+		await waitFor(() => assert.exists(result.container.querySelector('iframe')));
+		assert.strictEqual(
+			result.container.querySelector('iframe')?.src,
+			'https://example.local/player?autoplay=0&auto_play=0',
+		);
+
+		await fireEvent.click(result.getByRole('button'));
+		assert.isNull(result.container.querySelector('iframe'));
+		await fireEvent.click(result.getAllByRole('button')[0]!);
+		assert.strictEqual(
+			result.container.querySelector('iframe')?.src,
+			'https://example.local/player?autoplay=1&auto_play=1',
+		);
+	});
+
+	test('expands only while the place allows it', async () => {
+		preferState['expandUrlPreviewPlayer'] = true;
+		const result = await renderPreviewBy(withPlayer);
+		await result.findByText('Mocked title');
+		assert.isNull(result.container.querySelector('iframe'));
+		await result.rerender({ autoExpandPlayer: true });
+		assert.exists(result.container.querySelector('iframe'));
+		await result.rerender({ autoExpandPlayer: false });
+		assert.isNull(result.container.querySelector('iframe'));
+	});
+
+	test.each([
+		['a sensitive link', { sensitive: true }, noDataSaver],
+		['data saver', {}, { ...noDataSaver, media: true }],
+		['a non-HTTP player', { player: { ...withPlayer.player, url: 'javascript:void 0' } }, noDataSaver],
+	])('does not expand the player for %s', async (_name, summary, dataSaver) => {
+		preferState['expandUrlPreviewPlayer'] = true;
+		preferState['dataSaver'] = dataSaver;
+		const result = await renderPreviewBy({ ...withPlayer, ...summary }, { autoExpandPlayer: true });
+		await result.findByText('Mocked title');
+		assert.isNull(result.container.querySelector('iframe'));
 	});
 });

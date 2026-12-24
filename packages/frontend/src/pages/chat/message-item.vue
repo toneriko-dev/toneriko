@@ -22,7 +22,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			/>
 			<MkMediaList v-if="message.file" :mediaList="[message.file]"/>
 		</MkFukidashi>
-		<MkUrlPreview v-for="url in urls" :key="url" :url="url" :class="$style.urlPreview"/>
+		<MkUrlPreview v-for="url in urls" :key="url" :url="url" autoExpandPlayer :class="$style.urlPreview"/>
 		<div :class="$style.footer">
 			<button class="_textButton" style="color: currentColor;" :aria-label="i18n.ts.menu" @click="showMenu"><i class="ti ti-dots-circle-horizontal" aria-hidden="true"></i></button>
 			<MkTime :class="$style.time" :time="message.createdAt"/>

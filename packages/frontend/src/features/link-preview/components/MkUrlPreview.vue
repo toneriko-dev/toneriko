@@ -14,15 +14,17 @@ SPDX-License-Identifier: AGPL-3.0-only
 			sandbox="allow-popups allow-popups-to-escape-sandbox allow-scripts allow-storage-access-by-user-activation allow-same-origin"
 			:title="title ?? player.url"
 			scrolling="no"
-			:allow="player.allow == null ? 'autoplay;encrypted-media;fullscreen' : player.allow.filter(x => ['autoplay', 'clipboard-write', 'fullscreen', 'encrypted-media', 'picture-in-picture', 'web-share'].includes(x)).join(';')"
+			:allow="playerAllowAttribute(player.allow, playerAutoplay)"
+			referrerpolicy="strict-origin-when-cross-origin"
+			loading="lazy"
 			:class="$style.playerIframe"
-			:src="transformPlayerUrl(player.url)"
+			:src="transformPlayerUrl(player.url, playerAutoplay)"
 			:style="{ border: 0 }"
 		></iframe>
 		<span v-else>invalid url</span>
 	</div>
 	<div :class="$style.action">
-		<MkButton :small="true" inline @click="playerEnabled = false">
+		<MkButton :small="true" inline @click="closeInlinePlayer()">
 			<i class="ti ti-x"></i> {{ i18n.ts.disablePlayer }}
 		</MkButton>
 	</div>
@@ -75,7 +77,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			</MkButton>
 		</div>
 		<div v-if="!playerEnabled && player.url" :class="$style.action">
-			<MkButton :small="true" inline @click="playerEnabled = true">
+			<MkButton :small="true" inline @click="openInlinePlayer()">
 				<i class="ti ti-player-play"></i> {{ i18n.ts.enablePlayer }}
 			</MkButton>
 			<MkButton v-if="!isMobile" :small="true" inline @click="openPlayer()">
@@ -95,7 +97,7 @@ import { i18n } from '@/i18n.js';
 import * as os from '@/os.js';
 import { deviceKind } from '@/utility/device-kind.js';
 import MkButton from '@/components/form/MkButton.vue';
-import { transformPlayerUrl } from '@/features/link-preview/url-preview.js';
+import { playerAllowAttribute, transformPlayerUrl } from '@/features/link-preview/url-preview.js';
 import { store } from '@/store.js';
 import { prefer } from '@/preferences.js';
 import { maybeMakeRelative } from '@/shared/utility/url.js';
@@ -106,11 +108,14 @@ const props = withDefaults(
 		detail?: boolean;
 		compact?: boolean;
 		showActions?: boolean;
+		/** 設定で選んでいるときに、プレイヤーを最初から開いてよい場所か。隠れている間は false にする。 */
+		autoExpandPlayer?: boolean;
 	}>(),
 	{
 		detail: false,
 		compact: false,
 		showActions: true,
+		autoExpandPlayer: false,
 	},
 );
 
@@ -131,15 +136,39 @@ const sitename = computed(() => summalyResult.value?.sitename ?? null);
 const sensitive = computed(() => summalyResult.value?.sensitive ?? false);
 const thumbnailFailed = ref(false);
 const player = computed(() => summalyResult.value?.player ?? { url: null, width: null, height: null });
-const playerEnabled = ref(false);
+const playerOpenedByUser = ref(false);
+const playerClosedByUser = ref(false);
+const shouldAutoExpandPlayer = computed(
+	() =>
+		props.autoExpandPlayer &&
+		prefer.expandUrlPreviewPlayer &&
+		!sensitive.value &&
+		!Object.values(prefer.dataSaver).some(Boolean) &&
+		/^https?:\/\//.test(player.value.url ?? ''),
+);
+const playerEnabled = computed(
+	() => playerOpenedByUser.value || (shouldAutoExpandPlayer.value && !playerClosedByUser.value),
+);
+// 自分で開いたときだけ自動再生する。最初から開いているプレイヤーが、一覧で一斉に鳴り出さないようにする。
+const playerAutoplay = computed(() => playerOpenedByUser.value && prefer.autoplayUrlPreviewPlayer);
 const tweetId = ref<string | null>(null);
 const tweetExpanded = ref(props.detail);
 const embedId = `embed${Math.random().toString().replace(/\D/, '')}`;
 const tweetHeight = ref(150);
 const unknownUrl = ref(false);
 
+function openInlinePlayer() {
+	playerOpenedByUser.value = true;
+	playerClosedByUser.value = false;
+}
+
+function closeInlinePlayer() {
+	playerOpenedByUser.value = false;
+	playerClosedByUser.value = true;
+}
+
 onDeactivated(() => {
-	playerEnabled.value = false;
+	playerOpenedByUser.value = false;
 });
 
 const requestUrl = new URL(props.url, window.location.href);

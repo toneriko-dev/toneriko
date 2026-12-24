@@ -9,7 +9,26 @@ import { prefer } from '@/preferences.js';
 
 export const isEnabledUrlPreview = computed(() => instance.enableUrlPreview && !prefer.dataSaver.disableUrlPreview);
 
-export function transformPlayerUrl(url: string): string {
+const allowedPlayerFeatures = [
+	'autoplay',
+	'clipboard-write',
+	'fullscreen',
+	'encrypted-media',
+	'picture-in-picture',
+	'web-share',
+];
+
+/**
+ * プレイヤーの iframe に渡す allow 属性の値。
+ * 再生のパラメーターを読まないサイトもあるので、自動再生しないときは autoplay の許可も渡さない。
+ */
+export function playerAllowAttribute(allow: string[] | null | undefined, autoplay: boolean): string {
+	return (allow ?? ['autoplay', 'encrypted-media', 'fullscreen'])
+		.filter((x) => allowedPlayerFeatures.includes(x) && (autoplay || x !== 'autoplay'))
+		.join(';');
+}
+
+export function transformPlayerUrl(url: string, autoplay: boolean): string {
 	const urlObj = new URL(url);
 	if (!['https:', 'http:'].includes(urlObj.protocol)) {
 		throw new Error('Invalid protocol');
@@ -22,10 +41,11 @@ export function transformPlayerUrl(url: string): string {
 		// https://dev.twitch.tv/docs/embed/video-and-clips/
 		urlParams.set('parent', hostname);
 		urlParams.set('allowfullscreen', '');
-		urlParams.set('autoplay', 'true');
+		// 指定しないと自動再生になるので、しないときも明示する。
+		urlParams.set('autoplay', autoplay ? 'true' : 'false');
 	} else {
-		urlParams.set('autoplay', '1');
-		urlParams.set('auto_play', '1');
+		urlParams.set('autoplay', autoplay ? '1' : '0');
+		urlParams.set('auto_play', autoplay ? '1' : '0');
 	}
 	urlObj.search = urlParams.toString();
 
