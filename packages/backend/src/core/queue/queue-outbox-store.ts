@@ -1870,23 +1870,22 @@ async function reconcilePublishedDbExecutions(
 	// 読んだ後に状態が変わっていても、ロック後の token/state の再確認で除かれる。
 	const observe = async (row: QueueOutboxRow) => {
 		const job = await dbQueue.getJob(outboxJobId(row));
-		return [row.id, { job, state: await job?.getState() }] as const;
+		return { job, state: await job?.getState() };
 	};
-	const observed = new Map(await Promise.all(rows.map(observe)));
+	const observed = new Map(await Promise.all(rows.map(async (row) => [row.id, await observe(row)] as const)));
 	await withOutboxClaim(
 		db,
 		rows.map((row) => row.id),
 		'reconciling',
 		leaseToken,
 		async (tx, owned) => {
-			// 管理者による再試行は SQL の行を変えずにジョブだけを動かすので、token/state では見分けられない。
-			// 再試行したジョブを失敗として確定しないよう、失敗と読んだ行だけは今の状態で判断する。
-			const failed = owned.filter((row) => observed.get(row.id)!.state === 'failed');
-			for (const [id, current] of await Promise.all(failed.map(observe))) observed.set(id, current);
 			const waiting: QueueOutboxRow[] = [];
 			const republished: string[] = [];
 			for (const row of owned) {
-				const { job, state } = observed.get(row.id)!;
+				let { job, state } = observed.get(row.id)!;
+				// 管理者による再試行は SQL の行を変えずにジョブだけを動かすので、token/state では見分けられない。
+				// ほかの行の更新を待つ間に再試行したジョブも失敗として確定しないよう、失敗と読んだ行は判定の直前に読み直す。
+				if (state === 'failed') ({ job, state } = await observe(row));
 				if (job != null && state === 'failed') {
 					await markDeadLetter(tx, [row.id], 'reconciling', leaseToken, 'deliveryFailed', {
 						message: job.failedReason || 'DB stage failed',

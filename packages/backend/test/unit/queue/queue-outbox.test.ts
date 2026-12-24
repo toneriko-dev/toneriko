@@ -542,8 +542,15 @@ describe('queue outbox', () => {
 			}
 		});
 
-		test('ほかの行の応答を待つ間に管理者が再試行したジョブは、失敗として確定せずに実行する', async () => {
-			// 引っ越しの後続は、最終失敗を SQL に記録せず、照合が失敗を確定する。
+		const startMoveWorker = (task: () => Promise<void>) =>
+			new Bull.Worker(
+				QUEUE.DB,
+				async (job) => await runDbOutboxJobWithoutTransaction(runtime.db, job.id!, task),
+				baseWorkerOptions(runtime.config, QUEUE.DB),
+			);
+
+		/** 引っ越しの後続を 2 件失敗させる。最終失敗は SQL に記録されず、照合が確定する。ID 順に返す。 */
+		async function failTwoMoves() {
 			const enqueueMove = async () =>
 				await enqueueDbJobInOutbox(
 					runtime.db,
@@ -551,18 +558,9 @@ describe('queue outbox', () => {
 					{ srcId: genId(), movedToUri: 'https://remote.example.test/users/1', movePreventUris: [] },
 					{ attempts: 1, removeOnComplete: true, removeOnFail: false },
 				);
-			const retried = await enqueueMove();
-			const slow = await enqueueMove();
-			const ids = [retried, slow];
+			const ids: [string, string] = [await enqueueMove(), await enqueueMove()];
 			await dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
-			const readRetried = async () => await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, retried));
-			const startWorker = (task: () => Promise<void>) =>
-				new Bull.Worker(
-					QUEUE.DB,
-					async (job) => await runDbOutboxJobWithoutTransaction(runtime.db, job.id!, task),
-					baseWorkerOptions(runtime.config, QUEUE.DB),
-				);
-			const failing = startWorker(async () => await Promise.reject(new Error('move failed')));
+			const failing = startMoveWorker(async () => await Promise.reject(new Error('move failed')));
 			try {
 				await vi.waitFor(async () => {
 					for (const id of ids) {
@@ -576,7 +574,33 @@ describe('queue outbox', () => {
 				.update(queueOutbox)
 				.set({ availableAt: new Date(0) })
 				.where(inArray(queueOutbox.id, ids));
+			return ids;
+		}
 
+		/** 再試行した行は発行済みのまま、もう一方は失敗で確定し、再試行したジョブは 1 回実行されて行が消える。 */
+		async function expectOnlyRetriedToRun(retried: string, dead: string) {
+			const read = async (id: string) => await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, id));
+			expect(await read(retried)).toMatchObject([{ state: 'published', deadLetterReason: null }]);
+			expect(await read(dead)).toMatchObject([
+				{
+					state: 'deadLetter',
+					deadLetterReason: 'deliveryFailed',
+					lastError: { message: 'move failed', attemptsMade: 1 },
+				},
+			]);
+			const task = vi.fn(async () => {});
+			const worker = startMoveWorker(task);
+			try {
+				await vi.waitFor(async () => expect(await read(retried)).toEqual([]));
+				expect(task).toHaveBeenCalledOnce();
+			} finally {
+				await worker.close();
+			}
+		}
+
+		test('ほかの行の応答を待つ間に管理者が再試行したジョブは、失敗として確定せずに実行する', async () => {
+			const ids = await failTwoMoves();
+			const [retried, slow] = ids;
 			const failureRead = Promise.withResolvers<void>();
 			const resume = Promise.withResolvers<void>();
 			const getJob = runtime.dbQueue.getJob.bind(runtime.dbQueue);
@@ -594,29 +618,62 @@ describe('queue outbox', () => {
 				return job;
 			});
 			let dispatching: Promise<number> | undefined;
-			let succeeding: Bull.Worker | undefined;
-			const task = vi.fn(async () => {});
 			try {
 				dispatching = dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
 				await failureRead.promise;
 				await retryQueueJob(runtime, 'db', `outbox-${retried}`);
 				resume.resolve();
 				await dispatching;
-				expect(await readRetried()).toMatchObject([{ state: 'published', deadLetterReason: null }]);
-				expect(await runtime.db.select().from(queueOutbox).where(eq(queueOutbox.id, slow))).toMatchObject([
-					{
-						state: 'deadLetter',
-						deadLetterReason: 'deliveryFailed',
-						lastError: { message: 'move failed', attemptsMade: 1 },
-					},
-				]);
-				succeeding = startWorker(task);
-				await vi.waitFor(async () => expect(await readRetried()).toEqual([]));
-				expect(task).toHaveBeenCalledOnce();
+				await expectOnlyRetriedToRun(retried, slow);
 			} finally {
 				resume.resolve();
 				await Promise.allSettled([dispatching]);
-				await succeeding?.close();
+				spy.mockRestore();
+				await cleanUp(ids);
+			}
+		});
+
+		test('先の行の失敗を確定する間に管理者が再試行したジョブは、失敗として確定せずに実行する', async () => {
+			const ids = await failTwoMoves();
+			const [dead, retried] = ids;
+			const updating = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const transaction = runtime.db.transaction.bind(runtime.db);
+			const spy = vi.spyOn(runtime.db, 'transaction').mockImplementation(
+				async (task, options) =>
+					await transaction(async (tx) => {
+						const update = tx.update.bind(tx);
+						tx.update = ((table: typeof queueOutbox) => {
+							const builder = update(table);
+							const set = builder.set.bind(builder);
+							builder.set = ((values: Parameters<typeof set>[0]) => {
+								const query = set(values);
+								if (values.state !== 'deadLetter') return query;
+								const where = query.where.bind(query);
+								// 先の行の更新だけを止める。後の行は、再開してから判定する。
+								query.where = (async (condition: Parameters<typeof where>[0]) => {
+									updating.resolve();
+									await resume.promise;
+									return await where(condition);
+								}) as unknown as typeof query.where;
+								return query;
+							}) as typeof builder.set;
+							return builder;
+						}) as typeof tx.update;
+						return await task(tx);
+					}, options),
+			);
+			let dispatching: Promise<number> | undefined;
+			try {
+				dispatching = dispatchQueueOutbox(runtime.db, runtime.dbQueue, runtime.deliverQueue);
+				await updating.promise;
+				await retryQueueJob(runtime, 'db', `outbox-${retried}`);
+				resume.resolve();
+				await dispatching;
+				await expectOnlyRetriedToRun(retried, dead);
+			} finally {
+				resume.resolve();
+				await Promise.allSettled([dispatching]);
 				spy.mockRestore();
 				await cleanUp(ids);
 			}
