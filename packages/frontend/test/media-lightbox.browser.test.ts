@@ -11,6 +11,7 @@ import { components } from '@/components/index.js';
 import { directives } from '@/directives/index.js';
 import MkLightboxItem, {
 	averagePointerVelocity,
+	calculateContainedRect,
 	calculatePinchScale,
 	calculateSourceTransform,
 	normalizeGestureTransform,
@@ -45,6 +46,23 @@ describe('media lightbox', () => {
 			y: 5,
 			scale: 0.5,
 		});
+	});
+
+	test('excludes the letterbox from the area where the content is drawn', () => {
+		const box = { left: 10, top: 20, width: 400, height: 800 };
+		assert.deepEqual(calculateContainedRect(box, { width: 200, height: 100 }), {
+			left: 10,
+			top: 320,
+			width: 400,
+			height: 200,
+		});
+		assert.deepEqual(calculateContainedRect(box, { width: 100, height: 400 }), {
+			left: 110,
+			top: 20,
+			width: 200,
+			height: 800,
+		});
+		assert.deepEqual(calculateContainedRect(box, { width: 0, height: 0 }), box);
 	});
 
 	test('normalizes invalid and sub-neutral gesture scales', () => {

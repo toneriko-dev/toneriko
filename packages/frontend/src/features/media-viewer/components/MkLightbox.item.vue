@@ -12,14 +12,14 @@ SPDX-License-Identifier: AGPL-3.0-only
 		@pointermove.passive="onPointermove"
 		@pointerup.passive="onPointerup"
 		@pointercancel.passive="cancelPointerGesture"
-		@touchstart.passive="doubleTapDetector.onTouchstart"
+		@touchstart.passive="onTouchstart"
 		@touchmove="onTouchmove"
 		@touchcancel.passive="cancelPointerGesture"
 		@contextmenu="cancelPointerGesture"
 		@wheel="onWheel"
 		@click="onClick"
 	>
-		<div :class="[$style.transformer, { [$style.transition]: enableTransition }]" :style="{ transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})` }" @transitionend.self="enableTransition = false" @transitioncancel.self="enableTransition = false">
+		<div :class="[$style.transformer, { [$style.transition]: enableTransition && prefer.animation }]" :style="{ transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})` }" @transitionend.self="enableTransition = false" @transitioncancel.self="enableTransition = false">
 			<div :class="[$style.contentWrapper, { [$style.hideForFallback]: hideForFallback }]">
 				<button
 					v-if="hide"
@@ -43,9 +43,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 					</span>
 				</button>
 				<template v-else>
-					<img v-if="(!originalContentLoaded || !thumbnailContentLoaded) && content.thumbnailUrl != null" :class="[$style.content, $style.thumbnail]" :src="content.thumbnailUrl" alt="" draggable="false" @load="onThumbnailLoaded" @error="onThumbnailSettled">
+					<img v-if="(!originalContentLoaded || !thumbnailContentLoaded) && content.thumbnailUrl != null" ref="thumbnailEl" :class="[$style.content, $style.thumbnail]" :src="content.thumbnailUrl" alt="" draggable="false" @load="onThumbnailLoaded" @error="onThumbnailSettled">
 					<template v-if="activated">
-						<img v-if="content.type === 'image'" v-show="!originalContentFailed" :class="[$style.content, { [$style.pixelatedZoom]: pixelatedZoom }]" :src="content.url" :alt="content.file?.comment ?? ''" draggable="false" @load="onOriginalLoaded" @error="onOriginalFailed">
+						<img v-if="content.type === 'image'" v-show="!originalContentFailed" ref="originalImageEl" :class="[$style.content, { [$style.pixelatedZoom]: pixelatedZoom }]" :src="content.url" :alt="content.file?.comment ?? ''" draggable="false" @load="onOriginalLoaded" @error="onOriginalFailed">
 						<video v-else ref="videoEl" data-gallery-click-action="video" :class="[$style.video, { [$style.videoSized]: videoAspectRatio != null }]" :src="content.url" :aria-label="content.file?.comment ?? content.filename ?? i18n.ts.video" draggable="false" :controls="prefer.useNativeUiForVideoAudioPlayer" playsinline @loadedmetadata="onVideoLoadedMetadata" @error="onOriginalFailed" @click.stop="onVideoClick"></video>
 						<div v-if="content.type === 'video' && !prefer.useNativeUiForVideoAudioPlayer && !isVideoPlaying" :class="$style.playIconWrapper"><div :class="$style.playIcon"><i class="ti ti-player-play"></i></div></div>
 					</template>
@@ -126,6 +126,19 @@ export function normalizeGestureTransform(transform: { x: number; y: number; sca
 	return transform;
 }
 
+/** `object-fit: contain` の要素の中で、中身が実際に描かれる範囲。中身の大きさが分からなければ要素の範囲を返す。 */
+export function calculateContainedRect(box: Rect, natural: Size): Rect {
+	if (natural.width <= 0 || natural.height <= 0) {
+		return box;
+	}
+	const scale = Math.min(box.width / natural.width, box.height / natural.height);
+	const width = natural.width * scale;
+	const height = natural.height * scale;
+	return { left: box.left + (box.width - width) / 2, top: box.top + (box.height - height) / 2, width, height };
+}
+
+/** 等倍から指でつまんで縮めたとき、離すと閉じる倍率の上限 */
+const PINCH_SCALE_TO_CLOSE = 0.75;
 /** 縦・横どちらのスワイプかを確定させるのに必要な、開始点からの移動量 (px) */
 const AXIS_SWIPE_HYSTERESIS = 10;
 /** フリックでスワイプが成立する速度 (px/ms) */
@@ -199,7 +212,7 @@ export function resolveHorizontalSwipeIntent(totalX: number, velocityX: number):
 </script>
 
 <script lang="ts" setup>
-import { computed, markRaw, nextTick, provide, ref, toRef, useTemplateRef, watch } from 'vue';
+import { computed, markRaw, nextTick, onBeforeUnmount, provide, ref, toRef, useTemplateRef, watch } from 'vue';
 import MkBlurhash from '@/features/media-viewer/components/MkBlurhash.vue';
 import MkVideoControl from '@/features/media-viewer/components/MkVideoControl.vue';
 import XFileInfo from '@/features/media-viewer/components/MkLightbox.item.fileinfo.vue';
@@ -209,7 +222,7 @@ import * as os from '@/os.js';
 import { prefer } from '@/preferences.js';
 import { i18n } from '@/i18n.js';
 import { canRevealFile, shouldHideFileByDefault } from '@/features/media-viewer/sensitive-file.js';
-import { makeDoubleTapDetector } from '@/features/media-viewer/double-tap.js';
+import { DOUBLE_TAP_INTERVAL, makeDoubleTapDetector } from '@/features/media-viewer/double-tap.js';
 import { deviceKind } from '@/utility/device-kind.js';
 import { isTouchUsing } from '@/utility/touch.js';
 import { getFileMenu } from '@/features/media-viewer/get-file-menu.js';
@@ -229,6 +242,8 @@ const pixelatedZoom = defineModel<boolean>('pixelatedZoom', { required: true });
 const rootEl = useTemplateRef('rootEl');
 const mainEl = useTemplateRef('mainEl');
 const videoEl = useTemplateRef('videoEl');
+const thumbnailEl = useTemplateRef('thumbnailEl');
+const originalImageEl = useTemplateRef('originalImageEl');
 const videoControl = useTemplateRef('videoControl');
 provide(DI.mkLightboxItemVideoEl, videoEl);
 provide(DI.mkLightboxItemActive, toRef(props, 'activated'));
@@ -319,14 +334,14 @@ function getSourceTransform() {
 	});
 }
 
-if (props.activated) {
+if (props.activated && prefer.animation) {
 	const source = getSourceTransform();
 	if (source != null) {
 		transform.value = source;
 		canOpenAnimation = true;
 	}
 }
-const hideForFallback = ref(!canOpenAnimation);
+const hideForFallback = ref(prefer.animation && !canOpenAnimation);
 
 function clampTransform(next: { x: number; y: number; scale: number }) {
 	const normalized = normalizeGestureTransform(next);
@@ -342,20 +357,25 @@ function clampTransform(next: { x: number; y: number; scale: number }) {
 	};
 }
 
-function zoomInTo(x: number, y: number, factor = 1.1, withAnimation = false, clamp = true) {
-	if (mainEl.value == null) {
-		return;
-	}
-	const rect = mainEl.value.getBoundingClientRect();
+/** 画面上の (x, y) を動かさずに、今の表示を factor 倍した位置と倍率 */
+function scaleAround(main: HTMLElement, x: number, y: number, factor: number) {
+	const rect = main.getBoundingClientRect();
 	const offsetX = x - rect.left;
 	const offsetY = y - rect.top;
 	const nextScale = Math.max(Number.EPSILON, transform.value.scale * Math.max(Number.EPSILON, factor));
 	const effectiveFactor = nextScale / transform.value.scale;
-	const next = {
+	return {
 		x: offsetX - (offsetX - transform.value.x) * effectiveFactor,
 		y: offsetY - (offsetY - transform.value.y) * effectiveFactor,
 		scale: nextScale,
 	};
+}
+
+function zoomInTo(x: number, y: number, factor = 1.1, withAnimation = false, clamp = true) {
+	if (mainEl.value == null) {
+		return;
+	}
+	const next = scaleAround(mainEl.value, x, y, factor);
 	if (next.scale <= 1) {
 		resetToNeutral();
 		return;
@@ -369,12 +389,26 @@ function zoomInTo(x: number, y: number, factor = 1.1, withAnimation = false, cla
 
 function resetToNeutral() {
 	isZooming.value = false;
+	if (transform.value.x === 0 && transform.value.y === 0 && transform.value.scale === 1) {
+		return;
+	}
 	enableTransition.value = true;
 	transform.value = { x: 0, y: 0, scale: 1 };
 }
 
+let closing = false;
+
 function closeThis() {
+	if (closing) {
+		return;
+	}
+	closing = true;
+	clearPendingTap();
 	emit('close');
+	// 動きを減らす設定ではビューワーがすぐに消える。元の位置へ動かすと、その途中が一瞬見えてしまう。
+	if (!prefer.animation) {
+		return;
+	}
 	infoShowing.value = false;
 	const source = getSourceTransform();
 	if (source != null) {
@@ -407,6 +441,13 @@ let vertical = false;
 let horizontalDelta = 0;
 const pointers = new Map<number, PointerEvent>();
 let pinchDistance = 0;
+/** 2 本以上の指で触れた操作か。指を 1 本ずつ離す間の動きを、スワイプやタップとして扱わない。 */
+let multiTouched = false;
+/** 等倍から始めたピンチだけで閉じる。拡大を戻すために縮めたときは、等倍で止める。 */
+let canCloseByPinch = false;
+let tapStartedAt = 0;
+let pendingTapTimer: number | null = null;
+let doubleTapped = false;
 
 let velocitySamples: PointerSample[] = [];
 
@@ -425,28 +466,95 @@ function resolveClickAction(target: EventTarget | null) {
 	return action === 'hidden' || action === 'video' ? action : null;
 }
 
+// ブラウザの動画 UI で全画面にしている間の操作は、動画のものとして扱う。
+function isFullscreen() {
+	return window.document.fullscreenElement != null;
+}
+
+function clearPendingTap() {
+	if (pendingTapTimer != null) {
+		window.clearTimeout(pendingTapTimer);
+		pendingTapTimer = null;
+	}
+}
+
+onBeforeUnmount(clearPendingTap);
+
+function getDisplayedContentRect(): Rect | null {
+	for (const image of [originalImageEl.value, thumbnailEl.value]) {
+		if (image == null || image.naturalWidth === 0) {
+			continue;
+		}
+		const box = image.getBoundingClientRect();
+		// 読み込みに失敗した画像は display: none になっている
+		if (box.width > 0 && box.height > 0) {
+			return calculateContainedRect(box, { width: image.naturalWidth, height: image.naturalHeight });
+		}
+	}
+	return getContentRenderingRect();
+}
+
+function isOnContent(x: number, y: number) {
+	const rect = getDisplayedContentRect();
+	return (
+		rect != null && x >= rect.left && x <= rect.left + rect.width && y >= rect.top && y <= rect.top + rect.height
+	);
+}
+
+function onTap() {
+	if (!isZooming.value && isOnContent(start.x, start.y)) {
+		return;
+	}
+	// ダブルタップの 1 回目かもしれないので、2 回目を受け付ける時間が過ぎてから動かす
+	clearPendingTap();
+	pendingTapTimer = window.setTimeout(
+		() => {
+			pendingTapTimer = null;
+			isZooming.value ? resetToNeutral() : closeThis();
+		},
+		Math.max(0, DOUBLE_TAP_INTERVAL - (performance.now() - tapStartedAt)),
+	);
+}
+
 function onPointerdown(ev: PointerEvent) {
+	clearPendingTap();
+	if (closing || isFullscreen()) {
+		isClick = false;
+		return;
+	}
 	pointers.set(ev.pointerId, ev);
 	mainEl.value?.setPointerCapture(ev.pointerId);
 	isClick = true;
 	clickAction = resolveClickAction(ev.target);
 	if (pointerId == null) {
 		pointerId = ev.pointerId;
+		multiTouched = false;
+		tapStartedAt = performance.now();
 		start = last = swipeOrigin = { x: ev.clientX, y: ev.clientY };
 		velocitySamples = [];
 		// pointerdown 自体を最初のサンプルとして積む。これが無いと pointermove が1回しか発生しない
 		// ような素早いフリックでサンプルが1つしか溜まらず、速度が常に 0 と評価されてしまう
 		pushVelocitySample(ev.timeStamp, ev.clientX, ev.clientY);
+	} else if (!multiTouched) {
+		multiTouched = true;
+		canCloseByPinch = !isZooming.value;
+		if (horizontal) {
+			emit('cancelHorizontalSwipe');
+		}
+		horizontal = false;
+		vertical = false;
+	}
+	if (multiTouched) {
+		isClick = false;
 	}
 }
 
 function onPointermove(ev: PointerEvent) {
-	if (!pointers.has(ev.pointerId)) {
+	if (closing || !pointers.has(ev.pointerId)) {
 		return;
 	}
 	pointers.set(ev.pointerId, ev);
 	if (pointers.size > 1) {
-		isClick = false;
 		const [a, b] = Array.from(pointers.values());
 		if (a == null || b == null) {
 			return;
@@ -454,16 +562,18 @@ function onPointermove(ev: PointerEvent) {
 		const distance = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
 		if (pinchDistance > 0) {
 			const nextScale = calculatePinchScale(transform.value.scale, distance - pinchDistance);
-			if (nextScale <= 1) {
-				resetToNeutral();
+			const factor = nextScale / transform.value.scale;
+			const centerX = (a.clientX + b.clientX) / 2;
+			const centerY = (a.clientY + b.clientY) / 2;
+			if (nextScale > 1) {
+				enableTransition.value = false;
+				zoomInTo(centerX, centerY, factor, false, false);
+			} else if (canCloseByPinch && mainEl.value != null) {
+				isZooming.value = false;
+				enableTransition.value = false;
+				transform.value = scaleAround(mainEl.value, centerX, centerY, factor);
 			} else {
-				zoomInTo(
-					(a.clientX + b.clientX) / 2,
-					(a.clientY + b.clientY) / 2,
-					nextScale / transform.value.scale,
-					false,
-					false,
-				);
+				resetToNeutral();
 			}
 		}
 		pinchDistance = distance;
@@ -483,6 +593,8 @@ function onPointermove(ev: PointerEvent) {
 			y: transform.value.y + dy,
 			scale: transform.value.scale,
 		});
+	} else if (multiTouched) {
+		return;
 	} else if (vertical) {
 		transform.value.y += dy;
 	} else if (horizontal) {
@@ -510,6 +622,16 @@ function onPointerup(ev: PointerEvent) {
 		mainEl.value.releasePointerCapture(ev.pointerId);
 	}
 	pinchDistance = 0;
+	if (closing) {
+		return;
+	}
+	if (multiTouched && pointers.size === 1 && !isZooming.value) {
+		if (canCloseByPinch && transform.value.scale <= PINCH_SCALE_TO_CLOSE) {
+			closeThis();
+			return;
+		}
+		resetToNeutral();
+	}
 	if (pointers.size > 0) {
 		const [nextPointer] = pointers.values();
 		if (nextPointer == null) {
@@ -518,7 +640,6 @@ function onPointerup(ev: PointerEvent) {
 		pointerId = nextPointer.pointerId;
 		start = last = swipeOrigin = { x: nextPointer.clientX, y: nextPointer.clientY };
 		velocitySamples = [];
-		isClick = false;
 	} else if (pointerId === ev.pointerId) {
 		pointerId = null;
 		// 離した時点で取り直す。指を止めたまま離した場合はここで速度が 0 になり、
@@ -562,6 +683,7 @@ function onPointerup(ev: PointerEvent) {
 const doubleTapDetector = makeDoubleTapDetector((ev) => {
 	ev.preventDefault();
 	ev.stopPropagation();
+	doubleTapped = true;
 	if (isZooming.value) {
 		resetToNeutral();
 	} else {
@@ -571,6 +693,14 @@ const doubleTapDetector = makeDoubleTapDetector((ev) => {
 		}
 	}
 });
+
+function onTouchstart(ev: TouchEvent) {
+	doubleTapped = false;
+	if (closing || isFullscreen()) {
+		return;
+	}
+	doubleTapDetector.onTouchstart(ev);
+}
 
 function onTouchmove(ev: TouchEvent) {
 	doubleTapDetector.onTouchmove(ev);
@@ -583,6 +713,10 @@ function onTouchmove(ev: TouchEvent) {
 }
 
 function cancelPointerGesture() {
+	if (closing) {
+		return;
+	}
+	clearPendingTap();
 	const wasVertical = vertical;
 	const wasHorizontal = horizontal;
 	pointers.clear();
@@ -682,6 +816,8 @@ function onClick(ev: MouseEvent) {
 		onVideoClick();
 	} else if (!isTouchUsing) {
 		isZooming.value ? resetToNeutral() : closeThis();
+	} else if (!doubleTapped) {
+		onTap();
 	}
 }
 
@@ -750,6 +886,7 @@ async function onActive() {
 }
 
 function onDeactive() {
+	clearPendingTap();
 	if (isZooming.value) {
 		resetToNeutral();
 	}
@@ -772,6 +909,8 @@ defineExpose({ onActive, onDeactive, closeThis });
 .pixelatedZoom { image-rendering: pixelated; }
 .video { display: block; user-select: none; position: absolute; top: 50%; left: 50%; translate: -50% -50%; width: 100%; height: 100%; object-fit: contain; }
 .videoSized { width: min(100cqw, calc(100cqh * v-bind("videoAspectRatio ?? 16 / 9"))); height: auto; aspect-ratio: v-bind("videoAspectRatio ?? 16 / 9"); background-color: #000; }
+// ブラウザの全画面表示は transform だけを打ち消すので、中央へ寄せる translate が残ると動画が画面からずれる
+.video:fullscreen { translate: none; }
 .thumbnail { pointer-events: none; }
 .loading { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center; pointer-events: none; }
 .loadFailed { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; gap: 8px; align-items: center; justify-content: center; pointer-events: none; color: #fff; text-shadow: 0 0 6px #000a; > i { font-size: 2em; } }
@@ -788,10 +927,11 @@ defineExpose({ onActive, onDeactive, closeThis });
 // アイコン自体はクリックを受け取らないので、hover は下の video 要素を経由して拾う
 .video:hover ~ .playIconWrapper .playIcon { scale: 1.2; }
 .header, .footer { position: absolute; left: 0; right: 0; opacity: 0; transition: opacity 200ms ease, translate 200ms ease; }
-.header { top: 0; height: v-bind("headerSize + 'px'"); translate: 0 -100%; }
+// ファイル名の帯の左右も画像の外側として扱う
+.header { pointer-events: none; top: 0; height: v-bind("headerSize + 'px'"); translate: 0 -100%; }
 .footer { bottom: 0; height: v-bind("footerSize + 'px'"); translate: 0 100%; }
 .infoShowing { opacity: 1; translate: 0; }
-.title { display: flex; align-items: center; width: max-content; max-width: calc(100% - 20px); margin: auto; box-sizing: border-box; border-radius: 0 0 12px 12px; font-size: 95%; }
+.title { pointer-events: auto; display: flex; align-items: center; width: max-content; max-width: calc(100% - 20px); margin: auto; box-sizing: border-box; border-radius: 0 0 12px 12px; font-size: 95%; }
 .titleButton { flex-shrink: 0; width: var(--MI-control-md); height: var(--MI-control-md); font-size: 1.15em; }
 .titleText { flex-grow: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; padding: 8px 4px; }
 .mediaControl { width: 100%; height: 100%; max-width: min(1000px, calc(100% - 16px)); box-sizing: border-box; padding: 12px 20px; margin: auto; background: var(--MI_THEME-panel); border-radius: 12px 12px 0 0; }
