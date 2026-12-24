@@ -586,6 +586,10 @@ export interface Locale extends ILocale {
      */
     "selectChannel": string;
     /**
+     * クリップを選択
+     */
+    "selectClip": string;
+    /**
      * アンテナを選択
      */
     "selectAntenna": string;
@@ -10036,6 +10040,10 @@ export interface Locale extends ILocale {
              * チャンネル
              */
             "channel": string;
+            /**
+             * クリップ
+             */
+            "clip": string;
             /**
              * メンション
              */
