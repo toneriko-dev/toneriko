@@ -62,7 +62,7 @@ import {
 	createUserWithProfileAndPublickeyInDatabase,
 	fetchUserByIdOrFailFromDatabase,
 } from '@/core/user/user-store.js';
-import { createNote } from '@/core/note/note-creation-service.js';
+import { createNote, fetchAndCreateNote } from '@/core/note/note-creation-service.js';
 import { createNotePostProcessing } from '@/core/note/note-post-processing.js';
 import { FanoutTimelinePush } from '@/core/note/fanout-timeline-push.js';
 import { createNoteInDatabase, fetchNoteByIdFromDatabase } from '@/core/note/note-store.js';
@@ -2332,17 +2332,89 @@ describe('durable delivery', () => {
 			await expectReflectedOnce(audience, createdNote.id);
 		});
 
-		test('反映の予定が残っていなければ、保存済みでもエラーを返す', async () => {
+		test('反映の予定が消えていても保存した投稿を返し、消えた段をログに残す', async () => {
 			const { author } = await createAudience();
+			const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
 			const settle = loseOutboxDuringFanout();
 			try {
-				await expect(createPost(author)).rejects.toThrow('timeline write failed');
+				const { createdNote } = await createPost(author);
+				await settle();
+				expect(await notesOf(author.id)).toEqual([createdNote.id]);
+				expect(await readRequiredRows()).toEqual([]);
+				await vi.waitFor(() =>
+					expect(logged.mock.calls.map(([message]) => String(message))).toEqual(
+						expect.arrayContaining([
+							`Failed to complete post-create batch for note ${createdNote.id}`,
+							...requiredStages.map((stage) =>
+								expect.stringMatching(`^Post-create ${stage} for note ${createdNote.id} .* is missing$`),
+							),
+						]),
+					),
+				);
 			} finally {
 				await settle();
+				logged.mockRestore();
 			}
-			expect(await notesOf(author.id)).toHaveLength(1);
-			expect(await readRequiredRows()).toEqual([]);
 		});
+
+		test.each(requiredStages)(
+			'%s の段だけが失敗で確定していても保存した投稿を返し、どちらの段の予定も残してログに残す',
+			async (deadStage) => {
+				const { author } = await createAudience();
+				const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+				try {
+					const created = await fetchAndCreateNote(
+						deps,
+						author,
+						{
+							createdAt: new Date(),
+							replyId: null,
+							renoteId: null,
+							fileIds: [],
+							text: 'saved',
+							cw: null,
+							visibility: 'home',
+							visibleUserIds: [],
+							channelId: null,
+							localOnly: true,
+							reactionAcceptance: null,
+							poll: null,
+						},
+						async (insert) => {
+							const persisted = await insert(runtime.db);
+							// 別の実行者に移り、片方の段は最後の試行まで失敗し、もう片方は終わっていない状態。
+							for (const { outboxId, data } of persisted.outboxJobs) {
+								await runtime.db
+									.update(queueOutbox)
+									.set(
+										data.stage === deadStage
+											? {
+													state: 'deadLetter',
+													deadLetterReason: 'deliveryFailed',
+													leaseToken: null,
+													leaseExpiresAt: null,
+												}
+											: { leaseToken: genId(), leaseExpiresAt: new Date(Date.now() + 60 * 60 * 1000) },
+									)
+									.where(eq(queueOutbox.id, outboxId));
+							}
+							return persisted;
+						},
+					);
+					expect(await notesOf(author.id)).toEqual([created.id]);
+					expect(await readRequiredRows()).toMatchObject(
+						requiredStages.map((stage) => ({ stage, state: stage === deadStage ? 'deadLetter' : 'publishing' })),
+					);
+					await vi.waitFor(() =>
+						expect(logged.mock.calls.map(([message]) => String(message))).toContainEqual(
+							expect.stringMatching(`^Post-create ${deadStage} for note ${created.id} .* is deadLetter$`),
+						),
+					);
+				} finally {
+					logged.mockRestore();
+				}
+			},
+		);
 
 		test('予約投稿は、反映に失敗しても投稿の成功だけを通知し、復旧後に 1 回分だけ反映する', async () => {
 			const audience = await createAudience();
@@ -2361,26 +2433,21 @@ describe('durable delivery', () => {
 			expect(await notificationTypesOf(audience.author.id)).toEqual(['scheduledNotePosted']);
 		});
 
-		test.each([true, false])(
-			'予約投稿を保存した後のエラーでは、失敗ではなく成功を通知する (最後の試行: %s)',
-			async (isFinalAttempt) => {
-				const { author } = await createAudience();
-				const job = await createDueDraft(author);
-				const settle = loseOutboxDuringFanout();
-				try {
-					await expect(handleQueuePostScheduledNote(deps, job, isFinalAttempt)).rejects.toThrow(
-						'timeline write failed',
-					);
-				} finally {
-					await settle();
-				}
-				expect(await notesOf(author.id)).toHaveLength(1);
+		test('予約投稿は、反映の予定が消えていても、失敗ではなく成功を 1 回だけ通知する', async () => {
+			const { author } = await createAudience();
+			const job = await createDueDraft(author);
+			const settle = loseOutboxDuringFanout();
+			try {
 				await handleQueuePostScheduledNote(deps, job, true);
-				await vi.waitFor(async () => expect(await notificationTypesOf(author.id)).toEqual(['scheduledNotePosted']));
-				await delay(200);
-				expect(await notificationTypesOf(author.id)).toEqual(['scheduledNotePosted']);
-			},
-		);
+			} finally {
+				await settle();
+			}
+			expect(await notesOf(author.id)).toHaveLength(1);
+			await handleQueuePostScheduledNote(deps, job, true);
+			await vi.waitFor(async () => expect(await notificationTypesOf(author.id)).toEqual(['scheduledNotePosted']));
+			await delay(200);
+			expect(await notificationTypesOf(author.id)).toEqual(['scheduledNotePosted']);
+		});
 
 		test('予約投稿を保存できなければ、最後の試行で失敗を通知し、下書きを残す', async () => {
 			const { author } = await createAudience();

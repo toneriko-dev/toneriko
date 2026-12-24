@@ -62,7 +62,6 @@ export async function handleQueuePostScheduledNote(
 		return;
 	}
 
-	let savedNoteId: string | undefined;
 	try {
 		const note = await fetchAndCreateNote(
 			deps,
@@ -91,8 +90,8 @@ export async function handleQueuePostScheduledNote(
 				visibleUserIds: draft.visibleUserIds,
 				channelId: draft.channelId,
 			},
-			async (insert) => {
-				const saved = await deps.db.transaction(async (transaction) => {
+			async (insert) =>
+				deps.db.transaction(async (transaction) => {
 					// 下書きをロックして投稿内容と予約状態を再検証し、投稿作成と下書き削除を同じ transaction で確定する。
 					// 編集済み・削除済みの下書きからの投稿や、並行ジョブによる二重投稿を防ぐ。
 					const [currentDraft] = await transaction
@@ -112,10 +111,7 @@ export async function handleQueuePostScheduledNote(
 					const note = await insert(transaction as MiDrizzleDatabase);
 					await transaction.delete(noteDraft).where(eq(noteDraft.id, draft.id));
 					return note;
-				});
-				savedNoteId = saved.note.id;
-				return saved;
-			},
+				}),
 		);
 
 		createScheduledNotePostedNotification(deps, draft.userId, note.id);
@@ -123,10 +119,7 @@ export async function handleQueuePostScheduledNote(
 		if (error instanceof ScheduledNoteDraftUnavailableError) {
 			return;
 		}
-		if (savedNoteId != null) {
-			// 下書きは投稿と一緒に消えているので、次の試行は何もせずに終わる。結果はここで通知する。
-			createScheduledNotePostedNotification(deps, draft.userId, savedNoteId);
-		} else if (isFinalAttempt) {
+		if (isFinalAttempt) {
 			createScheduledNotePostFailedNotification(deps, draft.userId, draft.id);
 		}
 		throw error;

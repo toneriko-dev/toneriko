@@ -26,8 +26,8 @@ import { concat } from '@/misc/prelude/array.js';
 import type { Config } from '@/config.js';
 import { queueRetentionOptions } from '@/core/queue/const.js';
 import {
-	areDbOutboxJobsRecoverable,
 	EXECUTION_WAIT_TIMEOUT_MS,
+	fetchQueueOutboxStatesFromDatabase,
 	runInlineDbOutboxJobs,
 	waitForDbOutboxJob,
 } from '@/core/queue/queue-outbox-store.js';
@@ -1333,9 +1333,35 @@ export async function handleQueueNotePostCreate(
 }
 
 /**
+ * 終了を確認できない段が、worker に任せられる状態かをログに残す。
+ * デッドレターの段は管理者が再試行するまで、行が無い段はそのままでは、実行されない。
+ */
+async function logUnsettledNotePostCreateJobs(
+	deps: Pick<NoteCreationDependencies, 'db'>,
+	jobs: PersistedNote['outboxJobs'],
+): Promise<void> {
+	try {
+		const states = await fetchQueueOutboxStatesFromDatabase(
+			deps.db,
+			jobs.map((job) => job.outboxId),
+		);
+		for (const { outboxId, data } of jobs) {
+			const state = states.get(outboxId) ?? 'missing';
+			if (state === 'completed') continue;
+			const message = `Post-create ${data.stage} for note ${data.noteId} is unsettled: outbox ${outboxId} is ${state}`;
+			if (state === 'deadLetter' || state === 'missing') console.error(message);
+			else console.warn(message);
+		}
+	} catch (error) {
+		console.error(`Failed to check unsettled post-create stages for note ${jobs[0]!.data.noteId}`, error);
+	}
+}
+
+/**
  * required の段は、別の実行者に移っていれば期限まで終了を待つ。終了を確認できなければ false を返す。
  * 投稿は確定済みで、段の予定も outbox に残るので、失敗とは区別する (エラーを返すと、同じ投稿の再送を誘う)。
- * required の段が失敗したときは、deferFailure なら、予定が残っていることを確かめて false を返す。それ以外は例外を投げる。
+ * required の段が失敗したときは、deferFailure なら false を返し、それ以外は例外を投げる。
+ * 予定がデッドレターになっていても、行が消えていても同じ。投稿は確定済みで、送り直しても段は進まず、投稿だけが増える。
  */
 async function runNotePostCreateBatch(
 	deps: NoteCreationDependencies,
@@ -1345,7 +1371,7 @@ async function runNotePostCreateBatch(
 	deferFailure = false,
 ): Promise<boolean> {
 	if (jobs.length === 0) return true;
-	const unsettledIds = new Set(jobs.map((job) => job.outboxId));
+	const unsettled = new Map(jobs.map((job) => [job.outboxId, job]));
 	try {
 		// transaction 内の書き込みは outbox 行の削除だけなので、COMMIT で WAL の書き出しを待たない。
 		// クラッシュで削除が失われても、Redis・queue・通知の冪等キーで同じステージを再実行できる。
@@ -1370,30 +1396,24 @@ async function runNotePostCreateBatch(
 			const deadline = Date.now() + EXECUTION_WAIT_TIMEOUT_MS;
 			for (const job of jobs) {
 				if (ownedIds.has(job.outboxId)) {
-					unsettledIds.delete(job.outboxId);
+					unsettled.delete(job.outboxId);
 					continue;
 				}
 				const remaining = Math.max(0, deadline - Date.now());
 				if ((await waitForDbOutboxJob(deps.db, deps.dbQueue, job.outboxId, remaining)) === 'unconfirmed') {
-					console.warn(
-						`Post-create ${job.data.stage} for note ${job.data.noteId} is still pending in outbox ${job.outboxId}`,
-					);
+					// 応答は確認の結果によらないので、待たせない。
+					void logUnsettledNotePostCreateJobs(deps, [...unsettled.values()]);
 					return false;
 				}
-				unsettledIds.delete(job.outboxId);
+				unsettled.delete(job.outboxId);
 			}
 		}
 		return true;
 	} catch (error) {
 		console.error(`Failed to complete post-create batch for note ${jobs[0]!.data.noteId}`, error);
 		if (!required) return false;
-		if (deferFailure) {
-			const recoverable = await areDbOutboxJobsRecoverable(deps.db, [...unsettledIds]).catch((checkError: unknown) => {
-				console.error(`Failed to check pending post-create stages for note ${jobs[0]!.data.noteId}`, checkError);
-				return false;
-			});
-			if (recoverable) return false;
-		}
+		void logUnsettledNotePostCreateJobs(deps, [...unsettled.values()]);
+		if (deferFailure) return false;
 		throw error;
 	}
 }
@@ -1531,7 +1551,7 @@ export async function createNote(
 	options: {
 		reservation?: NotePostProcessingReservation;
 		signal?: AbortSignal;
-		/** 保存後の反映に失敗しても、outbox に予定が残っていれば、保存した投稿を返す。 */
+		/** 保存後の反映に失敗しても、例外を投げずに保存した投稿を返す。失敗はログに残す。 */
 		deferFailedEffects?: boolean;
 	} = {},
 ): Promise<MiNote> {
