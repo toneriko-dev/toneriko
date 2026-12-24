@@ -4,7 +4,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { aliasedTable, and, desc, eq, getTableName, gt, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
+import { aliasedTable, and, desc, eq, getTableName, gt, inArray, isNotNull, lt, ne, or, sql } from 'drizzle-orm';
 import { defineQueryPlan } from '@/db/prepared.js';
 import { UnrecoverableError } from 'bullmq';
 import type * as Bull from 'bullmq';
@@ -850,6 +850,15 @@ export async function waitForDbOutboxJob(
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/** すべての予定が SQL に残り、worker が続けられるか。失敗が確定した予定は、自動では再試行されないので含めない。 */
+export async function areDbOutboxJobsRecoverable(db: MiDrizzleDatabase, outboxIds: string[]): Promise<boolean> {
+	const rows = await db
+		.select({ id: queueOutbox.id })
+		.from(queueOutbox)
+		.where(and(inArray(queueOutbox.id, outboxIds), ne(queueOutbox.state, 'deadLetter')));
+	return rows.length === outboxIds.length;
 }
 
 /** SQL の実行結果は Bull の retention・管理操作とは独立に確定する。 */
