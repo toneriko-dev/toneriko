@@ -33,7 +33,11 @@ import {
 	updatePollVotesInDatabase,
 } from '@/core/note/poll-store.js';
 import { createPollVoteInDatabase, listPollVotesByNoteAndUserFromDatabase } from '@/core/note/poll-vote-store.js';
-import { fetchNoteByUriFromDatabase, updateRemoteNoteContentInDatabase } from '@/core/note/note-store.js';
+import {
+	fetchNoteByIdFromDatabase,
+	fetchNoteByUriFromDatabase,
+	updateRemoteNoteContentInDatabase,
+} from '@/core/note/note-store.js';
 import { fetchUserByIdFromDatabase } from '@/core/user/user-store.js';
 import { blockingExistsInDatabase } from '@/core/user/blocking-store.js';
 import { genId } from '@/misc/id/gen-id.js';
@@ -347,8 +351,18 @@ export async function voteFromAp(deps: ApNoteDependencies, actor: MiUser, note: 
 	if (questionUpdateOutboxId != null) publishQuestionUpdateAfterCommit(deps, questionUpdateOutboxId);
 }
 
-/** ノートの本文を MFM で取り出す。Misskey 系の元の MFM があればそれを、無ければ HTML から変換する。 */
-function extractNoteText(deps: ApNoteDependencies, note: IPost): string | null {
+/**
+ * ノートの本文を MFM で取り出す。Misskey 系の元の MFM があればそれを、無ければ HTML から変換する。
+ *
+ * 引用先 (quote) を取り込めているなら、HTML にある引用先へのリンクを除く。取り込めていなければ、引用先をたどる
+ * 手がかりはそのリンクだけなので残す。本文が URL だけで、ほかに中身 (hasOtherContent) もないときも残す。
+ * 除くと引用先だけのノートになり、単なるリノートに変わる。
+ */
+function extractNoteText(
+	deps: ApNoteDependencies,
+	note: IPost,
+	{ quote, hasOtherContent }: { quote: MiNote | null; hasOtherContent: boolean },
+): string | null {
 	if (note.source?.mediaType === 'text/x.misskeymarkdown' && typeof note.source.content === 'string') {
 		return note.source.content;
 	}
@@ -356,7 +370,18 @@ function extractNoteText(deps: ApNoteDependencies, note: IPost): string | null {
 		return note._misskey_content;
 	}
 	if (typeof note.content === 'string') {
-		return createApMfmService(createMfmService(deps.config as Config)).htmlToMfm(note.content, note.tag);
+		const { htmlToMfm } = createApMfmService(createMfmService(deps.config as Config));
+		if (quote != null) {
+			const quoteUrls =
+				quote.userHost == null
+					? [`${deps.config.instance.url}/notes/${quote.id}`]
+					: [quote.uri, quote.url].filter((url) => url != null);
+			const text = htmlToMfm(note.content, note.tag, { quoteUrls });
+			if (text !== '' || hasOtherContent) {
+				return text;
+			}
+		}
+		return htmlToMfm(note.content, note.tag);
 	}
 	return null;
 }
@@ -426,7 +451,6 @@ export async function createNoteFromAp(
 	const apHashtags = extractApHashtags(note.tag);
 
 	const cw = note.summary === '' ? null : (note.summary ?? null);
-	const text = extractNoteText(deps, note);
 
 	const poll = await extractPollFromQuestion(deps, note, history).catch(() => undefined);
 
@@ -520,6 +544,11 @@ export async function createNoteFromAp(
 		}
 	}
 
+	const text = extractNoteText(deps, note, {
+		quote: quote ?? null,
+		hasOtherContent: cw != null || files.length > 0 || poll != null || reply != null,
+	});
+
 	const emojis = await extractEmojis(deps, note.tag ?? [], actor.host ?? '').catch(() => []);
 	const apEmojis = emojis.map((emoji) => emoji.name);
 
@@ -612,12 +641,16 @@ export async function updateNoteFromAp(
 		return 'skip: older or same edit';
 	}
 
-	const text = extractNoteText(deps, note);
 	const cw = note.summary === '' ? null : (note.summary ?? null);
 	// 代替テキストの書き換えは、編集を受け入れると決まってから行う (禁止ワード等で捨てる編集では変えない)。
 	// 今の値との差分ではなく申告どおりに書く。並行した別の編集が先にコミットして値が変わっても、後の編集の値に揃う。
 	const declaredComments = new Map<MiDriveFile['id'], string | null>();
 	const files = await resolveNoteAttachments(deps, actor, note, { declaredComments });
+	const text = extractNoteText(deps, note, {
+		// 引用先が消えても renoteId は残るので、今もあるかを読んで確かめる。
+		quote: existing.renoteId == null ? null : await fetchNoteByIdFromDatabase(deps.db, existing.renoteId),
+		hasOtherContent: cw != null || files.length > 0 || existing.hasPoll || existing.replyId != null,
+	});
 
 	let values;
 	try {

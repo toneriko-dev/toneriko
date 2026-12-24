@@ -118,8 +118,49 @@ function parseRubyPairs(node: htmlParser.HTMLElement): [string, string][] | null
 	return ruby;
 }
 
+/** 中身が「RE: 引用先へのリンク」だけの要素か。リンクの文字も URL に限る。 */
+function isQuoteLink(element: htmlParser.HTMLElement, quoteUrls: string[]): boolean {
+	let link: htmlParser.HTMLElement | null = null;
+	let label = '';
+	for (const child of element.childNodes) {
+		if (child instanceof htmlParser.TextNode) {
+			if (link != null && child.textContent.trim() !== '') return false;
+			label += child.textContent;
+		} else if (child instanceof htmlParser.HTMLElement && child.tagName !== 'BR') {
+			if (link != null || child.tagName !== 'A') return false;
+			link = child;
+		}
+	}
+	const href = link?.attributes['href'];
+	return (
+		link != null &&
+		href != null &&
+		quoteUrls.includes(href) &&
+		/^(?:RE|QT):$/i.test(label.trim()) &&
+		getText(link).trim() === href
+	);
+}
+
+/**
+ * 送り手が本文へ足した、引用先へのリンクの要素 (class が quote-inline) を探す。
+ * 最も外側のものを選び、同じ深さに 2 つ以上あれば、どれか分からないので選ばない。
+ */
+function findQuoteLink(root: htmlParser.HTMLElement, quoteUrls: string[]): htmlParser.HTMLElement | null {
+	for (let level = [root]; level.length > 0;) {
+		const found = level.filter(
+			(element) => element.classList.contains('quote-inline') && isQuoteLink(element, quoteUrls),
+		);
+		if (found.length > 0) return found.length === 1 ? found[0]! : null;
+		level = level.flatMap((element) => element.childNodes.filter((node) => node instanceof htmlParser.HTMLElement));
+	}
+	return null;
+}
+
 export function createMfmService(config: Config) {
-	function fromHtml(html: string, hashtagNames?: string[]): string {
+	/**
+	 * quoteUrls (引用先の URL) を渡すと、引用に対応しない相手のために送り手が本文へ足した、引用先へのリンクを除く。
+	 */
+	function fromHtml(html: string, hashtagNames?: string[], options: { quoteUrls?: string[] } = {}): string {
 		// Pixelfed など一部の AP サーバーは改行だけでなく br タグも使う。
 		html = html.replaceAll(/<br\s?\/?>\r?\n/gi, '\n');
 
@@ -129,6 +170,7 @@ export function createMfmService(config: Config) {
 		const doc = parseUntrustedHtml(`<div>${html}</div>`);
 
 		let text = '';
+		const quoteLink = options.quoteUrls == null ? null : findQuoteLink(doc, options.quoteUrls);
 
 		for (const n of doc.childNodes) {
 			analyze(n);
@@ -151,6 +193,10 @@ export function createMfmService(config: Config) {
 			}
 
 			if (!(node instanceof htmlParser.HTMLElement)) {
+				return;
+			}
+
+			if (node === quoteLink) {
 				return;
 			}
 
