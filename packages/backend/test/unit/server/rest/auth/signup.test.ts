@@ -5,7 +5,9 @@
 
 import { createServer } from 'node:net';
 import type { AddressInfo, Server, Socket } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { and, eq, inArray, sql } from 'drizzle-orm';
+import type { SQL } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { loadConfig } from '@/config.js';
 import { registrationTicket } from '@/db/schema/registration-ticket.js';
@@ -13,8 +15,10 @@ import { userPending } from '@/db/schema/user-pending.js';
 import { userProfile } from '@/db/schema/user-profile.js';
 import { fetchLocalUserByUsernameFromDatabase } from '@/core/user/user-store.js';
 import { genId } from '@/misc/id/gen-id.js';
+import type { MiLocalUser } from '@/models/User.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
+import { handleApiIUpdateEmail } from '@/server/rest/account/account-security.js';
 import { handleApiSigninFlow } from '@/server/rest/auth/signin.js';
 import { signupPendingWithApi, signupWithApi } from '@/server/rest/auth/signup.js';
 import { handleApiVerifyEmail } from '@/server/rest/auth/verify-email.js';
@@ -447,6 +451,88 @@ describe('登録の流れ', () => {
 			expect(codes(await verifying)).toEqual(['NO_SUCH_CODE']);
 			const [profile] = await runtime.db.select().from(userProfile).where(eq(userProfile.userId, change.userId));
 			expect(profile!.emailVerified).toBe(false);
+		});
+
+		describe('同じ人の申し込みが重なったとき', () => {
+			async function createAccount(): Promise<MiLocalUser> {
+				configure({});
+				const username = unique();
+				await signup({ username });
+				return (await fetchLocalUserByUsernameFromDatabase(runtime.db, username)) as MiLocalUser;
+			}
+
+			const change = async (me: MiLocalUser, email: string, db = runtime.db) =>
+				await handleApiIUpdateEmail(
+					{ ...runtime, db, publishCredentialEvent: async () => {} },
+					me,
+					{ email, password: PASSWORD },
+					{} as Parameters<typeof handleApiIUpdateEmail>[3],
+				);
+
+			const fetchProfile = async (me: MiLocalUser) =>
+				(await runtime.db.select().from(userProfile).where(eq(userProfile.userId, me.id)))[0]!;
+
+			const receiveChangeCode = async (emailAddress: string) =>
+				await vi.waitFor(() => {
+					const received = mail.mails.find(({ to }) => to === emailAddress);
+					expect(received).toBeDefined();
+					return /\/verify-email\/(\w+)/.exec(received!.body)![1]!;
+				});
+
+			/** 最初の保存が終わった直後に、interrupt を最後まで済ませる DB。 */
+			function interruptAfterFirstSave(interrupt: () => Promise<unknown>) {
+				const db = Object.create(runtime.db) as typeof runtime.db;
+				let interrupted = false;
+				db.update = ((table: typeof userProfile) => ({
+					set: (values: Partial<typeof userProfile.$inferInsert>) => ({
+						where: async (condition: SQL) => {
+							await runtime.db.update(table).set(values).where(condition);
+							if (!interrupted) {
+								interrupted = true;
+								await interrupt();
+							}
+						},
+					}),
+				})) as unknown as typeof db.update;
+				return db;
+			}
+
+			test.each(['同時', '保存の直後'])('残ったアドレスへ届いたリンクだけで確認が済む (%s)', async (timing) => {
+				const me = await createAccount();
+				for (let i = 0; i < 5; i++) {
+					const addresses = [`${unique()}@example.test`, `${unique()}@example.test`] as const;
+					if (timing === '同時') {
+						await Promise.all(addresses.map((address) => change(me, address)));
+					} else {
+						const interrupt = async () => await change(me, addresses[1]);
+						await change(me, addresses[0], interruptAfterFirstSave(interrupt));
+					}
+					const kept = (await fetchProfile(me)).email!;
+					const dropped = addresses.find((address) => address !== kept)!;
+
+					await expect(verify(await receiveChangeCode(dropped))).rejects.toMatchObject({ code: 'NO_SUCH_CODE' });
+					expect(await fetchProfile(me)).toMatchObject({ email: kept, emailVerified: false });
+					await verify(await receiveChangeCode(kept));
+					expect(await fetchProfile(me)).toMatchObject({ email: kept, emailVerified: true, emailVerifyCode: null });
+				}
+			});
+
+			test('前のアドレスの確認と重なっても、新しいアドレスは確認待ちになる', async () => {
+				const me = await createAccount();
+				for (let i = 0; i < 10; i++) {
+					const [previous, next] = [`${unique()}@example.test`, `${unique()}@example.test`];
+					await change(me, previous);
+					const previousCode = await receiveChangeCode(previous);
+					// 申し込みはパスワードの照合に時間がかかるので、確認を始める時刻をずらして重なる位置を変える。
+					const verifying = Promise.allSettled([sleep(i * 10).then(() => verify(previousCode))]);
+					await change(me, next);
+					expect(['ok', 'NO_SUCH_CODE']).toContain(codes(await verifying)[0]);
+
+					expect(await fetchProfile(me)).toMatchObject({ email: next, emailVerified: false });
+					await verify(await receiveChangeCode(next));
+					expect(await fetchProfile(me)).toMatchObject({ email: next, emailVerified: true });
+				}
+			});
 		});
 	});
 

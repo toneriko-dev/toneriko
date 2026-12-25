@@ -194,13 +194,16 @@ export async function handleApiIUpdateEmail(
 		throw errors.emailRequired();
 	}
 
+	const code = params.email != null ? secureRndstr(16, { chars: L_CHARS }) : null;
+
+	// 確認コードは、送った先のアドレスだけを確認済みにできる。申し込みが重なっても別のアドレスと組にならないよう、1 回で保存する。
 	await updateUserProfileInDatabase(
 		deps.db,
 		me.id,
 		omitUndefined({
 			email: params.email,
 			emailVerified: false,
-			emailVerifyCode: null,
+			emailVerifyCode: code,
 		}),
 	);
 
@@ -209,12 +212,6 @@ export async function handleApiIUpdateEmail(
 	deps.publishMainStream?.(me.id, 'meUpdated', iObj);
 
 	if (params.email != null) {
-		const code = secureRndstr(16, { chars: L_CHARS });
-
-		await updateUserProfileInDatabase(deps.db, me.id, {
-			emailVerifyCode: code,
-		});
-
 		const link = `${deps.config.instance.url}/verify-email/${code}`;
 
 		void deps.emailService.sendEmail(
