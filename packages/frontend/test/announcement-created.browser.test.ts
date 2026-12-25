@@ -72,21 +72,38 @@ test('取り直した未読のダイアログを開き、遅れて届いた作�
 	}
 });
 
-test('既読の知らせの後に、読む前の数を持つ自分の情報が届いても、通知の印を戻さない', async () => {
+test('自分の情報の配信からは未読を取り込まず、未読の知らせで印を変える', async () => {
 	await mainBoot(createApp(defineComponent({ template: '<div></div>' })), () => {});
-	const unread = () => {
-		const { hasUnreadNotification, unreadNotificationsCount } = me as Record<string, unknown>;
-		return [hasUnreadNotification, unreadNotificationsCount];
+	const none = {
+		hasUnreadAnnouncement: false,
+		unreadAnnouncements: [],
+		hasUnreadChatMessages: false,
+		hasUnreadNotification: false,
+		unreadNotificationsCount: 0,
+		hasPendingReceivedFollowRequest: false,
 	};
-	const update = (count: number) =>
-		listeners.get('main:meUpdated')!({ hasUnreadNotification: count > 0, unreadNotificationsCount: count });
+	const unread = {
+		...none,
+		hasUnreadAnnouncement: true,
+		unreadAnnouncements: [{ id: 'a' }],
+		hasUnreadChatMessages: true,
+	};
+	Object.assign(me, none, unread);
+	const receive = (type: string, body: object = {}) => listeners.get(`main:${type}`)!(body);
 
-	Object.assign(me, { hasUnreadNotification: true, unreadNotificationsCount: 3 });
-	update(2);
-	expect(unread()).toEqual([true, 2]);
-	listeners.get('main:readAllNotifications')!({});
-	update(2);
-	expect(unread()).toEqual([false, 0]);
-	listeners.get('main:unreadNotification')!({});
-	expect(unread()).toEqual([true, 1]);
+	receive('unreadNotification');
+	receive('receiveFollowRequest');
+	receive('meUpdated', { ...none, name: 'new name' });
+	expect(me).toMatchObject({
+		...unread,
+		name: 'new name',
+		hasUnreadNotification: true,
+		unreadNotificationsCount: 1,
+		hasPendingReceivedFollowRequest: true,
+	});
+
+	receive('readAllAnnouncements');
+	receive('readAllNotifications');
+	receive('meUpdated', { hasUnreadNotification: true, unreadNotificationsCount: 2 });
+	expect(me).toMatchObject({ ...none, hasUnreadChatMessages: true, hasPendingReceivedFollowRequest: true });
 });

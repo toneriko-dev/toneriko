@@ -16,10 +16,10 @@ import { acquireAdvisoryTransactionLockInDatabase } from '@/misc/db-advisory-loc
 import { ApiError } from '../error.js';
 import type { MainStreamPublisher } from '../../../core/notification/notification.js';
 import { packMeDetailed } from '../user/user.js';
-import type { MePackingDependencies } from '../../../core/user/user-packing.js';
+import type { UserPackingDependencies } from '../../../core/user/user-packing.js';
 import { parseApiParams } from '../validation.js';
 
-export type VerifyEmailDependencies = MePackingDependencies & {
+export type VerifyEmailDependencies = UserPackingDependencies & {
 	db: MiDrizzleDatabase;
 	publishMainStream?: MainStreamPublisher;
 };

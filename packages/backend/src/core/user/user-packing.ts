@@ -22,9 +22,6 @@ export type UserPackingDependencies = {
 	redis?: Redis.Redis;
 };
 
-/** 本人へ返す情報は未読を Redis で調べるので、省略できない。 */
-export type MePackingDependencies = UserPackingDependencies & { redis: Redis.Redis };
-
 export type AvatarDecorationLite = {
 	id: string;
 	angle?: number;

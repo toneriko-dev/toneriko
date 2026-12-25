@@ -175,7 +175,7 @@ async function packNotifications<T extends MiNotification | MiGroupedNotificatio
 		packedChatRoomInvitationArray.map((invitation) => [invitation.id, invitation]),
 	);
 
-	validNotifications = await filterPendingFollowRequests(deps, validNotifications);
+	validNotifications = await filterPendingFollowRequests(deps, validNotifications, meId);
 
 	const packed = await Promise.all(
 		validNotifications.map((x) =>

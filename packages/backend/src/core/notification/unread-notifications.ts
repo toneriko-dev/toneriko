@@ -27,5 +27,5 @@ export async function countUnreadNotifications(
 		return 0;
 	}
 	const valid = await filterValidNotifiers(deps, notifications, userId);
-	return (await filterPendingFollowRequests(deps, valid.notifications)).length;
+	return (await filterPendingFollowRequests(deps, valid.notifications, userId)).length;
 }

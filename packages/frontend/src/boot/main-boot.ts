@@ -25,7 +25,7 @@ import { mainRouter } from '@/router.js';
 import { makeHotkey } from '@/utility/hotkey.js';
 import { addCustomEmoji, removeCustomEmojis, updateCustomEmojis } from '@/features/custom-emoji/custom-emojis.js';
 import { prefer } from '@/preferences.js';
-import { updateCurrentAccountPartial } from '@/accounts.js';
+import { unreadKeys, updateCurrentAccountPartial } from '@/accounts.js';
 import { unisonReload } from '@/utility/unison-reload.js';
 import { isAnnouncementActive } from '@/features/announcement/auto-archive.js';
 
@@ -254,14 +254,14 @@ export async function mainBoot(app: App<Element>, setRootComponent: (component: 
 			const main = markRaw(stream.useChannel('main', null, 'System'));
 
 			main.on('meUpdated', (i) => {
-				// 既読の知らせと入れ違いに、読む前の数が届くことがある。増えた分は unreadNotification で届くので、ここでは増やさない。
-				const { unreadNotificationsCount: received } = i as Misskey.entities.MeDetailed;
-				const unreadNotificationsCount = Math.min(received, $i?.unreadNotificationsCount ?? 0);
-				updateCurrentAccountPartial({
-					...i,
-					hasUnreadNotification: unreadNotificationsCount > 0,
-					unreadNotificationsCount,
-				});
+				// 未読の項目は実際の値ではないので取り込まない。
+				updateCurrentAccountPartial(
+					Object.fromEntries(Object.entries(i).filter(([key]) => !(unreadKeys as readonly string[]).includes(key))),
+				);
+			});
+
+			main.on('receiveFollowRequest', () => {
+				updateCurrentAccountPartial({ hasPendingReceivedFollowRequest: true });
 			});
 
 			main.on('readAllNotifications', () => {
@@ -285,7 +285,7 @@ export async function mainBoot(app: App<Element>, setRootComponent: (component: 
 			});
 
 			main.on('readAllAnnouncements', () => {
-				updateCurrentAccountPartial({ hasUnreadAnnouncement: false });
+				updateCurrentAccountPartial({ hasUnreadAnnouncement: false, unreadAnnouncements: [] });
 			});
 
 			main.on('announcementCreated', onAnnouncementCreated);

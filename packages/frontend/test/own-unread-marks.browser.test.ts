@@ -6,6 +6,7 @@
 import { afterEach, assert, beforeEach, expect, test, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/vue';
 import './fixtures.js';
+import { refreshCurrentAccount, updateCurrentAccountPartial } from '@/accounts.js';
 import { components } from '@/components/index.js';
 import { directives } from '@/directives/index.js';
 import MkAnnouncementDialog from '@/features/announcement/components/MkAnnouncementDialog.vue';
@@ -17,24 +18,24 @@ import Announcements from '@/pages/announcements.vue';
 import FollowRequests from '@/pages/follow-requests.vue';
 import '@/router.js';
 
-const { me, api } = vi.hoisted(() => ({
-	me: { id: 'me', isLocked: true, policies: {} } as Record<string, unknown>,
-	// 設定の読み込みも、取り込んだ時点で API を呼ぶ。
-	api: vi.fn<(endpoint: string, params: object) => Promise<unknown>>(async () => ({})),
-}));
+const { me, api } = vi.hoisted(() => {
+	const me: Record<string, unknown> = {
+		id: 'me',
+		username: 'me',
+		token: 'token',
+		notesCount: 0,
+		isLocked: true,
+		policies: {},
+	};
+	// 設定などの保存先は、取り込んだ時点で選んでいるアカウントを確かめる。
+	window.localStorage.setItem('account', JSON.stringify(me));
+	return {
+		me,
+		// 設定の読み込みも、取り込んだ時点で API を呼ぶ。
+		api: vi.fn<(endpoint: string, params: object) => Promise<unknown>>(async () => ({})),
+	};
+});
 vi.mock('@/i.js', () => ({ $i: me, ensureSignin: () => me, iAmModerator: false, iAmAdmin: false }));
-vi.mock('@/accounts.js', () => ({
-	updateCurrentAccountPartial: (values: object) => Object.assign(me, values),
-	// ほかの部品が取り込む。ここでは使わない。
-	getAccounts: undefined,
-	removeAccount: undefined,
-	refreshCurrentAccount: undefined,
-	login: undefined,
-	switchAccount: undefined,
-	getAccountMenu: undefined,
-	getAccountWithSigninDialog: undefined,
-	getAccountWithSignupDialog: undefined,
-}));
 vi.mock('@/utility/misskey-api.js', async (importOriginal) => ({
 	...(await importOriginal<typeof import('@/utility/misskey-api.js')>()),
 	misskeyApi: api,
@@ -89,7 +90,10 @@ beforeEach(() => {
 		unreadNotificationsCount: 3,
 	});
 });
-afterEach(cleanup);
+afterEach(() => {
+	cleanup();
+	vi.unstubAllGlobals();
+});
 
 async function press(container: Element, label: string) {
 	const button = await waitFor(() => {
@@ -166,4 +170,41 @@ test('通知の一覧を読み込めなければ、未読の印を残す', async
 	await waitFor(() => expect(api).toHaveBeenCalled());
 	await new Promise((resolve) => setTimeout(resolve, 50));
 	expect(me).toMatchObject({ hasUnreadNotification: true, unreadNotificationsCount: 3 });
+});
+
+const unreadNotifications = (count: number) => ({
+	hasUnreadNotification: count > 0,
+	unreadNotificationsCount: count,
+});
+
+test.each([
+	{ name: '既読', changed: 0, received: 3 },
+	{ name: '新着', changed: 1, received: 0 },
+])('自分の情報の応答を待つ間に $name があれば、通知の数を戻さない', async ({ changed, received }) => {
+	const response = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', async () => await response.promise);
+	const refreshed = refreshCurrentAccount();
+	updateCurrentAccountPartial(unreadNotifications(changed));
+	const account = { ...me, ...unreadNotifications(received), name: 'new name', hasUnreadChatMessages: true };
+	response.resolve(Response.json(account));
+	await refreshed;
+	expect(me).toMatchObject({ ...unreadNotifications(changed), name: 'new name', hasUnreadChatMessages: true });
+
+	vi.stubGlobal('fetch', async () => Response.json({ ...me, ...unreadNotifications(5) }));
+	await refreshCurrentAccount();
+	expect(me).toMatchObject(unreadNotifications(5));
+});
+
+test('通知の一覧を読み込む間に届いた新着の印は、消さない', async () => {
+	const response = Promise.withResolvers<object[]>();
+	api.mockReturnValue(response.promise);
+	const { container } = render(MkStreamingNotificationsTimeline, {
+		global: { ...global, stubs: { ...global.stubs, XNotification: { template: '<p>loaded</p>' } } },
+	});
+	await waitFor(() => expect(api).toHaveBeenCalled());
+	updateCurrentAccountPartial(unreadNotifications(0));
+	updateCurrentAccountPartial(unreadNotifications(1));
+	response.resolve([{ id: 'n', createdAt: new Date().toISOString(), type: 'login' }]);
+	await waitFor(() => expect(container.textContent).toContain('loaded'));
+	expect(me).toMatchObject(unreadNotifications(1));
 });

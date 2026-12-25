@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import { loadConfig } from '@/config.js';
 import { createAnnouncementInDatabase, updateAnnouncementInDatabase } from '@/core/announcement/announcement-store.js';
 import { toXListId } from '@/core/notification/notification.js';
@@ -16,15 +16,12 @@ import { genId } from '@/misc/id/gen-id.js';
 import type { MiLocalUser } from '@/models/User.js';
 import { createRuntimeDependencies } from '@/runtime-dependencies.js';
 import type { RuntimeDependencies } from '@/runtime-dependencies.js';
+import { handleApiI } from '@/server/rest/account/i.js';
 import { handleApiIReadAnnouncement } from '@/server/rest/announcement/announcements.js';
+import { handleApiINotifications, notificationsParamDef } from '@/server/rest/notification/notifications-list.js';
+import { parseApiParams } from '@/server/rest/validation.js';
 import { markAllApiNotificationsAsRead } from '@/server/rest/notification/notification.js';
-import {
-	acceptAllFollowRequests,
-	createFollowRequestWithSideEffects,
-	handleApiFollowingRequestsAccept,
-	handleApiFollowingRequestsCancel,
-	handleApiFollowingRequestsReject,
-} from '@/server/rest/user/following.js';
+import { handleApiFollowingRequestsReject } from '@/server/rest/user/following.js';
 import { packMeDetailed, packUserDetailed } from '@/server/rest/user/user.js';
 
 let runtime: RuntimeDependencies;
@@ -49,7 +46,7 @@ beforeEach(async () => {
 	[me, other] = await Promise.all([createUser({}, true), createUser()]);
 });
 
-const pack = async (user = me) => await packMeDetailed(runtime, user, { includeSecrets: false });
+const pack = async (user = me, deps = runtime) => await handleApiI(deps, user, null);
 
 describe('お知らせ', () => {
 	const createdIds: string[] = [];
@@ -135,13 +132,30 @@ describe('通知', () => {
 		await store({ type: 'follow', notifierId: genId() });
 		await store({ type: 'follow', notifierId: other.id });
 		await store({ type: 'receiveFollowRequest', notifierId: other.id });
+		// 同じ相手がほかの人へ送った申請は、自分に届いた申請とは関係がない。
+		const another = await createUser();
+		await createFollowRequestInDatabase(runtime.db, { id: genId(), followerId: other.id, followeeId: another.id });
 		expect(await countUnreadNotifications(runtime, me.id)).toBe(2);
+		const list = await handleApiINotifications(
+			runtime,
+			me,
+			parseApiParams(notificationsParamDef, { markAsRead: false }),
+		);
+		expect(list.map(({ type }) => type).toSorted()).toEqual(['follow', 'login']);
 
 		await createFollowRequestInDatabase(runtime.db, { id: genId(), followerId: other.id, followeeId: me.id });
 		expect(await countUnreadNotifications(runtime, me.id)).toBe(3);
 
 		await createMutingInDatabase(runtime.db, { id: genId(), muterId: me.id, muteeId: other.id });
 		expect(await countUnreadNotifications(runtime, me.id)).toBe(1);
+	});
+
+	test('壊れた通知があっても、ほかの通知を数える', async () => {
+		await store({ type: 'login' });
+		for (const data of ['{', 'null']) {
+			await runtime.redis.xadd(`notificationTimeline:${me.id}`, toXListId(genId(Date.now() - PAST / 2)), 'data', data);
+		}
+		expect(await pack()).toMatchObject({ hasUnreadNotification: true, unreadNotificationsCount: 1 });
 	});
 
 	test('未読の知らせがこれから流れる通知は、二重に数えないよう含めない', async () => {
@@ -159,71 +173,36 @@ test('未読のチャットがあるかを返す', async () => {
 	expect((await pack()).hasUnreadChatMessages).toBe(false);
 });
 
-describe('届いたフォロー申請', () => {
-	const publishMainStream = vi.fn();
-	const deps = () => ({ ...runtime, publishMainStream });
+test('フォロー申請が届いているかを返し、答えると消える', async () => {
+	await createFollowRequestInDatabase(runtime.db, { id: genId(), followerId: other.id, followeeId: me.id });
+	expect((await pack()).hasPendingReceivedFollowRequest).toBe(true);
+	expect((await pack(other)).hasPendingReceivedFollowRequest).toBe(false);
+	await handleApiFollowingRequestsReject(runtime, me, { userId: other.id });
+	expect((await pack()).hasPendingReceivedFollowRequest).toBe(false);
+});
 
-	/** 本人の画面へ最後に知らせた印。 */
-	const published = () =>
-		publishMainStream.mock.calls
-			.filter(([userId, type]) => userId === me.id && type === 'meUpdated')
-			.map(([, , body]) => (body as { hasPendingReceivedFollowRequest: boolean }).hasPendingReceivedFollowRequest);
-
-	beforeEach(async () => {
-		publishMainStream.mockReset();
-		await createFollowRequestWithSideEffects(deps(), other, me);
-	});
-
-	test('届くと、受け取った人だけに印が付き、画面にも知らせる', async () => {
-		expect(published()).toEqual([true]);
-		expect((await pack()).hasPendingReceivedFollowRequest).toBe(true);
-		expect((await pack(other)).hasPendingReceivedFollowRequest).toBe(false);
-	});
-
-	test.each([
-		['承認', async () => await handleApiFollowingRequestsAccept(deps(), me, { userId: other.id })],
-		['拒否', async () => await handleApiFollowingRequestsReject(deps(), me, { userId: other.id })],
-		['取り下げ', async () => await handleApiFollowingRequestsCancel(deps(), other, { userId: me.id })],
-	])('%sすると印が消え、画面にも知らせる', async (_, answer) => {
-		await answer();
-		expect(published()).toEqual([true, false]);
-		expect((await pack()).hasPendingReceivedFollowRequest).toBe(false);
-	});
-
-	test('ほかの申請が残っていれば、印も残る', async () => {
-		await createFollowRequestWithSideEffects(deps(), await createUser(), me);
-		await handleApiFollowingRequestsAccept(deps(), me, { userId: other.id });
-		expect(published()).toEqual([true, true, true]);
-	});
-
-	test('申請がなければ、拒否しても知らせない', async () => {
-		await handleApiFollowingRequestsReject(deps(), me, { userId: (await createUser()).id });
-		expect(published()).toEqual([true]);
-	});
-
-	test('鍵を外したときの一括の承認では、最後に 1 回だけ知らせる', async () => {
-		await createFollowRequestWithSideEffects(deps(), await createUser(), me);
-		const { updateUserInDatabase } = await import('@/core/user/user-store.js');
-		await updateUserInDatabase(runtime.db, me.id, { isLocked: false });
-		await acceptAllFollowRequests(deps(), me);
-		expect(published()).toEqual([true, true, false]);
+test('Valkey を読めなければ、その項目だけを無いものとして返す', async () => {
+	await createFollowRequestInDatabase(runtime.db, { id: genId(), followerId: other.id, followeeId: me.id });
+	const fail = async () => await Promise.reject(new Error('Command timed out'));
+	const redis = Object.assign(Object.create(runtime.redis), { get: fail, xrange: fail, exists: fail });
+	expect(await pack(me, { ...runtime, redis })).toMatchObject({
+		id: me.id,
+		hasUnreadNotification: false,
+		unreadNotificationsCount: 0,
+		hasUnreadChatMessages: false,
+		hasPendingReceivedFollowRequest: true,
 	});
 });
 
-test('本人以外への応答には出さない', async () => {
+test('`i` のほかの応答では、自分の情報でも未読を返さない', async () => {
 	await createFollowRequestInDatabase(runtime.db, { id: genId(), followerId: other.id, followeeId: me.id });
-	const forOther = await packUserDetailed(runtime, me, other);
-	for (const key of [
-		'hasUnreadAnnouncement',
-		'unreadAnnouncements',
-		'hasUnreadNotification',
-		'unreadNotificationsCount',
-		'hasUnreadChatMessages',
-		'hasPendingReceivedFollowRequest',
+	await runtime.redis.sadd(`newChatMessagesExists:${me.id}`, `user:${other.id}`);
+	for (const packed of [
+		await packUserDetailed(runtime, me, me),
+		await packMeDetailed(runtime, me, { includeSecrets: true }),
 	]) {
-		expect(forOther).not.toHaveProperty(key);
+		expect(packed).toMatchObject({ hasPendingReceivedFollowRequest: false, hasUnreadChatMessages: false });
 	}
-	expect(await packMeDetailed(runtime, me, { includeSecrets: false, includeUnread: false })).toMatchObject({
-		hasPendingReceivedFollowRequest: false,
-	});
+	expect(await packUserDetailed(runtime, me, other)).not.toHaveProperty('hasPendingReceivedFollowRequest');
+	await runtime.redis.del(`newChatMessagesExists:${me.id}`);
 });

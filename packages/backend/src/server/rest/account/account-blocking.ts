@@ -56,12 +56,12 @@ import {
 	renderUndo,
 } from '../user/following.js';
 import { packMeDetailed, packUserDetailedNotMe, packUserDetailedNotMeMany } from '../user/user.js';
-import type { MePackingDependencies } from '../../../core/user/user-packing.js';
+import type { UserPackingDependencies } from '../../../core/user/user-packing.js';
 import type { UserDetailedNotMeApiResponse } from '../user/user.js';
 import { parseApiParams } from '../validation.js';
 import { resolveDateIdPagination } from '@/misc/id-pagination.js';
 
-export type AccountBlockingDependencies = MePackingDependencies & {
+export type AccountBlockingDependencies = UserPackingDependencies & {
 	config: Config;
 	db: MiDrizzleDatabase;
 	deliverQueue: DeliverQueue;

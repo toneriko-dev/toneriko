@@ -30,10 +30,10 @@ import type { MiUserProfile } from '@/models/UserProfile.js';
 import { ApiError } from '../error.js';
 import type { MainStreamPublisher } from '../../../core/events.js';
 import { packMeDetailed } from '../user/user.js';
-import type { MePackingDependencies } from '../../../core/user/user-packing.js';
+import type { UserPackingDependencies } from '../../../core/user/user-packing.js';
 import { parseApiParams } from '../validation.js';
 
-export type I2faDependencies = MePackingDependencies & {
+export type I2faDependencies = UserPackingDependencies & {
 	userAuthService: Pick<UserAuthService, 'twoFactorAuthenticate' | 'validateOtp'>;
 	webAuthnService: Pick<WebAuthnService, 'initiateRegistration' | 'verifyRegistration'>;
 	publishMainStream?: MainStreamPublisher;

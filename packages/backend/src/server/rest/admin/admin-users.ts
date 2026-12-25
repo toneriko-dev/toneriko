@@ -315,7 +315,7 @@ export async function handleApiAdminShowUser(
 		isHibernated: user.isHibernated,
 		lastActiveDate: user.lastActiveDate ? user.lastActiveDate.toISOString() : null,
 		moderationNote: profile.moderationNote ?? '',
-		signins: signins.map((signin) => packApiSignin(signin)),
+		signins: signins.map((signin) => packApiSignin(deps, signin)),
 		policies,
 		roles: await packApiRoles(deps, roles),
 		roleAssigns: assigns.map((assign) => ({
