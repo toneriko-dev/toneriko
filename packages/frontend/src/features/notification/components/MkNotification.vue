@@ -176,6 +176,7 @@ import { getNoteSummary } from '@/features/note/get-note-summary.js';
 import { notePage } from '@/filters/note.js';
 import { userPage } from '@/filters/user.js';
 import { i18n } from '@/i18n.js';
+import { refreshReceivedFollowRequestMark } from '@/features/user/received-follow-request.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { ensureSignin } from '@/i.js';
 
@@ -226,7 +227,9 @@ const acceptFollowRequest = () => {
 		return;
 	}
 	followRequestDone.value = true;
-	misskeyApi('following/requests/accept', { userId: props.notification.user.id });
+	misskeyApi('following/requests/accept', { userId: props.notification.user.id }).then(
+		refreshReceivedFollowRequestMark,
+	);
 };
 
 const rejectFollowRequest = () => {
@@ -234,7 +237,9 @@ const rejectFollowRequest = () => {
 		return;
 	}
 	followRequestDone.value = true;
-	misskeyApi('following/requests/reject', { userId: props.notification.user.id });
+	misskeyApi('following/requests/reject', { userId: props.notification.user.id }).then(
+		refreshReceivedFollowRequestMark,
+	);
 };
 
 function getActualReactedUsersCount(notification: Misskey.entities.Notification) {

@@ -143,6 +143,7 @@ import FormInfo from '@/components/display/MkInfo.vue';
 import MkKeyValue from '@/components/display/MkKeyValue.vue';
 import MkButton from '@/components/form/MkButton.vue';
 import * as os from '@/os.js';
+import { updateCurrentAccountPartial } from '@/accounts.js';
 import {
 	enableStoragePersistence,
 	getStoragePersistenceStatusRef,
@@ -211,8 +212,9 @@ function hideAllTips() {
 	os.success();
 }
 
-function readAllChatMessages() {
-	os.apiWithDialog('chat/read-all', {});
+async function readAllChatMessages() {
+	await os.apiWithDialog('chat/read-all', {});
+	updateCurrentAccountPartial({ hasUnreadChatMessages: false });
 }
 
 async function forceCloudBackup() {

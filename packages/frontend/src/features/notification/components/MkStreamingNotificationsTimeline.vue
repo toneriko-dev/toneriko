@@ -73,6 +73,7 @@ import { isSeparatorNeeded, getSeparatorInfo } from '@/features/note/timeline-da
 import { Paginator } from '@/utility/paginator.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import * as os from '@/os.js';
+import { updateCurrentAccountPartial, watchAccountChange } from '@/accounts.js';
 
 const props = defineProps<{
 	excludeTypes?: (typeof notificationTypes)[number][] | null;
@@ -225,8 +226,18 @@ async function dismissNotification(notification: Misskey.entities.Notification) 
 
 let connection: Misskey.IChannelConnection<Misskey.Channels['main']> | null = null;
 
+/** サーバーは、一覧を返すときに通知をすべて既読にする。 */
+async function loadAndMarkAsRead() {
+	const isChanged = watchAccountChange();
+	await paginator.init();
+	// 読み込む間に既読や新着の知らせが届いていれば、そちらが新しい。途中で閉じると一覧は空のまま終わり、既読になったかは分からない。
+	if (paginator.items.value.length > 0 && !isChanged('unreadNotificationsCount')) {
+		updateCurrentAccountPartial({ hasUnreadNotification: false, unreadNotificationsCount: 0 });
+	}
+}
+
 onMounted(() => {
-	paginator.init();
+	void loadAndMarkAsRead();
 
 	if (paginator.computedParams) {
 		watch(

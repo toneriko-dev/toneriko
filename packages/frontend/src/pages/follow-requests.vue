@@ -43,6 +43,7 @@ import * as os from '@/os.js';
 import { i18n } from '@/i18n.js';
 import { definePage } from '@/page.js';
 import { $i } from '@/i.js';
+import { refreshReceivedFollowRequestMark } from '@/features/user/received-follow-request.js';
 import { Paginator } from '@/utility/paginator.js';
 
 const tab = ref(
@@ -65,6 +66,7 @@ watch(
 
 function accept(user: Misskey.entities.UserLite) {
 	os.apiWithDialog('following/requests/accept', { userId: user.id }).then(() => {
+		void refreshReceivedFollowRequestMark();
 		paginator.reload();
 	});
 }
@@ -80,6 +82,7 @@ async function reject(user: Misskey.entities.UserLite) {
 	}
 
 	await os.apiWithDialog('following/requests/reject', { userId: user.id }).then(() => {
+		void refreshReceivedFollowRequestMark();
 		paginator.reload();
 	});
 }

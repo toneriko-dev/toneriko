@@ -3,15 +3,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { listFollowRequestFollowerIdsByFolloweeIdAndFollowerIdsFromDatabase } from '@/core/user/follow-request-store.js';
 import { listMuteeIdsByMuterIdFromDatabase } from '@/core/user/muting-store.js';
 import { fetchRoleByIdFromDatabase } from '@/core/role/role-store.js';
 import { fetchUserProfileByUserIdFromDatabase } from '@/core/user/user-profile-store.js';
 import { listUsersByIdsFromDatabase } from '@/core/user/user-store.js';
+import { createLogger } from '@/logger.js';
 import { omitUndefined } from '@/misc/clone.js';
 import type { Packed } from '@/misc/json-schema.js';
 import type { MiGroupedNotification, MiNotification } from '@/models/Notification.js';
 import type { MiNote } from '@/models/Note.js';
 import type { MiUser } from '@/models/User.js';
+import { notificationTypes } from '@/types.js';
 import { packChatRoomInvitation } from '../chat/chat-packing.js';
 import type { ChatDependencies } from '../chat/chat-packing.js';
 import { packNote } from '../note/note-packing.js';
@@ -39,8 +42,44 @@ const NOTE_REQUIRED_NOTIFICATION_TYPES = new Set([
 	'scheduledNotePosted',
 ]);
 
+const logger = createLogger('notification');
+
+const currentNotificationTypes: ReadonlySet<string> = new Set(notificationTypes);
+
+/** 通知のストリームの項目を読み取る。壊れた項目と、保存期間が過ぎるまで Redis に残る廃止した種別の通知は除く。 */
+export function parseStoredNotifications(entries: [id: string, fields: string[]][]): MiNotification[] {
+	return entries.flatMap(([id, fields]) => {
+		const data = fields[1];
+		if (data == null) return [];
+		let notification: MiNotification | null;
+		try {
+			notification = JSON.parse(data) as MiNotification | null;
+		} catch {
+			logger.warn(`Skipped a broken notification: ${id}`);
+			return [];
+		}
+		return notification != null && currentNotificationTypes.has(notification.type) ? [notification] : [];
+	});
+}
+
+/** 承認・拒否・取り下げで申請がなくなった、フォロー申請の通知を除く。 */
+export async function filterPendingFollowRequests<T extends MiNotification | MiGroupedNotification>(
+	deps: Pick<NotificationsListDependencies, 'db'>,
+	notifications: T[],
+	meId: MiUser['id'],
+): Promise<T[]> {
+	const followerIds = notifications.flatMap((x) => (x.type === 'receiveFollowRequest' ? [x.notifierId] : []));
+	if (followerIds.length === 0) {
+		return notifications;
+	}
+	const followerIdsWithRequest = new Set(
+		await listFollowRequestFollowerIdsByFolloweeIdAndFollowerIdsFromDatabase(deps.db, meId, followerIds),
+	);
+	return notifications.filter((x) => x.type !== 'receiveFollowRequest' || followerIdsWithRequest.has(x.notifierId));
+}
+
 export async function filterValidNotifiers<T extends MiNotification | MiGroupedNotification>(
-	deps: NotificationsListDependencies,
+	deps: Pick<NotificationsListDependencies, 'db'>,
 	notifications: T[],
 	meId: MiUser['id'],
 ): Promise<{ notifications: T[]; notifiers: Map<MiUser['id'], MiUser> }> {

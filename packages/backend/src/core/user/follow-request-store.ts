@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { and, asc, desc, eq, inArray, sql, getTableName } from 'drizzle-orm';
+import { and, asc, desc, eq, sql, getTableName } from 'drizzle-orm';
 import type { Placeholder, SQL } from 'drizzle-orm';
 import { defineCachedQueryPlan } from '@/db/prepared.js';
 import { followRequest } from '@/db/schema/follow-request.js';
@@ -60,6 +60,29 @@ export async function followRequestExistsInDatabase(
 	return row != null;
 }
 
+const receivedFollowRequestExistsPlan = defineCachedQueryPlan((db) => {
+	const selection = { id: followRequest.id };
+	return {
+		query: db
+			.select(selection)
+			.from(followRequest)
+			.where(eq(followRequest.followeeId, sql.placeholder('followeeId')))
+			.limit(1),
+		selection,
+		metadata: { type: 'select', tables: [getTableName(followRequest)] },
+	};
+});
+
+/** 返事を待っているフォロー申請が、1 件でも届いているか。 */
+export async function receivedFollowRequestExistsInDatabase(
+	db: MiDrizzleDatabase,
+	followeeId: MiUser['id'],
+): Promise<boolean> {
+	const [row] = await receivedFollowRequestExistsPlan.execute(db, { followeeId });
+
+	return row != null;
+}
+
 export async function createFollowRequestInDatabase(
 	db: MiDrizzleDatabase,
 	data: FollowRequestInsert,
@@ -103,21 +126,6 @@ export async function listAllFollowRequestsByFolloweeIdFromDatabase(
 	followeeId: MiUser['id'],
 ): Promise<FollowRequestRow[]> {
 	return await db.select().from(followRequest).where(eq(followRequest.followeeId, followeeId));
-}
-
-/**
- * 通知の「既に解決されたフォローリクエストか」判定向け。対象の followerId 群を
- * まとめて1クエリで取得し、N+1にならないようにする。
- */
-export async function listFollowRequestsByFollowerIdsFromDatabase(
-	db: MiDrizzleDatabase,
-	followerIds: MiUser['id'][],
-): Promise<FollowRequestRow[]> {
-	if (followerIds.length === 0) {
-		return [];
-	}
-
-	return await db.select().from(followRequest).where(inArray(followRequest.followerId, followerIds));
 }
 
 export async function listFollowRequestFolloweeIdsByFollowerIdAndFolloweeIdsFromDatabase(

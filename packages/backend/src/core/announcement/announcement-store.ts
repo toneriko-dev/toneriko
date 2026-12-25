@@ -120,7 +120,8 @@ export async function listUnreadAnnouncementsForUserFromDatabase(
 						.where(eq(announcementRead.userId, userId)),
 				),
 			),
-		);
+		)
+		.orderBy(desc(announcement.id));
 
 	return rows.map(deserializeAnnouncement);
 }

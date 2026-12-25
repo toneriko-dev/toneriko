@@ -25,7 +25,7 @@ import { mainRouter } from '@/router.js';
 import { makeHotkey } from '@/utility/hotkey.js';
 import { addCustomEmoji, removeCustomEmojis, updateCustomEmojis } from '@/features/custom-emoji/custom-emojis.js';
 import { prefer } from '@/preferences.js';
-import { updateCurrentAccountPartial } from '@/accounts.js';
+import { unreadKeys, updateCurrentAccountPartial } from '@/accounts.js';
 import { unisonReload } from '@/utility/unison-reload.js';
 import { isAnnouncementActive } from '@/features/announcement/auto-archive.js';
 
@@ -72,7 +72,7 @@ function importRootComponent(): Promise<Component> {
 
 export async function mainBoot(app: App<Element>, setRootComponent: (component: Component) => void) {
 	let rootComponentPromise: Promise<Component> | null = null;
-	const { isClientUpdated } = await common(
+	const { isClientUpdated, accountRefreshed } = await common(
 		app,
 		async () => {
 			const rootComponent = await (rootComponentPromise ?? importRootComponent());
@@ -135,19 +135,22 @@ export async function mainBoot(app: App<Element>, setRootComponent: (component: 
 			}
 		});
 
-		for (const announcement of ($i.unreadAnnouncements ?? []).filter(
-			(x) => x.display === 'dialog' && isAnnouncementActive(x, Date.now()),
-		)) {
-			const { dispose } = popup(
-				MkAnnouncementDialog,
-				{
-					announcement,
-				},
-				{
-					closed: () => dispose(),
-				},
-			);
-		}
+		// 手元に残っている未読は前に開いたときのものなので、取り直してから開く。
+		void accountRefreshed.then(() => {
+			for (const announcement of ($i?.unreadAnnouncements ?? []).filter(
+				(x) => x.display === 'dialog' && isAnnouncementActive(x, Date.now()),
+			)) {
+				const { dispose } = popup(
+					MkAnnouncementDialog,
+					{
+						announcement,
+					},
+					{
+						closed: () => dispose(),
+					},
+				);
+			}
+		});
 
 		function onAnnouncementCreated(ev: { announcement: Misskey.entities.Announcement }) {
 			const announcement = ev.announcement;
@@ -251,7 +254,14 @@ export async function mainBoot(app: App<Element>, setRootComponent: (component: 
 			const main = markRaw(stream.useChannel('main', null, 'System'));
 
 			main.on('meUpdated', (i) => {
-				updateCurrentAccountPartial(i);
+				// 未読の項目は実際の値ではないので取り込まない。
+				updateCurrentAccountPartial(
+					Object.fromEntries(Object.entries(i).filter(([key]) => !(unreadKeys as readonly string[]).includes(key))),
+				);
+			});
+
+			main.on('receiveFollowRequest', () => {
+				updateCurrentAccountPartial({ hasPendingReceivedFollowRequest: true });
 			});
 
 			main.on('readAllNotifications', () => {
@@ -275,7 +285,7 @@ export async function mainBoot(app: App<Element>, setRootComponent: (component: 
 			});
 
 			main.on('readAllAnnouncements', () => {
-				updateCurrentAccountPartial({ hasUnreadAnnouncement: false });
+				updateCurrentAccountPartial({ hasUnreadAnnouncement: false, unreadAnnouncements: [] });
 			});
 
 			main.on('announcementCreated', onAnnouncementCreated);

@@ -329,6 +329,20 @@ describe('ユーザー', () => {
 			await post(userFollowRequesting, { text: 'test' });
 			userFollowRequested = userLocking;
 			await api('following/create', { userId: userFollowRequested.id }, userFollowRequesting);
+
+			// 未読を返すのは i だけで、i/update などは返さない。応答どうしを比べられるよう、フォローされた通知を読んでおく。
+			// 通知は届いてから 2 秒後に数えられる。
+			const waitForUnreadCount = async (count: number) =>
+				await vi.waitFor(
+					async () => {
+						const me = await successfulApiCall({ endpoint: 'i', parameters: {}, user: alice });
+						if (me.unreadNotificationsCount !== count) throw new Error(`未読が ${count} 件になっていない`);
+					},
+					{ timeout: 20_000, interval: 200 },
+				);
+			await waitForUnreadCount(1);
+			await api('notifications/mark-all-as-read', {}, alice);
+			await waitForUnreadCount(0);
 		},
 		1000 * 60 * 10,
 	);

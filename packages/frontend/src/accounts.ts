@@ -159,6 +159,26 @@ function isSelectedAccount(id: string, token: string): boolean {
 	return selected?.id === id && selected.token === token;
 }
 
+/** 未読を持つ項目。サーバーは `i` の応答でだけ実際の値を返す。 */
+export const unreadKeys = [
+	'hasUnreadAnnouncement',
+	'unreadAnnouncements',
+	'hasUnreadChatMessages',
+	'hasUnreadNotification',
+	'unreadNotificationsCount',
+	'hasPendingReceivedFollowRequest',
+] as const satisfies (keyof Misskey.entities.MeDetailed)[];
+
+/** 手元で項目を書き換えた順番。応答を待つ間に既読や新着で変わった項目を、古い応答で戻さないために使う。 */
+let revision = 0;
+const revisions = new Map<string, number>();
+
+/** 呼んだ後に、手元で項目を書き換えたかを返す関数を作る。 */
+export function watchAccountChange(): (key: keyof Misskey.entities.MeDetailed) => boolean {
+	const started = revision;
+	return (key) => (revisions.get(key) ?? 0) > started;
+}
+
 function updateCurrentAccount(accountData: Misskey.entities.MeDetailed) {
 	if (!$i || !isSelectedAccount($i.id, $i.token)) {
 		return;
@@ -180,8 +200,10 @@ export function updateCurrentAccountPartial(accountData: Partial<Misskey.entitie
 	if (!$i || !isSelectedAccount($i.id, $i.token)) {
 		return;
 	}
+	revision++;
 	for (const [key, value] of Object.entries(accountData)) {
 		($i[key as keyof typeof accountData] as any) = value;
+		revisions.set(key, revision);
 	}
 
 	store.set('accountInfos', { ...store.accountInfos, [host + '/' + $i.id]: $i });
@@ -195,9 +217,12 @@ export async function refreshCurrentAccount() {
 		return;
 	}
 	const me = { id: $i.id, token: $i.token };
+	const isChanged = watchAccountChange();
 	return fetchAccount(me.token, me.id)
 		.then((account) => {
-			if ($i?.id === me.id && $i.token === me.token) updateCurrentAccount(account);
+			if ($i?.id !== me.id || $i.token !== me.token) return;
+			const changed = unreadKeys.filter(isChanged).map((key) => [key, $i![key]]);
+			updateCurrentAccount({ ...account, ...Object.fromEntries(changed) });
 		})
 		.catch(async (reason) => {
 			if (reason === isAccountDeleted && isSelectedAccount(me.id, me.token)) {

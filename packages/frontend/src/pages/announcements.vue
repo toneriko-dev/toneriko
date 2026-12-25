@@ -56,13 +56,13 @@ import MkButton from '@/components/form/MkButton.vue';
 import MkInfo from '@/components/display/MkInfo.vue';
 import MkAnnouncementReactions from '@/features/announcement/components/MkAnnouncementReactions.vue';
 import { isAnnouncementActive } from '@/features/announcement/auto-archive.js';
+import { removeUnreadAnnouncement } from '@/features/announcement/read-state.js';
 import { useLowresTime } from '@/composables/useLowresTime.js';
 import * as os from '@/os.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { i18n } from '@/i18n.js';
 import { definePage } from '@/page.js';
 import { $i } from '@/i.js';
-import { updateCurrentAccountPartial } from '@/accounts.js';
 import { Paginator } from '@/utility/paginator.js';
 
 const paginator = markRaw(
@@ -98,9 +98,7 @@ async function read(target: Misskey.entities.Announcement) {
 		isRead: true,
 	}));
 	misskeyApi('i/read-announcement', { announcementId: target.id });
-	updateCurrentAccountPartial({
-		unreadAnnouncements: $i.unreadAnnouncements.filter((a) => a.id !== target.id),
-	});
+	removeUnreadAnnouncement(target.id);
 }
 
 const headerActions = computed(() => []);

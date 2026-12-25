@@ -55,6 +55,7 @@ import * as Misskey from 'misskey-js';
 import MkButton from '@/components/form/MkButton.vue';
 import MkAnnouncementReactions from '@/features/announcement/components/MkAnnouncementReactions.vue';
 import { isAnnouncementActive } from '@/features/announcement/auto-archive.js';
+import { removeUnreadAnnouncement } from '@/features/announcement/read-state.js';
 import { useLowresTime } from '@/composables/useLowresTime.js';
 import * as os from '@/os.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
@@ -62,7 +63,6 @@ import { i18n } from '@/i18n.js';
 import { definePage } from '@/page.js';
 import { $i } from '@/i.js';
 import { prefer } from '@/preferences.js';
-import { updateCurrentAccountPartial } from '@/accounts.js';
 
 const props = defineProps<{
 	announcementId: string;
@@ -102,11 +102,7 @@ async function read(target: Misskey.entities.Announcement): Promise<void> {
 
 	target.isRead = true;
 	await misskeyApi('i/read-announcement', { announcementId: target.id });
-	if ($i) {
-		updateCurrentAccountPartial({
-			unreadAnnouncements: $i.unreadAnnouncements.filter((a: { id: string }) => a.id !== target.id),
-		});
-	}
+	removeUnreadAnnouncement(target.id);
 }
 
 watch(() => path.value, _fetch_, { immediate: true });

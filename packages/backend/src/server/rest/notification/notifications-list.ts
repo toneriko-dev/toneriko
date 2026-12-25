@@ -6,7 +6,6 @@
 import type { Params } from '../validation.js';
 import { z } from 'zod';
 import { listChatRoomInvitationsByIdsFromDatabase } from '@/core/chat/chat-room-store.js';
-import { listFollowRequestsByFollowerIdsFromDatabase } from '@/core/user/follow-request-store.js';
 import { listNotesByIdsFromDatabase } from '@/core/note/note-store.js';
 import { listRolesByIdsFromDatabase } from '@/core/role/role-store.js';
 import { omitUndefined } from '@/misc/clone.js';
@@ -22,9 +21,12 @@ import { toXListId } from '../../../core/notification/notification.js';
 import { markAllApiNotificationsAsRead, resolveNotificationStreamId } from './notification.js';
 import { genId } from '@/misc/id/gen-id.js';
 import type { NotificationsListDependencies } from '@/core/notification/notification-packing.js';
-import { filterValidNotifiers, packNotification } from '@/core/notification/notification-packing.js';
-
-const currentNotificationTypes: ReadonlySet<string> = new Set(notificationTypes);
+import {
+	filterPendingFollowRequests,
+	filterValidNotifiers,
+	packNotification,
+	parseStoredNotifications,
+} from '@/core/notification/notification-packing.js';
 
 async function fetchApiNotifications(
 	deps: NotificationsListDependencies,
@@ -84,13 +86,7 @@ async function fetchApiNotifications(
 			return [];
 		}
 
-		notifications = notificationsRes.flatMap(([, fields]) => {
-			const data = fields[1];
-			if (data == null) return [];
-			const notification = JSON.parse(data) as MiNotification;
-			// 廃止した種別の通知は保存期間が過ぎるまで Redis に残るので、読み出し時に除く。
-			return currentNotificationTypes.has(notification.type) ? [notification] : [];
-		});
+		notifications = parseStoredNotifications(notificationsRes);
 
 		if (includeTypeSet != null) {
 			notifications = notifications.filter((n) => includeTypeSet.has(n.type));
@@ -179,19 +175,7 @@ async function packNotifications<T extends MiNotification | MiGroupedNotificatio
 		packedChatRoomInvitationArray.map((invitation) => [invitation.id, invitation]),
 	);
 
-	const followRequestNotifications = validNotifications.filter(
-		(x): x is T & { type: 'receiveFollowRequest'; notifierId: string } => x.type === 'receiveFollowRequest',
-	);
-	if (followRequestNotifications.length > 0) {
-		const reqs = await listFollowRequestsByFollowerIdsFromDatabase(
-			deps.db,
-			followRequestNotifications.map((x) => x.notifierId),
-		);
-		const followerIdsWithRequest = new Set(reqs.map((req) => req.followerId));
-		validNotifications = validNotifications.filter(
-			(x) => x.type !== 'receiveFollowRequest' || followerIdsWithRequest.has((x as { notifierId: string }).notifierId),
-		);
-	}
+	validNotifications = await filterPendingFollowRequests(deps, validNotifications, meId);
 
 	const packed = await Promise.all(
 		validNotifications.map((x) =>
