@@ -5,8 +5,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <template>
 <component :is="prefer.enablePullToRefresh ? MkPullToRefresh : 'div'" :refresher="() => reload()">
-	<div class="_spacer" :style="{ '--MI_SPACER-w': narrow ? '800px' : '1100px' }">
-		<div ref="rootEl" class="ftskorzw" :class="{ wide: !narrow }" style="container-type: inline-size;">
+	<div class="_spacer _columnMain">
+		<div class="ftskorzw" style="container-type: inline-size;">
 			<div class="main _gaps">
 
 				<div class="profile _gaps">
@@ -45,7 +45,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 							</div>
 						</div>
 						<div v-if="user.followedMessage != null" class="followedMessage">
-							<MkFukidashi class="fukidashi" :tail="narrow ? 'none' : 'left'">
+							<MkFukidashi class="fukidashi" tail="none">
 								<div class="messageHeader">{{ i18n.ts.messageToFollower }}</div>
 								<div><MkSparkle><Mfm :plain="true" :text="user.followedMessage" :author="user" class="_selectable"/></MkSparkle></div>
 							</MkFukidashi>
@@ -132,24 +132,18 @@ SPDX-License-Identifier: AGPL-3.0-only
 						<MkNote v-for="note in user.pinnedNotes" :key="note.id" class="note _panel" :note="note" :pinned="true"/>
 					</div>
 					<MkInfo v-else-if="$i && $i.id === user.id">{{ i18n.ts.userPagePinTip }}</MkInfo>
-					<template v-if="narrow">
-						<MkLazy>
-							<XFiles :key="user.id" :user="user" @showMore="emit('showMoreFiles')"/>
-						</MkLazy>
-						<MkLazy>
-							<XActivity :key="user.id" :user="user"/>
-						</MkLazy>
-					</template>
+					<MkLazy>
+						<XFiles :key="user.id" :user="user" @showMore="emit('showMoreFiles')"/>
+					</MkLazy>
+					<MkLazy>
+						<XActivity :key="user.id" :user="user"/>
+					</MkLazy>
 					<div v-if="!disableNotes">
 						<MkLazy>
 							<XTimeline :user="user"/>
 						</MkLazy>
 					</div>
 				</div>
-			</div>
-			<div v-if="!narrow" class="sub _gaps" style="container-type: inline-size;">
-				<XFiles :key="user.id" :user="user" @showMore="emit('showMoreFiles')"/>
-				<XActivity :key="user.id" :user="user"/>
 			</div>
 		</div>
 	</div>
@@ -236,8 +230,6 @@ const router = useRouter();
 
 const user = ref(props.user);
 const followRelation = computed(() => getFollowRelationBadge($i, user.value));
-const narrow = ref<null | boolean>(null);
-const rootEl = useTemplateRef('rootEl');
 const bannerEl = useTemplateRef('bannerEl');
 const memoTextareaEl = useTemplateRef('memoTextareaEl');
 const memoDraft = ref(props.user.memo);
@@ -334,23 +326,7 @@ function disposeBannerParallaxResizeObserver() {
 	}
 }
 
-let narrowResizeObserver: ResizeObserver | null = null;
-
 onMounted(() => {
-	// 自身の幅は narrow に応じた --MI_SPACER-w に制限されるため、判定にはスペーサーの親の幅を使う。
-	const narrowMeasureEl = rootEl.value?.parentElement?.parentElement ?? rootEl.value;
-	const updateNarrow = () => {
-		// keep-alive の非活性化で DOM から切り離された間は、幅の判定を更新しない。
-		if (narrowMeasureEl && window.document.body.contains(narrowMeasureEl)) {
-			narrow.value = narrowMeasureEl.clientWidth < 1000;
-		}
-	};
-	updateNarrow();
-	narrowResizeObserver = new ResizeObserver(updateNarrow);
-	if (narrowMeasureEl) {
-		narrowResizeObserver.observe(narrowMeasureEl);
-	}
-
 	if (isBirthday(user.value)) {
 		confetti({
 			duration: 1000 * 4,
@@ -374,8 +350,6 @@ onActivated(() => {
 
 onUnmounted(() => {
 	disposeBannerParallaxResizeObserver();
-	narrowResizeObserver?.disconnect();
-	narrowResizeObserver = null;
 });
 onDeactivated(disposeBannerParallaxResizeObserver);
 </script>
@@ -704,22 +678,6 @@ onDeactivated(disposeBannerParallaxResizeObserver);
 			> .content {
 				margin-bottom: var(--MI-margin);
 			}
-		}
-	}
-
-	&.wide {
-		display: flex;
-		width: 100%;
-
-		> .main {
-			width: 100%;
-			min-width: 0;
-		}
-
-		> .sub {
-			max-width: 350px;
-			min-width: 350px;
-			margin-left: var(--MI-margin);
 		}
 	}
 }

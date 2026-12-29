@@ -4,13 +4,13 @@ SPDX-License-Identifier: AGPL-3.0-only
 -->
 
 <template>
-<div :class="[$style.root, { '_forceShrinkSpacer': deviceKind === 'smartphone' }]">
+<div :class="[$style.root, { '_forceShrinkSpacer': deviceKind === 'smartphone', [$style.withNav]: !layout.mobile, [$style.compactNav]: navCollapsed, [$style.tight]: layout.compactNav, [$style.withAside]: layout.aside }]">
 	<XTitlebar v-if="prefer.showTitlebar" style="flex-shrink: 0;"/>
 
 	<div :class="$style.nonTitlebarArea">
-		<XSidebar v-if="!isMobile" :class="$style.sidebar" :showWidgetButton="!showWidgetsSide" @widgetButtonClick="widgetsShowing = true"/>
+		<XSidebar v-if="!layout.mobile" :class="$style.sidebar" :forceIconOnly="layout.compactNav" :showWidgetButton="!showWidgetsSide" @widgetButtonClick="widgetsShowing = true"/>
 
-		<div :class="[$style.contents, !isMobile && prefer.showTitlebar ? $style.withSidebarAndTitlebar : null]" @contextmenu.stop="onContextmenu">
+		<div :class="[$style.contents, { [$style.column]: showWidgetsSide }]" @contextmenu.stop="onContextmenu">
 			<div>
 				<XReloadSuggestion v-if="shouldSuggestReload"/>
 				<XPreferenceRestore v-if="shouldSuggestRestoreBackup"/>
@@ -20,11 +20,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 			</div>
 			<StackingRouterView v-if="prefer['experimental.stackingRouterView']" :class="$style.content"/>
 			<RouterView v-else :class="$style.content"/>
-			<XMobileFooterMenu v-if="isMobile" ref="navFooter" v-model:drawerMenuShowing="drawerMenuShowing" v-model:widgetsShowing="widgetsShowing"/>
+			<XMobileFooterMenu v-if="layout.mobile" ref="navFooter" v-model:drawerMenuShowing="drawerMenuShowing" v-model:widgetsShowing="widgetsShowing"/>
 		</div>
 
-		<div v-if="showWidgetsSide && !pageMetadata?.needWideArea" :class="$style.widgets">
-			<XWidgets/>
+		<div v-if="showWidgetsSide" :class="$style.widgets">
+			<XWidgets :class="$style.widgetsInner"/>
 		</div>
 	</div>
 
@@ -57,6 +57,8 @@ import { deviceKind } from '@/utility/device-kind.js';
 import { miLocalStorage } from '@/local-storage.js';
 import { mainRouter } from '@/router.js';
 import { prefer } from '@/preferences.js';
+import { store } from '@/store.js';
+import { getRem, getShellLayout } from '@/utility/shell-layout.js';
 import { shouldSuggestRestoreBackup } from '@/preferences/utility.js';
 import { DI } from '@/di.js';
 import { shouldSuggestReload } from '@/ui/common/reload-suggest.js';
@@ -67,19 +69,26 @@ const XAnnouncements = defineAsyncComponent(() => import('@/ui/common/announceme
 
 const isRoot = computed(() => mainRouter.currentRoute.value.name === 'index');
 
-const DESKTOP_THRESHOLD = 1100;
-const MOBILE_THRESHOLD = 500;
-
-const showWidgetsSide = window.innerWidth >= DESKTOP_THRESHOLD;
-
-// スマートフォンでは幅にかかわらず、その他の端末でも狭いウィンドウではモバイル UI を使う。
-const isMobile = ref(deviceKind === 'smartphone' || window.innerWidth <= MOBILE_THRESHOLD);
+const windowWidth = ref(window.innerWidth);
 function onResize() {
-	isMobile.value = deviceKind === 'smartphone' || window.innerWidth <= MOBILE_THRESHOLD;
+	windowWidth.value = window.innerWidth;
 }
 window.addEventListener('resize', onResize);
 
+const layout = computed(() =>
+	getShellLayout({
+		width: windowWidth.value,
+		rem: getRem(),
+		navCollapsed: store.menuDisplay === 'sideIcon',
+		// スマートフォンでは幅にかかわらず、中央の列だけの形を使う。
+		smartphone: deviceKind === 'smartphone',
+	}),
+);
+const navCollapsed = computed(() => layout.value.compactNav || store.menuDisplay === 'sideIcon');
+
 const pageMetadata = ref<null | PageMetadata>(null);
+// 右の列を自分で使う画面と、広い表の画面では、ウィジェットをメニューのボタンから開く。
+const showWidgetsSide = computed(() => layout.value.aside && !pageMetadata.value?.needWideArea);
 const widgetsShowing = ref(false);
 
 provide(DI.router, mainRouter);
@@ -151,27 +160,56 @@ function onContextmenu(ev: PointerEvent) {
 </script>
 
 <style lang="scss" module>
-$widgets-hide-threshold: 1090px;
-
 .root {
+	/* 並べる列の幅の合計。これを画面の中央に置き、左の列より外は左の列と同じ地にする。 */
+	--shell-nav: 0px;
+	--shell-gap: var(--MI-gap-column);
+	--shell-aside: 0px;
+	--shell-width: calc(var(--shell-nav) + var(--MI-column-main) + 2 * var(--shell-gap) + var(--shell-aside));
+
 	height: 100dvh;
 	overflow: clip;
 	contain: strict;
 	display: flex;
 	flex-direction: column;
 	background: var(--MI-surface-nav);
+
+	&.withNav {
+		--shell-nav: var(--MI-column-nav);
+
+		/* 中央の列の左端。右の列の有無やスクロールバーでは動かない。重なる窓には渡さない。 */
+		.contents {
+			--MI-column-start: var(--shell-gap);
+			--MI-column-start-outer: calc(var(--shell-gap) - var(--MI-gap-one));
+			--MI-header-start: calc(var(--shell-gap) + var(--MI-column-main) - var(--MI-column-text));
+			--MI-header-end: calc(var(--shell-gap) + var(--MI-column-main));
+		}
+	}
+
+	&.withNav.compactNav {
+		--shell-nav: var(--MI-column-nav-icon);
+	}
+
+	/* 幅が足りずに左の列をアイコンだけにしたときは、列の間も詰める。 */
+	&.tight {
+		--shell-gap: 1.75rem;
+	}
+
+	&.withAside {
+		--shell-aside: var(--MI-column-aside);
+	}
 }
 
 .nonTitlebarArea {
 	display: flex;
 	flex: 1;
 	min-height: 0;
-	gap: 0;
 }
 
 .sidebar {
 	position: relative;
 	z-index: 2;
+	margin-left: max(0px, calc((100vw - var(--shell-width)) / 2));
 }
 
 .contents {
@@ -182,10 +220,9 @@ $widgets-hide-threshold: 1090px;
 	min-width: 0;
 	background: var(--MI-surface-page);
 
-	&.withSidebarAndTitlebar {
-		background: var(--MI-surface-page);
-		border-radius: var(--MI-radius-md) 0 0 0;
-		overflow: clip;
+	&.column {
+		flex: 0 0 auto;
+		width: calc(var(--MI-column-main) + 2 * var(--shell-gap));
 	}
 }
 
@@ -201,16 +238,16 @@ $widgets-hide-threshold: 1090px;
 }
 
 .widgets {
-	width: 340px;
+	flex: 1;
+	min-width: 0;
 	height: 100%;
 	box-sizing: border-box;
 	overflow: auto;
-	padding: var(--MI-margin) var(--MI-margin) calc(var(--MI-margin) + env(safe-area-inset-bottom, 0px));
-	border-left: solid 1px var(--MI-border-muted);
-	background: var(--MI-surface-subtle);
+	padding: var(--MI-gap-one) 0 calc(var(--MI-gap-one) + env(safe-area-inset-bottom, 0px));
+	background: var(--MI-surface-page);
+}
 
-	@media (max-width: $widgets-hide-threshold) {
-		display: none;
-	}
+.widgetsInner {
+	width: var(--MI-column-aside);
 }
 </style>

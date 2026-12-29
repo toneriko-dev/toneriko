@@ -4,13 +4,14 @@ SPDX-License-Identifier: AGPL-3.0-only
 -->
 
 <template>
-<div class="_spacer" style="--MI_SPACER-w: 800px;">
+<div class="_spacer _columnMain">
 	<MkTab
 		v-model="tab"
 		:tabs="[
 			{ key: 'notes', label: i18n.ts.notes },
 			{ key: 'polls', label: i18n.ts.poll },
 		]"
+		class="_columnControl"
 		:class="$style.tab"
 	/>
 	<MkNotesTimeline v-if="tab === 'notes'" :paginator="paginatorForNotes"/>

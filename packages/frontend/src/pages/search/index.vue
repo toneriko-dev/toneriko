@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <template>
 <PageWithHeader v-model:tab="tab" :actions="headerActions" :tabs="headerTabs" :swipable="true">
-	<div v-if="tab === 'note'" class="_spacer" style="--MI_SPACER-w: 800px;">
+	<div v-if="tab === 'note'" class="_spacer _columnMain">
 		<div v-if="notesSearchAvailable || ignoreNotesSearchAvailable">
 			<XNote :query="query" v-bind="{ ...(userId === undefined ? {} : { userId }), ...(username === undefined ? {} : { username }), ...(host === undefined ? {} : { host }) }"/>
 		</div>
@@ -14,11 +14,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 		</div>
 	</div>
 
-	<div v-else-if="tab === 'hashtag'" class="_spacer" style="--MI_SPACER-w: 800px;">
+	<div v-else-if="tab === 'hashtag'" class="_spacer _columnMain">
 		<XHashtag :query="query"/>
 	</div>
 
-	<div v-else-if="tab === 'user'" class="_spacer" style="--MI_SPACER-w: 800px;">
+	<div v-else-if="tab === 'user'" class="_spacer _columnText">
 		<div v-if="usersSearchAvailable">
 			<XUser :query="query" :origin="origin"/>
 		</div>

@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <template>
 <PageWithHeader :actions="headerActions" :tabs="headerTabs">
-	<div class="_spacer" style="--MI_SPACER-w: 800px;">
+	<div class="_spacer _columnText">
 		<Transition
 			:enterActiveClass="prefer.animation ? $style.fadeEnterActive : ''"
 			:leaveActiveClass="prefer.animation ? $style.fadeLeaveActive : ''"

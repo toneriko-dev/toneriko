@@ -81,7 +81,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { computed, defineAsyncComponent, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onUnmounted, ref } from 'vue';
 import { openInstanceMenu } from '@/features/instance/instance-menu.js';
 import { post } from '@/features/post-composer/post.js';
 import * as os from '@/os.js';
@@ -98,16 +98,21 @@ import { runViewTransition } from '@/utility/view-transition.js';
 
 const router = useRouter();
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
 	showWidgetButton?: boolean;
 	asDrawer?: boolean;
-}>();
+	// 省くと、並ぶ列の幅を知らない画面 (デッキ) 向けに、ウィンドウの幅だけで決める。
+	forceIconOnly?: boolean | null;
+}>(), {
+	forceIconOnly: null,
+});
 
 const emit = defineEmits<{
 	(ev: 'widgetButtonClick'): void;
 }>();
 
-const forceIconOnly = ref(!props.asDrawer && window.innerWidth <= 1279);
+const windowIsNarrow = ref(window.innerWidth <= 1279);
+const forceIconOnly = computed(() => !props.asDrawer && (props.forceIconOnly ?? windowIsNarrow.value));
 const iconOnly = computed(() => {
 	return !props.asDrawer && (forceIconOnly.value || store.menuDisplay === 'sideIcon');
 });
@@ -124,21 +129,14 @@ const otherMenuItemIndicated = computed(() => {
 	return false;
 });
 
-function calcViewState() {
-	forceIconOnly.value = !props.asDrawer && window.innerWidth <= 1279;
+function onResize() {
+	windowIsNarrow.value = window.innerWidth <= 1279;
 }
 
-window.addEventListener('resize', calcViewState);
+window.addEventListener('resize', onResize);
 onUnmounted(() => {
-	window.removeEventListener('resize', calcViewState);
+	window.removeEventListener('resize', onResize);
 });
-
-watch(
-	() => store.menuDisplay,
-	() => {
-		calcViewState();
-	},
-);
 
 function toggleIconOnly() {
 	if (prefer.animation) {
@@ -201,8 +199,8 @@ function menuEdit() {
 
 <style lang="scss" module>
 .root {
-	--nav-width: 248px;
-	--nav-icon-only-width: 72px;
+	--nav-width: var(--MI-column-nav);
+	--nav-icon-only-width: var(--MI-column-nav-icon);
 
 	flex: 0 0 var(--nav-width);
 	width: var(--nav-width);
@@ -218,7 +216,6 @@ function menuEdit() {
 	overflow-x: clip;
 	overscroll-behavior: contain;
 	background: var(--MI-surface-nav);
-	border-right: solid 1px var(--MI-border-muted);
 	contain: strict;
 
 	/* 画面が縦に長い、設置している項目数が少ないなどの環境においても確実にbottomを最下部に表示するため */
