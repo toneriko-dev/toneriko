@@ -25,7 +25,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			</div>
 		</div>
 	</nav>
-	<div v-if="!(narrow && currentPage?.route.name == null)" class="main">
+	<div v-if="!narrow || childSelected" class="main">
 		<MkA v-if="!showNav" to="/admin" class="backLink"><i class="ti ti-arrow-left" aria-hidden="true"></i> {{ i18n.ts.controlPanel }}</MkA>
 		<div class="content _pageContainer">
 			<NestedRouterView/>
@@ -87,6 +87,7 @@ const noEmailServer = computed(() => !instance.enableEmail);
 const noInquiryUrl = computed(() => isEmpty(instance.inquiryUrl));
 const thereIsUnresolvedAbuseReport = ref(false);
 const currentPage = computed(() => router.currentRef.value.child);
+const childSelected = computed(() => currentPage.value?.route.name != null);
 
 misskeyApi('admin/abuse-user-reports', {
 	state: 'unresolved',
@@ -100,12 +101,24 @@ misskeyApi('admin/abuse-user-reports', {
 // 一覧を縦の行ではなく、アイコンの格子で並べる幅か
 const compact = ref(false);
 const COMPACT_THRESHOLD = 500;
-// 広い表の画面では一覧を出さず、右の列まで中身に使う
-const showNav = computed(() => (narrow.value ? currentPage.value?.route.name == null : childInfo.value?.needWideArea !== true));
+// 中身を選んでいなければ、必ず一覧を出す。広い表の画面では一覧を出さず、右の列まで中身に使う
+const showNav = computed(() => !childSelected.value || (!narrow.value && childInfo.value?.needWideArea !== true));
 
 function updateWidth(width: number) {
 	narrow.value = !canPlaceSideList(width, getRem());
 	compact.value = width < COMPACT_THRESHOLD;
+	onListOnly();
+}
+
+/** 一覧だけを開いている間は、前の中身の情報を捨て、中身を並べられる幅なら初めの項目を開く。 */
+function onListOnly() {
+	if (router.currentRef.value.route.path !== '/admin' || childSelected.value) {
+		return;
+	}
+	childInfo.value = null;
+	if (!narrow.value) {
+		router.replace('/admin/overview');
+	}
 }
 
 const ro = new ResizeObserver((entries, observer) => {
@@ -310,17 +323,11 @@ onMounted(() => {
 		ro.observe(el.value);
 		updateWidth(el.value.offsetWidth);
 	}
-	if (currentPage.value?.route.name == null && !narrow.value) {
-		router.replace('/admin/overview');
-	}
 });
 
 onActivated(() => {
 	if (el.value != null) {
 		updateWidth(el.value.offsetWidth);
-	}
-	if (currentPage.value?.route.name == null && !narrow.value) {
-		router.replace('/admin/overview');
 	}
 });
 
@@ -328,11 +335,7 @@ onUnmounted(() => {
 	ro.disconnect();
 });
 
-watch(router.currentRef, (to) => {
-	if (to.route.path === '/admin' && to.child?.route.name == null && !narrow.value) {
-		router.replace('/admin/overview');
-	}
-});
+watch(router.currentRef, onListOnly);
 
 provideMetadataReceiver((metadataGetter) => {
 	const info = metadataGetter();

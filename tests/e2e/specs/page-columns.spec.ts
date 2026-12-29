@@ -8,6 +8,8 @@ import { closeInitialUserSetup, login, registerUser, resetState } from '../suppo
 
 // 列の幅で形が変わる境: 1264px 以上は右の列あり、752px 未満は中央の列だけ (1rem = 16px のとき)
 const WIDE = { width: 1440, height: 900 };
+// 960px 以上 1264px 未満: 左のメニューと中央の列。右の列は出ない
+const MIDDLE = { width: 1024, height: 768 };
 const PHONE = { width: 390, height: 844 };
 
 test.describe('画面の列', () => {
@@ -65,9 +67,13 @@ test.describe('画面の列', () => {
 
 		await list.getByRole('link', { name: 'プロフィール' }).press('Enter');
 		await expect(page).toHaveURL(/\/settings\/profile$/);
+		const main = page.locator('.vvcocwet .main');
+		await expect(main.getByText('自己紹介', { exact: true })).toBeVisible();
 		await page.goBack();
 		await expect(page).toHaveURL(/\/settings\/privacy$/);
 		await expect(list).toBeVisible();
+		await expect(main.getByText('フォローを承認制にする', { exact: true })).toBeVisible();
+		await expect(main.getByText('自己紹介', { exact: true })).toBeHidden();
 	});
 
 	test('狭い画面では、設定の一覧から中身へ進み、一覧へ戻れる', async ({ page }) => {
@@ -77,6 +83,7 @@ test.describe('画面の列', () => {
 		await list.getByRole('link', { name: 'プライバシー' }).click();
 		await expect(page).toHaveURL(/\/settings\/privacy$/);
 		await expect(list).toBeHidden();
+		await expect(page.locator('.vvcocwet .main').getByText('フォローを承認制にする', { exact: true })).toBeVisible();
 		await page.goBack();
 		await expect(page).toHaveURL(/\/settings$/);
 		await expect(list).toBeVisible();
@@ -100,5 +107,80 @@ test.describe('画面の列', () => {
 		await page.setViewportSize(WIDE);
 		await expect(list).toBeVisible();
 		await expect(bio).toHaveValue('まだ保存していない自己紹介');
+	});
+
+	test('設定の一覧を開いたまま画面が広くなると、初めの項目の中身を右の一覧と並べる', async ({ page }) => {
+		await page.setViewportSize(MIDDLE);
+		await page.goto('/settings');
+		const list = page.getByRole('navigation', { name: '設定' });
+		await expect(list).toBeVisible();
+		await page.setViewportSize(WIDE);
+		await expect(page).toHaveURL(/\/settings\/profile$/);
+		await expect(page.locator('.vvcocwet .main').getByText('自己紹介', { exact: true })).toBeVisible();
+		await expect(list).toBeVisible();
+	});
+
+	test('一覧を出さない管理の画面から一覧へ戻ったあと画面が広くなっても、一覧と中身を出す', async ({ page }) => {
+		await page.setViewportSize(MIDDLE);
+		await page.goto('/admin/emojis');
+		const list = page.getByRole('navigation', { name: 'コントロールパネル' });
+		await expect(list).toBeHidden();
+		await page.locator('.hiyeyicy').getByRole('link', { name: 'コントロールパネル', exact: true }).click();
+		await expect(page).toHaveURL(/\/admin$/);
+		await expect(list).toBeVisible();
+
+		await page.setViewportSize(WIDE);
+		await expect(list).toBeVisible();
+		await expect(page).toHaveURL(/\/admin\/overview$/);
+		await expect(page.locator('.hiyeyicy .main').getByText('アクティブユーザー数').first()).toBeVisible();
+
+		// 広い画面では、一覧を出さない画面も、一覧から開いて一覧へ戻れる。
+		await list.getByRole('link', { name: 'カスタム絵文字' }).click();
+		await expect(page).toHaveURL(/\/admin\/emojis$/);
+		await expect(list).toBeHidden();
+		await page.locator('.hiyeyicy').getByRole('link', { name: 'コントロールパネル', exact: true }).click();
+		await expect(page).toHaveURL(/\/admin\/overview$/);
+		await expect(list).toBeVisible();
+	});
+
+	test('ウィジェットを開いたまま画面の幅が変わっても、投稿の欄は 1 つで、書いた内容が残る', async ({ page }) => {
+		await page.setViewportSize(MIDDLE);
+		await page.goto('/about');
+		const openWidgets = page.getByRole('button', { name: 'ウィジェット', exact: true });
+		await openWidgets.click();
+		await page.locator('[data-cy-widget-edit]').click();
+		await page.locator('[data-cy-widget-select]').getByRole('button').click();
+		await page.getByRole('menuitem', { name: '投稿フォーム' }).click();
+		await page.locator('[data-cy-widget-add]').click();
+		await page.getByRole('button', { name: '編集を終了' }).click();
+
+		const form = page.locator('[data-cy-post-form-text]');
+		await expect(form).toHaveCount(1);
+		await form.fill('A');
+		await form.evaluate((el) => {
+			(el as HTMLElement & { opened?: boolean }).opened = true;
+		});
+		await page.setViewportSize(WIDE);
+		await expect(form).toHaveCount(1);
+		await expect(form).toHaveValue('A');
+		// 作り直さずに同じ欄を移す。変換の途中の文字や、開いてある選択も失わない。
+		expect(await form.evaluate((el) => (el as HTMLElement & { opened?: boolean }).opened)).toBe(true);
+		const content = await textColumn(page);
+		expect((await form.boundingBox())?.x).toBeGreaterThanOrEqual(content.left + content.width);
+
+		await form.fill('AB');
+		await page.setViewportSize(MIDDLE);
+		await expect(form).toHaveCount(0);
+		await openWidgets.click();
+		await expect(form).toHaveCount(1);
+		await expect(form).toHaveValue('AB');
+	});
+
+	test('アイコンだけのメニューでも、リンクを名前で選べる', async ({ page }) => {
+		await page.setViewportSize({ width: 900, height: 800 });
+		await page.goto('/about');
+		for (const name of ['タイムライン', '通知', '設定']) {
+			await expect(page.getByRole('link', { name, exact: true }), name).toBeVisible();
+		}
 	});
 });

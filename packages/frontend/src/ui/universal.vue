@@ -23,12 +23,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<XMobileFooterMenu v-if="layout.mobile" ref="navFooter" v-model:drawerMenuShowing="drawerMenuShowing" v-model:widgetsShowing="widgetsShowing"/>
 		</div>
 
-		<div v-if="showWidgetsSide" :class="$style.widgets">
-			<XWidgets :class="$style.widgetsInner"/>
-		</div>
+		<XWidgetsArea v-model:showing="widgetsShowing" :inColumn="showWidgetsSide"/>
 	</div>
 
-	<XCommon v-model:drawerMenuShowing="drawerMenuShowing" v-model:widgetsShowing="widgetsShowing">
+	<XCommon v-model:drawerMenuShowing="drawerMenuShowing">
 		<template #drawerMenu>
 			<XSidebar style="height: 100%;" :asDrawer="true" :showWidgetButton="false"/>
 		</template>
@@ -48,6 +46,7 @@ import XReloadSuggestion from '@/ui/common/ReloadSuggestion.vue';
 import XThemePreviewing from '@/ui/common/ThemePreviewing.vue';
 import XTitlebar from '@/ui/common/titlebar.vue';
 import XSidebar from '@/ui/common/navbar.vue';
+import XWidgetsArea from '@/ui/common/widgets-area.vue';
 import { isPreviewMode as isThemePreviewMode } from '@/theme.js';
 import * as os from '@/os.js';
 import { i18n } from '@/i18n.js';
@@ -63,7 +62,6 @@ import { shouldSuggestRestoreBackup } from '@/preferences/utility.js';
 import { DI } from '@/di.js';
 import { shouldSuggestReload } from '@/ui/common/reload-suggest.js';
 
-const XWidgets = defineAsyncComponent(() => import('./common/widgets.vue'));
 const XStatusBars = defineAsyncComponent(() => import('@/ui/common/statusbars.vue'));
 const XAnnouncements = defineAsyncComponent(() => import('@/ui/common/announcements.vue'));
 
@@ -235,19 +233,5 @@ function onContextmenu(ev: PointerEvent) {
 	position: sticky;
 	top: 0;
 	left: 0;
-}
-
-.widgets {
-	flex: 1;
-	min-width: 0;
-	height: 100%;
-	box-sizing: border-box;
-	overflow: auto;
-	padding: var(--MI-gap-one) 0 calc(var(--MI-gap-one) + env(safe-area-inset-bottom, 0px));
-	background: var(--MI-surface-page);
-}
-
-.widgetsInner {
-	width: var(--MI-column-aside);
 }
 </style>

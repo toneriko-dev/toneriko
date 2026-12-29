@@ -26,7 +26,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<nav v-if="showNav && narrow" class="nav" :aria-label="i18n.ts.settings">
 				<MkSuperMenu :def="menuDef" :grid="compact" :searchIndex="searchIndex"></MkSuperMenu>
 			</nav>
-			<div v-if="!(narrow && currentPage?.route.name == null)" class="main">
+			<div v-if="!narrow || childSelected" class="main">
 				<MkA v-if="narrow" to="/settings" class="backLink"><i class="ti ti-arrow-left" aria-hidden="true"></i> {{ i18n.ts.settings }}</MkA>
 				<div style="container-type: inline-size;">
 					<NestedRouterView/>
@@ -87,11 +87,20 @@ const narrow = ref(false);
 const compact = ref(false);
 
 const currentPage = computed(() => router.currentRef.value.child);
-const showNav = computed(() => !narrow.value || currentPage.value?.route.name == null);
+const childSelected = computed(() => currentPage.value?.route.name != null);
+const showNav = computed(() => !narrow.value || !childSelected.value);
 
 function updateWidth(width: number) {
 	narrow.value = !canPlaceSideList(width, getRem());
 	compact.value = width < COMPACT_THRESHOLD;
+	onListOnly();
+}
+
+/** 一覧だけを開いている間に、中身を並べられる幅になったら、初めの項目を開く。 */
+function onListOnly() {
+	if (router.currentRef.value.route.path === '/settings' && !childSelected.value && !narrow.value) {
+		router.replace('/settings/profile');
+	}
 }
 
 const ro = new ResizeObserver((entries, observer) => {
@@ -256,10 +265,6 @@ onMounted(() => {
 	ro.observe(el.value);
 
 	updateWidth(el.value.offsetWidth);
-
-	if (!narrow.value && currentPage.value?.route.name == null) {
-		router.replace('/settings/profile');
-	}
 });
 
 onActivated(() => {
@@ -268,21 +273,13 @@ onActivated(() => {
 	}
 
 	updateWidth(el.value.offsetWidth);
-
-	if (!narrow.value && currentPage.value?.route.name == null) {
-		router.replace('/settings/profile');
-	}
 });
 
 onUnmounted(() => {
 	ro.disconnect();
 });
 
-watch(router.currentRef, (to) => {
-	if (to.route.name === 'settings' && to.child?.route.name == null && !narrow.value) {
-		router.replace('/settings/profile');
-	}
-});
+watch(router.currentRef, onListOnly);
 
 const emailNotConfigured = computed(() => $i && instance.enableEmail && ($i.email == null || !$i.emailVerified));
 
