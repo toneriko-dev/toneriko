@@ -198,7 +198,7 @@ rt {
  *   外へ広げ、アイコンを中央の列の左に、名前と本文を _columnText と同じ左端に揃える。
  * - _columnWide: 列の多い表の画面。左端は _columnText と同じで、右は置かれた場所いっぱいまで使う。
  * - _columnInset: _columnMain に足す。左右の余白を持たない部品を置く画面で使う。
- * - _columnControl: _columnMain の中に置く入力欄・タブ・ボタンの列。面が画面の端まで届く狭い画面で、左右を 1rem 空ける。
+ * - _columnControl: _columnMain の中に置く入力欄・タブ・ボタンの列。面が画面の端まで届く狭い画面で、左右を 1rem、上を 0.5rem 空ける。
  * - _columnBar: 画面の下に貼り付くボタンの帯。上下の余白を 1rem にする。
  *
  * --MI-column-start は、置かれた場所の左から中央の列までの距離で、-outer はそこから _columnMain が外へ広がる分を引いた値。無い場所 (窓・デッキ・未ログインの画面) では中央に置く。
@@ -235,6 +235,7 @@ rt {
 
 @container (max-width: 40.99rem) {
 	._spacer._columnMain ._columnControl {
+		margin-block-start: var(--MI-gap-half);
 		margin-inline: var(--MI-gap-one);
 	}
 }
