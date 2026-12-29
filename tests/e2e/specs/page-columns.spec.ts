@@ -26,7 +26,10 @@ test.describe('画面の列', () => {
 			.evaluate((el) => {
 				const box = el.getBoundingClientRect();
 				const { paddingLeft, paddingRight } = getComputedStyle(el);
-				return { left: box.left + parseFloat(paddingLeft), width: box.width - parseFloat(paddingLeft) - parseFloat(paddingRight) };
+				return {
+					left: box.left + parseFloat(paddingLeft),
+					width: box.width - parseFloat(paddingLeft) - parseFloat(paddingRight),
+				};
 			});
 
 	test('種類の違う画面でも、本文の左端と幅が変わらない', async ({ page }) => {

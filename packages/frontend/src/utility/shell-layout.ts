@@ -27,7 +27,12 @@ export type ShellLayout = {
 	aside: boolean;
 };
 
-export function getShellLayout(params: { width: number; rem: number; navCollapsed: boolean; smartphone: boolean }): ShellLayout {
+export function getShellLayout(params: {
+	width: number;
+	rem: number;
+	navCollapsed: boolean;
+	smartphone: boolean;
+}): ShellLayout {
 	const chars = params.width / params.rem;
 	const mobile = params.smartphone || chars < COMPACT_NAV_CHARS;
 	return {
