@@ -26,7 +26,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 		</div>
 	</nav>
 	<div v-if="!(narrow && currentPage?.route.name == null)" class="main">
-		<MkA v-if="!showNav" to="/admin" class="backLink"><i class="ti ti-arrow-left"></i> {{ i18n.ts.controlPanel }}</MkA>
+		<MkA v-if="!showNav" to="/admin" class="backLink"><i class="ti ti-arrow-left" aria-hidden="true"></i> {{ i18n.ts.controlPanel }}</MkA>
 		<div class="content _pageContainer">
 			<NestedRouterView/>
 		</div>

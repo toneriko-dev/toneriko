@@ -27,7 +27,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				<MkSuperMenu :def="menuDef" :grid="compact" :searchIndex="searchIndex"></MkSuperMenu>
 			</nav>
 			<div v-if="!(narrow && currentPage?.route.name == null)" class="main">
-				<MkA v-if="narrow" to="/settings" class="backLink"><i class="ti ti-arrow-left"></i> {{ i18n.ts.settings }}</MkA>
+				<MkA v-if="narrow" to="/settings" class="backLink"><i class="ti ti-arrow-left" aria-hidden="true"></i> {{ i18n.ts.settings }}</MkA>
 				<div style="container-type: inline-size;">
 					<NestedRouterView/>
 				</div>
