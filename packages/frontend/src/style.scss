@@ -12,8 +12,12 @@
 html {
 	overflow: auto;
 	overflow-wrap: break-word;
-	font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "BIZ UDGothic", "Segoe UI", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
-	font-size: 14px;
+	/*
+	 * かなが全角 1 文字の幅を持つ書体を先に置く。日本語の Windows の system-ui は Yu Gothic UI になり、
+	 * かなが約 2 割細いため、1 行 35 字で組む本文の幅と合わない。Inter と Segoe UI はかなを持たず、英数字だけに効く。
+	 */
+	font-family: "Inter", "Segoe UI", "Hiragino Sans", "Noto Sans JP", "Noto Sans CJK JP", "Yu Gothic Medium", "Meiryo", system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
+	font-size: 16px;
 	line-height: 1.5;
 	text-size-adjust: 100%;
 	tab-size: 2;
@@ -25,15 +29,15 @@ html {
 	accent-color: var(--MI_THEME-accent);
 
 	&.f-1 {
-		font-size: 15px;
+		font-size: 17px;
 	}
 
 	&.f-2 {
-		font-size: 16px;
+		font-size: 18px;
 	}
 
 	&.f-3 {
-		font-size: 17px;
+		font-size: 19px;
 	}
 
 	&.useSystemFont {

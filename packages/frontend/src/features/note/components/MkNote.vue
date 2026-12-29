@@ -958,7 +958,7 @@ function emitUpdReaction(emoji: string, delta: number) {
 	display: flex;
 	align-items: center;
 	padding: var(--MI-step-4) var(--MI-step-5) 0;
-	line-height: var(--MI-step-5);
+	line-height: var(--MI-line-small);
 	font-size: var(--MI-text-meta);
 	white-space: pre;
 	color: var(--MI_THEME-warn);
@@ -979,7 +979,7 @@ function emitUpdReaction(emoji: string, delta: number) {
 	display: flex;
 	align-items: center;
 	padding: var(--MI-step-4) var(--MI-step-5) 0;
-	line-height: var(--MI-step-5);
+	line-height: var(--MI-line-small);
 	font-size: var(--MI-text-meta);
 	white-space: pre;
 	color: var(--MI_THEME-renote);
@@ -996,8 +996,8 @@ function emitUpdReaction(emoji: string, delta: number) {
 .renoteAvatar {
 	flex-shrink: 0;
 	display: inline-block;
-	width: var(--MI-step-5);
-	height: var(--MI-step-5);
+	width: var(--MI-line-small);
+	height: var(--MI-line-small);
 	margin: 0 var(--MI-step-3) 0 0;
 }
 
@@ -1030,7 +1030,7 @@ function emitUpdReaction(emoji: string, delta: number) {
 .collapsedRenoteTarget {
 	display: flex;
 	align-items: center;
-	line-height: var(--MI-step-5);
+	line-height: var(--MI-line-small);
 	white-space: pre;
 	padding: var(--MI-step-3) var(--MI-step-5) var(--MI-step-4);
 }
@@ -1038,8 +1038,8 @@ function emitUpdReaction(emoji: string, delta: number) {
 .collapsedRenoteTargetAvatar {
 	flex-shrink: 0;
 	display: inline-block;
-	width: var(--MI-step-5);
-	height: var(--MI-step-5);
+	width: var(--MI-line-small);
+	height: var(--MI-line-small);
 	margin: 0 var(--MI-step-3) 0 0;
 }
 
@@ -1061,7 +1061,7 @@ function emitUpdReaction(emoji: string, delta: number) {
 	position: relative;
 	display: flex;
 	// 下端は操作ボタン自身の内側の余白 (step-3) と合わせて、見た目の余白が上と同じ step-5 になる。
-	padding: var(--MI-step-5) var(--MI-step-5) var(--MI-step-4);
+	padding: var(--MI-step-5) var(--MI-step-5) var(--MI-step-3);
 }
 
 .colorBar {
@@ -1075,12 +1075,11 @@ function emitUpdReaction(emoji: string, delta: number) {
 }
 
 .avatar {
-	--avatarSize: calc(2em * var(--MI-leading));
+	--avatarSize: 3rem;
 
 	flex-shrink: 0;
 	display: block !important;
 	margin: 0 var(--MI-step-4) 0 0;
-	// 名前の行と本文 1 行目の 2 行分に揃える。
 	width: var(--avatarSize);
 	height: var(--avatarSize);
 
@@ -1240,7 +1239,7 @@ function emitUpdReaction(emoji: string, delta: number) {
 	color: var(--MI-text-muted);
 }
 
-// 狭い幅では余白を物差しの 1 段下 (step-5 → step-4、step-4 → step-3) にする。
+// 狭い幅では、アバターと本文の間と、上下の余白を詰める。
 @container (max-width: 500px) {
 	.renote,
 	.tip {
@@ -1263,8 +1262,8 @@ function emitUpdReaction(emoji: string, delta: number) {
 		}
 	}
 
-	// 指で押す幅では操作ボタンを 44px にする。広がった内側の余白ぶん下端と左端を戻し、
-	// アイコンを本文の左端に揃える (44px のボタンの内側の余白は step-4 に近い)。
+	// 指で押す幅では操作ボタンを 48px にする。広がった内側の余白ぶん下端と左端を戻し、
+	// アイコンを本文の左端に揃える (48px のボタンの内側の余白は step-4 に近い)。
 	.footer {
 		margin-bottom: calc(-1 * var(--MI-step-3));
 		margin-left: calc(-1 * var(--MI-step-4));
@@ -1288,7 +1287,7 @@ function emitUpdReaction(emoji: string, delta: number) {
 }
 
 @container (max-width: 300px) {
-	// 極狭カラム (通知ウィジェット/デッキ等) では @container 500px で拡大した 44px の
+	// 極狭カラム (通知ウィジェット/デッキ等) では @container 500px で拡大した 48px の
 	// アクションボタンが1行に収まらず2段へ折り返す。この幅はほぼマウス操作のデスクトップ文脈
 	// なので、控えめな寸法と詰めた gap に戻して返信/リノート/リアクション/メニューを1行へ収める
 	.root:not(.showActionsOnlyHover) {
