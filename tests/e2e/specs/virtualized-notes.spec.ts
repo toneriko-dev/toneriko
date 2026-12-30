@@ -60,6 +60,12 @@ test.describe('Virtualized note list', () => {
 		await scrollTimeline(list, 1);
 
 		await expect.poll(async () => await maxRenderedIndex(list)).toBeGreaterThanOrEqual(60);
+		// 最後のページを読み終えると続きを読む欄が消え、見える範囲が動いて、残りの行の高さも測り直す。
+		// 比べる元の高さは、その後に読む。
+		await expect(list.locator('xpath=following-sibling::div')).toBeHidden();
+		await list.evaluate(
+			async () => await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+		);
 
 		const state = await list.locator('[data-index]').evaluateAll((rows) => {
 			const elements = (rows as HTMLElement[])

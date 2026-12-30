@@ -93,6 +93,8 @@ test('グラフは画面に入ってから、ログインと登録のダイア�
 
 	// 画面に入ると読み、読み込みの前後で高さが変わらない。
 	const dashboard = view.container.firstElementChild!;
+	// サーバーのアイコンも、読み込むと高さが変わる。グラフだけの変化を見るために、先に読み終える。
+	await dashboard.querySelector('img')!.decode();
 	const before = dashboard.getBoundingClientRect().height;
 	dashboard.scrollIntoView({ block: 'end' });
 	const chart = await view.findByTestId('chart');
