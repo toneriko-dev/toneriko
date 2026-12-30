@@ -4,7 +4,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 -->
 
 <template>
-<div class="_spacer" style="--MI_SPACER-w: 1200px;">
+<div class="_spacer _columnText">
 	<MkTab
 		v-if="instance.federation !== 'none'"
 		v-model="origin"

@@ -81,7 +81,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 		</div>
 	</div>
 
-	<XCommon v-model:drawerMenuShowing="drawerMenuShowing" v-model:widgetsShowing="widgetsShowing">
+	<XWidgetsArea v-model:showing="widgetsShowing"/>
+
+	<XCommon v-model:drawerMenuShowing="drawerMenuShowing">
 		<template #drawerMenu>
 			<XSidebar style="height: 100%;" :asDrawer="true" :showWidgetButton="false"/>
 		</template>
@@ -93,6 +95,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 import { defineAsyncComponent, onUnmounted, ref, useTemplateRef } from 'vue';
 import { storeToRefs } from 'pinia';
 import XCommon from './common/common.vue';
+import XWidgetsArea from './common/widgets-area.vue';
 import { genId } from '@/utility/id.js';
 import XSidebar from '@/ui/common/navbar.vue';
 import XNavbarH from '@/ui/common/navbar-h.vue';

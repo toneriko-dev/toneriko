@@ -4,7 +4,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 -->
 
 <template>
-<div class="_spacer" style="--MI_SPACER-w: 1000px;">
+<div class="_spacer _columnText">
 	<div :class="$style.root">
 		<MkFoldableSection :class="[$style.section, $style.summary]">
 			<template #header>{{ i18n.ts.statistics }}</template>

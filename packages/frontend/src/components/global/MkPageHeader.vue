@@ -158,6 +158,8 @@ onUnmounted(() => {
 	gap: var(--margin);
 	align-items: center;
 	height: var(--height);
+	box-sizing: border-box;
+	max-width: var(--MI-header-end, none);
 
 	.tabs:first-child,
 	&:not(.slim) > :not(.titleContainer) ~ .tabs {
@@ -250,7 +252,7 @@ onUnmounted(() => {
 	text-align: left;
 	font-weight: 650;
 	flex-shrink: 1;
-	margin-left: var(--MI-space-xl);
+	margin-left: var(--MI-header-start, var(--MI-gap-one));
 }
 
 /* タブと同居するときはタイトルを潰さない (タブ側は overflow-x: auto に吸収される)。button でタブが実在するページのみに限定 */

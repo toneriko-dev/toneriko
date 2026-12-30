@@ -5,10 +5,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <template>
 <PageWithHeader :actions="headerActions" :tabs="headerTabs">
-	<div v-if="error != null" class="_spacer" style="--MI_SPACER-w: 1200px;">
+	<div v-if="error != null" class="_spacer _columnText">
 		<MkResult type="error"/>
 	</div>
-	<div v-else-if="list" class="_spacer" style="--MI_SPACER-w: 700px;">
+	<div v-else-if="list" class="_spacer _columnText">
 		<div v-if="list" class="members _margin">
 			<div :class="$style.member_text">{{ i18n.ts.members }}</div>
 			<div class="_gaps_s">

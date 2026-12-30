@@ -5,9 +5,13 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <template>
 <PageWithHeader :tabs="headerTabs" :actions="headerActions">
-	<div class="_spacer" style="--MI_SPACER-w: 900px; --MI_SPACER-min: 20px; --MI_SPACER-max: 32px;">
-		<div ref="el" class="vvcocwet" :class="{ wide: !narrow }">
-			<div v-if="showSuggestionBanners && (!narrow || currentPage?.route.name == null)" class="_gaps_s" style="margin-bottom: var(--MI-space-2xl);">
+	<div ref="el" class="vvcocwet" :class="{ wide: !narrow }">
+		<!-- 一覧は右に置くが、選んでから中身へ進む順になるよう、中身より先に書く -->
+		<nav v-if="showNav && !narrow" class="nav" :aria-label="i18n.ts.settings">
+			<MkSuperMenu :def="menuDef" :searchIndex="searchIndex"></MkSuperMenu>
+		</nav>
+		<div class="_spacer _columnText body">
+			<div v-if="showSuggestionBanners && showNav" class="_gaps_s banners">
 				<MkInfo v-if="emailNotConfigured" warn class="info">{{ i18n.ts.emailNotConfiguredWarning }} <MkA to="/settings/email" class="_link">{{ i18n.ts.configure }}</MkA></MkInfo>
 				<MkInfo v-if="storagePersistenceSupported && !storagePersisted && store.showStoragePersistenceSuggestion" class="info">
 					<div>{{ i18n.ts._settings.settingsPersistence_description1 }}</div>
@@ -19,17 +23,13 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<div><button class="_textButton" @click="enableAutoBackup">{{ i18n.ts.enable }}</button> | <button class="_textButton" @click="skipAutoBackup">{{ i18n.ts.skip }}</button></div>
 				</MkInfo>
 			</div>
-			<div class="body">
-				<div v-if="!narrow || currentPage?.route.name == null" class="nav">
-					<div class="_gaps_s">
-						<MkSuperMenu :def="menuDef" :grid="narrow" :searchIndex="searchIndex"></MkSuperMenu>
-					</div>
-				</div>
-				<div v-if="!(narrow && currentPage?.route.name == null)" class="main">
-					<MkA v-if="narrow" to="/settings" class="backLink"><i class="ti ti-arrow-left"></i> {{ i18n.ts.settings }}</MkA>
-					<div style="container-type: inline-size;">
-						<NestedRouterView/>
-					</div>
+			<nav v-if="showNav && narrow" class="nav" :aria-label="i18n.ts.settings">
+				<MkSuperMenu :def="menuDef" :grid="compact" :searchIndex="searchIndex"></MkSuperMenu>
+			</nav>
+			<div v-if="!narrow || childSelected" class="main">
+				<MkA v-if="narrow" to="/settings" class="backLink"><i class="ti ti-arrow-left" aria-hidden="true"></i> {{ i18n.ts.settings }}</MkA>
+				<div style="container-type: inline-size;">
+					<NestedRouterView/>
 				</div>
 			</div>
 		</div>
@@ -60,6 +60,7 @@ import {
 	storagePersistenceSupported,
 	skipStoragePersistence,
 } from '@/utility/storage.js';
+import { canPlaceSideList, getRem } from '@/utility/shell-layout.js';
 
 const searchIndex = await import('search-index:settings').then(({ searchIndexes }) => genSearchIndexes(searchIndexes));
 
@@ -69,6 +70,8 @@ const indexInfo = {
 	title: i18n.ts.settings,
 	icon: 'ti ti-settings',
 	hideHeader: true,
+	// 右の列は設定の一覧が使う
+	needWideArea: true,
 };
 const INFO = ref<PageMetadata>(indexInfo);
 const el = useTemplateRef('el');
@@ -76,17 +79,36 @@ const childInfo = ref<null | PageMetadata>(null);
 
 const router = useRouter();
 
+const COMPACT_THRESHOLD = 500;
+
+// 一覧を右に並べられず、一覧と中身を別の画面に分ける幅か
 const narrow = ref(false);
-const NARROW_THRESHOLD = 600;
+// 一覧を縦の行ではなく、アイコンの格子で並べる幅か
+const compact = ref(false);
 
 const currentPage = computed(() => router.currentRef.value.child);
+const childSelected = computed(() => currentPage.value?.route.name != null);
+const showNav = computed(() => !narrow.value || !childSelected.value);
+
+function updateWidth(width: number) {
+	narrow.value = !canPlaceSideList(width, getRem());
+	compact.value = width < COMPACT_THRESHOLD;
+	onListOnly();
+}
+
+/** 一覧だけを開いている間に、中身を並べられる幅になったら、初めの項目を開く。 */
+function onListOnly() {
+	if (router.currentRef.value.route.path === '/settings' && !childSelected.value && !narrow.value) {
+		router.replace('/settings/profile');
+	}
+}
 
 const ro = new ResizeObserver((entries, observer) => {
 	const borderBox = entries[0]?.borderBoxSize[0];
 	if (borderBox == null) {
 		return;
 	}
-	narrow.value = borderBox.inlineSize < NARROW_THRESHOLD;
+	updateWidth(borderBox.inlineSize);
 });
 
 function skipAutoBackup() {
@@ -242,11 +264,7 @@ onMounted(() => {
 
 	ro.observe(el.value);
 
-	narrow.value = el.value.offsetWidth < NARROW_THRESHOLD;
-
-	if (!narrow.value && currentPage.value?.route.name == null) {
-		router.replace('/settings/profile');
-	}
+	updateWidth(el.value.offsetWidth);
 });
 
 onActivated(() => {
@@ -254,22 +272,14 @@ onActivated(() => {
 		return;
 	}
 
-	narrow.value = el.value.offsetWidth < NARROW_THRESHOLD;
-
-	if (!narrow.value && currentPage.value?.route.name == null) {
-		router.replace('/settings/profile');
-	}
+	updateWidth(el.value.offsetWidth);
 });
 
 onUnmounted(() => {
 	ro.disconnect();
 });
 
-watch(router.currentRef, (to) => {
-	if (to.route.name === 'settings' && to.child?.route.name == null && !narrow.value) {
-		router.replace('/settings/profile');
-	}
-});
+watch(router.currentRef, onListOnly);
 
 const emailNotConfigured = computed(() => $i && instance.enableEmail && ($i.email == null || !$i.emailVerified));
 
@@ -286,11 +296,6 @@ provideMetadataReceiver((metadataGetter) => {
 		childInfo.value = null;
 	} else {
 		childInfo.value = info;
-		if (info.needWideArea === undefined) {
-			delete INFO.value.needWideArea;
-		} else {
-			INFO.value.needWideArea = info.needWideArea;
-		}
 	}
 });
 provideReactiveMetadata(INFO);
@@ -304,29 +309,40 @@ definePage(() => INFO.value);
 
 <style lang="scss" scoped>
 .vvcocwet {
+	.banners {
+		margin-bottom: var(--MI-gap-title);
+	}
+
 	.backLink {
 		display: inline-flex;
 		align-items: center;
-		gap: var(--MI-space-sm);
-		min-height: var(--MI-control-md);
-		font-size: 0.9em;
+		gap: var(--MI-gap-half);
+		min-height: var(--MI-height-touch);
+		font-size: var(--MI-size-small);
 	}
 
 	&.wide {
+		display: flex;
+		align-items: flex-start;
+
 		> .body {
-			display: flex;
-			height: 100%;
+			order: 1;
+			flex: 0 0 auto;
+			margin-inline-end: 0;
+		}
 
-			> .nav {
-				width: 34%;
-				padding-right: 32px;
-				box-sizing: border-box;
-			}
-
-			> .main {
-				flex: 1;
-				min-width: 0;
-			}
+		> .nav {
+			order: 2;
+			position: sticky;
+			top: var(--MI-stickyTop, 0px);
+			flex: 0 1 var(--MI-column-aside);
+			min-width: 0;
+			max-height: calc(100cqh - var(--MI-stickyTop, 0px));
+			box-sizing: border-box;
+			margin-inline: var(--MI-gap-column) auto;
+			padding: var(--MI-gap-title) 0;
+			overflow: auto;
+			overscroll-behavior: contain;
 		}
 	}
 }

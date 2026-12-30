@@ -5,8 +5,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <template>
 <div ref="el" class="hiyeyicy" :class="{ wide: !narrow }">
-	<div v-if="!narrow || currentPage?.route.name == null" class="nav">
-		<div class="_spacer" style="--MI_SPACER-w: 700px; --MI_SPACER-min: 16px;">
+	<!-- 一覧は右に置くが、選んでから中身へ進む順になるよう、中身より先に書く -->
+	<nav v-if="showNav" class="nav" :aria-label="i18n.ts.controlPanel">
+		<div :class="{ '_spacer _columnText': narrow }">
 			<div class="lxpfedzu _gaps">
 				<div class="banner">
 					<img :src="instance.iconUrl || '/client-assets/toneriko-icon.svg'" alt="" class="icon"/>
@@ -20,12 +21,15 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<MkInfo v-if="noEmailServer" warn>{{ i18n.ts.noEmailServerWarning }} <MkA to="/admin/email-settings" class="_link _hitArea">{{ i18n.ts.configure }}</MkA></MkInfo>
 				</div>
 
-				<MkSuperMenu :def="menuDef" :searchIndex="searchIndex" :grid="narrow"></MkSuperMenu>
+				<MkSuperMenu :def="menuDef" :searchIndex="searchIndex" :grid="compact"></MkSuperMenu>
 			</div>
 		</div>
-	</div>
-	<div v-if="!(narrow && currentPage?.route.name == null)" class="main _pageContainer" style="height: 100%;">
-		<NestedRouterView/>
+	</nav>
+	<div v-if="!narrow || childSelected" class="main">
+		<MkA v-if="!showNav" to="/admin" class="backLink"><i class="ti ti-arrow-left" aria-hidden="true"></i> {{ i18n.ts.controlPanel }}</MkA>
+		<div class="content _pageContainer">
+			<NestedRouterView/>
+		</div>
 	</div>
 </div>
 </template>
@@ -45,6 +49,7 @@ import { lookupUser, lookupUserByEmail, lookupFile } from '@/features/admin-tool
 import { definePage, provideMetadataReceiver, provideReactiveMetadata } from '@/page.js';
 import { useRouter } from '@/composables/useRouter.js';
 import { genSearchIndexes } from '@/features/search/inapp-search.js';
+import { canPlaceSideList, getRem } from '@/utility/shell-layout.js';
 
 const searchIndex = await import('search-index:admin').then(({ searchIndexes }) => genSearchIndexes(searchIndexes));
 
@@ -56,12 +61,15 @@ const indexInfo = {
 	title: i18n.ts.controlPanel,
 	icon: 'ti ti-settings',
 	hideHeader: true,
+	// 右の列は管理の一覧が使う
+	needWideArea: true,
 };
 
 provide('shouldOmitHeaderTitle', false);
 
 const INFO = ref<PageMetadata>(indexInfo);
 const childInfo = ref<null | PageMetadata>(null);
+// 一覧を右に並べられず、一覧と中身を別の画面に分ける幅か
 const narrow = ref(false);
 const view = ref(null);
 const el = ref<HTMLDivElement | null>(null);
@@ -79,6 +87,7 @@ const noEmailServer = computed(() => !instance.enableEmail);
 const noInquiryUrl = computed(() => isEmpty(instance.inquiryUrl));
 const thereIsUnresolvedAbuseReport = ref(false);
 const currentPage = computed(() => router.currentRef.value.child);
+const childSelected = computed(() => currentPage.value?.route.name != null);
 
 misskeyApi('admin/abuse-user-reports', {
 	state: 'unresolved',
@@ -89,13 +98,35 @@ misskeyApi('admin/abuse-user-reports', {
 	}
 });
 
-const NARROW_THRESHOLD = 600;
+// 一覧を縦の行ではなく、アイコンの格子で並べる幅か
+const compact = ref(false);
+const COMPACT_THRESHOLD = 500;
+// 中身を選んでいなければ、必ず一覧を出す。広い表の画面では一覧を出さず、右の列まで中身に使う
+const showNav = computed(() => !childSelected.value || (!narrow.value && childInfo.value?.needWideArea !== true));
+
+function updateWidth(width: number) {
+	narrow.value = !canPlaceSideList(width, getRem());
+	compact.value = width < COMPACT_THRESHOLD;
+	onListOnly();
+}
+
+/** 一覧だけを開いている間は、前の中身の情報を捨て、中身を並べられる幅なら初めの項目を開く。 */
+function onListOnly() {
+	if (router.currentRef.value.route.path !== '/admin' || childSelected.value) {
+		return;
+	}
+	childInfo.value = null;
+	if (!narrow.value) {
+		router.replace('/admin/overview');
+	}
+}
+
 const ro = new ResizeObserver((entries, observer) => {
 	const borderBox = entries[0]?.borderBoxSize[0];
 	if (borderBox == null) {
 		return;
 	}
-	narrow.value = borderBox.inlineSize < NARROW_THRESHOLD;
+	updateWidth(borderBox.inlineSize);
 });
 
 const menuDef = computed<SuperMenuDef[]>(() => [
@@ -290,19 +321,13 @@ const menuDef = computed<SuperMenuDef[]>(() => [
 onMounted(() => {
 	if (el.value != null) {
 		ro.observe(el.value);
-		narrow.value = el.value.offsetWidth < NARROW_THRESHOLD;
-	}
-	if (currentPage.value?.route.name == null && !narrow.value) {
-		router.replace('/admin/overview');
+		updateWidth(el.value.offsetWidth);
 	}
 });
 
 onActivated(() => {
 	if (el.value != null) {
-		narrow.value = el.value.offsetWidth < NARROW_THRESHOLD;
-	}
-	if (currentPage.value?.route.name == null && !narrow.value) {
-		router.replace('/admin/overview');
+		updateWidth(el.value.offsetWidth);
 	}
 });
 
@@ -310,11 +335,7 @@ onUnmounted(() => {
 	ro.disconnect();
 });
 
-watch(router.currentRef, (to) => {
-	if (to.route.path === '/admin' && to.child?.route.name == null && !narrow.value) {
-		router.replace('/admin/overview');
-	}
-});
+watch(router.currentRef, onListOnly);
 
 provideMetadataReceiver((metadataGetter) => {
 	const info = metadataGetter();
@@ -322,11 +343,6 @@ provideMetadataReceiver((metadataGetter) => {
 		childInfo.value = null;
 	} else {
 		childInfo.value = info;
-		if (info.needWideArea === undefined) {
-			delete INFO.value.needWideArea;
-		} else {
-			INFO.value.needWideArea = info.needWideArea;
-		}
 	}
 });
 provideReactiveMetadata(INFO);
@@ -395,37 +411,62 @@ definePage(() => INFO.value);
 .hiyeyicy {
 	height: 100%;
 
+	> .main {
+		display: flex;
+		flex-direction: column;
+		height: 100%;
+
+		> .content {
+			flex: 1;
+			min-height: 0;
+		}
+	}
+
+	.backLink {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--MI-gap-half);
+		min-height: var(--MI-height-touch);
+		padding-left: var(--MI-header-start, var(--MI-gap-one));
+		font-size: var(--MI-size-small);
+	}
+
 	&.wide {
 		display: flex;
-		margin: 0 auto;
-
-		> .nav {
-			position: sticky;
-			top: 0;
-			width: 32%;
-			max-width: 280px;
-			box-sizing: border-box;
-			border-right: solid 0.5px var(--MI_THEME-divider);
-			overflow: auto;
-			height: 100cqh;
-		}
 
 		> .main {
+			order: 1;
 			flex: 1;
 			min-width: 0;
+		}
+
+		> .nav {
+			order: 2;
+			flex: 0 1 var(--MI-column-aside);
+			min-width: 0;
+			height: 100cqh;
+			box-sizing: border-box;
+			padding: var(--MI-gap-title) 0;
+			overflow: auto;
+			overscroll-behavior: contain;
+		}
+
+		/* 一覧を中央の列のすぐ右に置く。広い画面で余った幅は一覧の右に残す。 */
+		> .nav + .main {
+			flex: 0 1 calc(var(--MI-column-main) + var(--MI-column-start, var(--MI-gap-column)) + var(--MI-gap-column));
 		}
 	}
 
 	> .nav {
 		.lxpfedzu {
 			> .banner {
-				margin: 16px;
+				margin: 0 var(--MI-gap-one);
 
 				> .icon {
 					display: block;
 					margin: auto;
 					height: 42px;
-					border-radius: 8px;
+					border-radius: var(--MI-corner);
 				}
 			}
 		}

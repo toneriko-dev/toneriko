@@ -5,10 +5,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <template>
 <PageWithHeader v-model:tab="tab" :actions="headerActions" :tabs="headerTabs">
-	<div v-if="loadError" class="_spacer" style="--MI_SPACER-w: 700px;">
+	<div v-if="loadError" class="_spacer _columnText">
 		<MkError @retry="init()"/>
 	</div>
-	<div v-else class="_spacer" style="--MI_SPACER-w: 700px;">
+	<div v-else class="_spacer _columnText">
 		<div class="jqqmcavi">
 			<MkButton v-if="pageId && author != null" class="button" inline type="routerLink" :to="`/@${ author.username }/pages/${ currentName }`"><i class="ti ti-external-link"></i> {{ i18n.ts._pages.viewPage }}</MkButton>
 			<MkButton v-if="!readonly" inline primary class="button" @click="save"><i class="ti ti-device-floppy"></i> {{ i18n.ts.save }}</MkButton>
