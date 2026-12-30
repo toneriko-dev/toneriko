@@ -37,7 +37,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			@mousedown.prevent="() => {}"
 			@keydown.prevent="() => {}"
 		>
-			<div :id="valueId" style="pointer-events: none;">{{ currentValueText ?? '' }}</div>
+			<div :id="valueId" :class="$style.value">{{ currentValueText ?? '' }}</div>
 			<div style="display: none;">
 				<slot></slot>
 			</div>
@@ -292,6 +292,14 @@ function show() {
 	cursor: pointer;
 	pointer-events: none;
 	user-select: none;
+}
+
+.value {
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+	pointer-events: none;
 }
 
 .prefix,

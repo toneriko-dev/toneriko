@@ -53,8 +53,8 @@ const showContent = ref(false);
 	flex-shrink: 0;
 	display: block;
 	margin: 0 var(--MI-step-3) 0 0;
-	width: calc(2em * var(--MI-leading));
-	height: calc(2em * var(--MI-leading));
+	width: calc(2 * var(--MI-line-small));
+	height: calc(2 * var(--MI-line-small));
 	border-radius: var(--MI-radius-lg);
 
 	&.useSticky {

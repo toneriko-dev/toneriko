@@ -276,8 +276,8 @@ onUnmounted(() => {
 }
 
 .titleIcon {
-	margin-right: 8px;
-	width: 16px;
+	margin-right: 0.5em;
+	width: 1.25em;
 	text-align: center;
 }
 

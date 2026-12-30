@@ -665,10 +665,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 							<MkRadios
 								v-model="fontSize"
 								:options="[
-									{ value: null, label: 'Aa', labelStyle: 'font-size: 14px;' },
-									{ value: '1', label: 'Aa', labelStyle: 'font-size: 15px;' },
-									{ value: '2', label: 'Aa', labelStyle: 'font-size: 16px;' },
-									{ value: '3', label: 'Aa', labelStyle: 'font-size: 17px;' },
+									{ value: null, label: 'Aa', labelStyle: 'font-size: 16px;' },
+									{ value: '1', label: 'Aa', labelStyle: 'font-size: 17px;' },
+									{ value: '2', label: 'Aa', labelStyle: 'font-size: 18px;' },
+									{ value: '3', label: 'Aa', labelStyle: 'font-size: 19px;' },
 								]"
 							>
 								<template #label><SearchLabel>{{ i18n.ts.fontSize }}</SearchLabel></template>

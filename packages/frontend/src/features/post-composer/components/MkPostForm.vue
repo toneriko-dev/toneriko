@@ -1596,7 +1596,7 @@ defineExpose({
 	line-height: var(--MI-step-6);
 	font-weight: bold;
 	border-radius: var(--MI-radius-md);
-	// 高さ step-6 に対して φ² 倍強の幅 (89px) を最小にし、文言が短くても押しやすい横長にする。
+	// 最小の幅を 89px にし、文言が短くても押しやすい横長にする。
 	min-width: 89px;
 	box-sizing: border-box;
 	color: var(--MI_THEME-fgOnAccent);
@@ -1823,7 +1823,7 @@ defineExpose({
 	color: var(--MI_THEME-accent);
 }
 
-// 狭い幅では左右の余白を物差しの 1 段下にし、道具のマスは指で押せる 44px にする。
+// 狭い幅では左右の余白を物差しの 1 段下にし、道具のマスは指で押せる 48px にする。
 @container (max-width: 500px) {
 	.headerRightButtonText {
 		display: none;

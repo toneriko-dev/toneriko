@@ -4,49 +4,91 @@
  */
 
 :root {
-	--MI-space-2xs: 2px;
-	--MI-space-xs: 4px;
-	--MI-space-sm: 8px;
-	--MI-space-md: 12px;
-	--MI-space-lg: 16px;
-	--MI-space-xl: 20px;
-	--MI-space-2xl: 24px;
-	--MI-space-3xl: 32px;
+	/*
+	 * 寸法の基準は 1rem (html の font-size、既定 16px) で、全角 1 文字の幅と同じ。文字の大きさの設定を変えると、
+	 * 文字・行・余白・列がすべて同じ割合で変わり、1 行の字数は変わらない。角と線だけは px で固定する。
+	 */
 
-	--MI-radius-xs: 2px;
-	--MI-radius-sm: 4px;
-	--MI-radius-md: 6px;
-	--MI-radius-lg: 8px;
-	--MI-radius-full: 9999px;
+	/* 文字は 4 段。本文の列 35rem = 560px は 14・16・20・28 の最小公倍数で、どの段でも全角の文字が端数なく並ぶ。 */
+	--MI-size-small: 0.875rem;
+	--MI-size-body: 1rem;
+	--MI-size-heading: 1.25rem;
+	--MI-size-title: 1.75rem;
+
+	/* 行の高さ。上の 4 段と組で使う。本文だけは 1 行 35 字と長いので、文字の 1.75 倍に広げる。 */
+	--MI-line-small: 1.25rem;
+	--MI-line-body: 1.75rem;
+	--MI-line-heading: 2rem;
+	--MI-line-title: 2.5rem;
+
+	/* 余白は 1 文字の倍数で、隣の段と 2 倍ずつ違う。column は列と列の間だけに使う。 */
+	--MI-gap-quarter: 0.25rem;
+	--MI-gap-half: 0.5rem;
+	--MI-gap-one: 1rem;
+	--MI-gap-two: 2rem;
+	--MI-gap-column: 3rem;
+	/* 倍数に乗らない余白はこの 2 つだけ。入力欄の左右と、画面の名前の上。 */
+	--MI-gap-field: 0.75rem;
+	--MI-gap-title: 1.5rem;
+
+	/* 部品の高さ。本文の 1 行に上下 6px を足すと 40px。touch は指で押す画面の部品と、設定の 1 行。 */
+	--MI-height-chip: 2rem;
+	--MI-height-control: 2.5rem;
+	--MI-height-touch: 3rem;
+
+	/* 列の幅。main は アイコン 3rem + 間 1rem + 本文 35rem。 */
+	--MI-column-nav: 14rem;
+	--MI-column-nav-icon: 4.5rem;
+	--MI-column-main: 39rem;
+	--MI-column-text: 35rem;
+	--MI-column-aside: 18rem;
+
+	--MI-corner: 4px;
+	--MI-stroke: 1px;
 
 	/*
-	 * 黄金比 φ ≈ 1.618 に基づく物差し。余白は隣の段との比が φ に近づくフィボナッチ数で、
-	 * 「要素の中」「要素の間」「まとまりの外」を一定の比で見分けられるようにする。
-	 * 文字と行送りは利用者の文字サイズ設定 (html の font-size) に追従させるため rem で表す。
+	 * 互換性: ここから --MI-text-lead までの名前は、テーマ・プラグイン・利用者の CSS が参照・上書きするため残す。
+	 * 値は上の段のどれかを指す。新しいスタイルでは上の名前を使う。
 	 */
-	--MI-step-1: 3px;
-	--MI-step-2: 5px;
-	--MI-step-3: 8px;
-	--MI-step-4: 13px;
-	--MI-step-5: 21px;
-	--MI-step-6: 34px;
-	--MI-step-7: 55px;
-	--MI-leading: 1.618;
-	/* 1 段は φ の 4 乗根 (≈ 1.128)。2 段で √φ、4 段で φ になる。 */
-	--MI-text-meta: 0.887rem;
-	--MI-text-large: 1.128rem;
-	--MI-text-lead: 1.272rem;
-	/* 長いノートを畳んだときに見せる高さ (8 行)。畳む条件 (13 行超) との比が φ になる。 */
+	--MI-space-2xs: var(--MI-gap-quarter);
+	--MI-space-xs: var(--MI-gap-quarter);
+	--MI-space-sm: var(--MI-gap-half);
+	--MI-space-md: var(--MI-gap-field);
+	--MI-space-lg: var(--MI-gap-one);
+	--MI-space-xl: var(--MI-gap-one);
+	--MI-space-2xl: var(--MI-gap-title);
+	--MI-space-3xl: var(--MI-gap-two);
+
+	--MI-step-1: var(--MI-gap-quarter);
+	--MI-step-2: var(--MI-gap-quarter);
+	--MI-step-3: var(--MI-gap-half);
+	--MI-step-4: var(--MI-gap-one);
+	--MI-step-5: var(--MI-gap-one);
+	--MI-step-6: var(--MI-gap-two);
+	--MI-step-7: var(--MI-gap-column);
+
+	--MI-radius-xs: var(--MI-corner);
+	--MI-radius-sm: var(--MI-corner);
+	--MI-radius-md: var(--MI-corner);
+	--MI-radius-lg: var(--MI-corner);
+	--MI-radius-full: 9999px;
+
+	--MI-control-sm: var(--MI-height-control);
+	--MI-control-md: var(--MI-height-touch);
+	--MI-control-lg: var(--MI-height-touch);
+
+	--MI-leading: 1.75;
+	--MI-text-meta: var(--MI-size-small);
+	--MI-text-large: var(--MI-size-body);
+	--MI-text-lead: var(--MI-size-heading);
+
+	/* 長いノートを畳んだときに見せる高さ (8 行)。 */
 	--MI-collapsed-height: calc(8em * var(--MI-leading));
 
 	--MI-duration-fast: 120ms;
 	--MI-duration-normal: 180ms;
 	--MI-duration-slow: 240ms;
 	--MI-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-
-	--MI-control-sm: 36px;
-	--MI-control-md: 44px;
-	--MI-control-lg: 52px;
 
 	--MI-surface-page: var(--MI_THEME-bg);
 	--MI-surface-panel: var(--MI_THEME-panel);
@@ -70,8 +112,8 @@
 	--MI-shadow-sm: 0 2px 8px color-mix(in oklab, var(--MI_THEME-shadow) 62%, transparent);
 	--MI-shadow-md: 0 8px 16px color-mix(in oklab, var(--MI_THEME-shadow) 72%, transparent);
 
-	--MI-layout-gutter: var(--MI-space-xl);
-	--MI-layout-gutter-compact: 10px;
+	--MI-layout-gutter: var(--MI-gap-one);
+	--MI-layout-gutter-compact: var(--MI-gap-half);
 	--MI-minBottomSpacingMobile: calc(72px + max(var(--MI-space-md), env(safe-area-inset-bottom, 0px)));
 	--MI-minBottomSpacing: var(--MI-minBottomSpacingMobile);
 
