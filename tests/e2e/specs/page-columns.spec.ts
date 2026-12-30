@@ -34,6 +34,15 @@ test.describe('画面の列', () => {
 				};
 			});
 
+	/** 出ているウィジェットに投稿フォームを加える */
+	const addPostForm = async (page: import('@playwright/test').Page) => {
+		await page.locator('[data-cy-widget-edit]').click();
+		await page.locator('[data-cy-widget-select]').getByRole('button').click();
+		await page.getByRole('menuitem', { name: '投稿フォーム' }).click();
+		await page.locator('[data-cy-widget-add]').click();
+		await page.getByRole('button', { name: '編集を終了' }).click();
+	};
+
 	test('種類の違う画面でも、本文の左端と幅が変わらない', async ({ page }) => {
 		await page.setViewportSize(WIDE);
 		await page.goto('/about');
@@ -148,11 +157,7 @@ test.describe('画面の列', () => {
 		await page.goto('/about');
 		const openWidgets = page.getByRole('button', { name: 'ウィジェット', exact: true });
 		await openWidgets.click();
-		await page.locator('[data-cy-widget-edit]').click();
-		await page.locator('[data-cy-widget-select]').getByRole('button').click();
-		await page.getByRole('menuitem', { name: '投稿フォーム' }).click();
-		await page.locator('[data-cy-widget-add]').click();
-		await page.getByRole('button', { name: '編集を終了' }).click();
+		await addPostForm(page);
 
 		const form = page.locator('[data-cy-post-form-text]');
 		await expect(form).toHaveCount(1);
@@ -170,10 +175,45 @@ test.describe('画面の列', () => {
 
 		await form.fill('AB');
 		await page.setViewportSize(MIDDLE);
-		await expect(form).toHaveCount(0);
+		await expect(form).toBeHidden();
 		await openWidgets.click();
+		await expect(form).toBeVisible();
 		await expect(form).toHaveCount(1);
 		await expect(form).toHaveValue('AB');
+	});
+
+	test('下書きを復元しない設定でも、右の列が隠れて戻ったとき、投稿の欄に書いた内容が残る', async ({ page }) => {
+		await page.setViewportSize(WIDE);
+		await page.goto('/settings/preferences');
+		const main = page.locator('.vvcocwet .main');
+		await main.getByText('タイムラインとノート', { exact: true }).click();
+		await main.getByText('常に復元する', { exact: true }).click();
+		await page.getByRole('menuitem', { name: '復元しない' }).click();
+		await expect(main.getByText('復元しない', { exact: true })).toBeVisible();
+
+		await page.goto('/about');
+		await addPostForm(page);
+		const form = page.locator('[data-cy-post-form-text]');
+		await form.fill('書きかけ');
+		const expectKept = async () => {
+			await expect(form).toBeVisible();
+			await expect(form).toHaveCount(1);
+			await expect(form).toHaveValue('書きかけ');
+		};
+
+		await page.setViewportSize({ width: 1200, height: 900 });
+		await expect(form).toBeHidden();
+		await page.setViewportSize(WIDE);
+		await expectKept();
+
+		for (const name of ['設定', 'コントロールパネル']) {
+			await page.getByRole('link', { name, exact: true }).click();
+			await expect(page.getByRole('navigation', { name })).toBeVisible();
+			await expect(form).toBeHidden();
+			await page.goBack();
+			await expect(page).toHaveURL(/\/about$/);
+			await expectKept();
+		}
 	});
 
 	test('アイコンだけのメニューでも、リンクを名前で選べる', async ({ page }) => {

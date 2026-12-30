@@ -25,16 +25,17 @@ SPDX-License-Identifier: AGPL-3.0-only
 	:leaveActiveClass="prefer.animation ? $style.transition_drawer_active : ''"
 	:enterFromClass="prefer.animation ? $style.transition_drawer_hidden : ''"
 	:leaveToClass="prefer.animation ? $style.transition_drawer_hidden : ''"
+	@afterLeave="onHidden"
 >
-	<div v-if="showing || inColumn" :class="inColumn ? $style.column : $style.drawer">
-		<button v-if="!inColumn" class="_button" :class="$style.closeButton" :aria-label="i18n.ts.close" @click="showing = false"><i class="ti ti-x" aria-hidden="true"></i></button>
-		<XWidgets :class="$style.widgets"/>
+	<div v-show="showing || inColumn" :class="asColumn ? $style.column : $style.drawer">
+		<button v-if="!asColumn" class="_button" :class="$style.closeButton" :aria-label="i18n.ts.close" @click="showing = false"><i class="ti ti-x" aria-hidden="true"></i></button>
+		<XWidgets v-if="mounted" :class="$style.widgets"/>
 	</div>
 </Transition>
 </template>
 
 <script lang="ts" setup>
-import { defineAsyncComponent, watch } from 'vue';
+import { defineAsyncComponent, ref, watch } from 'vue';
 import { i18n } from '@/i18n.js';
 import { prefer } from '@/preferences.js';
 
@@ -47,10 +48,27 @@ const props = defineProps<{
 
 const showing = defineModel<boolean>('showing', { default: false });
 
-// 列に移ったら引き出しは閉じたことにする。残すと、右の列を使わない画面へ移ったときにひとりでに開く。
-watch(() => props.inColumn, (inColumn) => {
-	if (inColumn) showing.value = false;
-});
+// 隠れる間も、最後に置いた場所の見た目を保つ。右の列は動かさずに隠し、引き出しは左へ動かして隠す。
+const asColumn = ref(false);
+const mounted = ref(false);
+// 右の列は、幅や画面が変わるとひとりでに隠れる。一度でも右の列に出したら、書きかけの内容を失わないように中身を残す。
+let keepMounted = false;
+
+watch([() => props.inColumn, showing], ([inColumn, isShowing]) => {
+	if (!inColumn && !isShowing) return;
+	asColumn.value = inColumn;
+	mounted.value = true;
+	if (inColumn) {
+		keepMounted = true;
+		// 引き出しは閉じたことにする。残すと、右の列を使わない画面へ移ったときにひとりでに開く。
+		showing.value = false;
+	}
+}, { immediate: true });
+
+function onHidden() {
+	// 引き出しだけで使う狭い画面では、隠れたウィジェットに通信を続けさせない。
+	if (!keepMounted) mounted.value = false;
+}
 </script>
 
 <style lang="scss" module>
